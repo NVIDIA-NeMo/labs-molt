@@ -584,6 +584,15 @@ if __name__ == "__main__":
         help="KL coefficient. Defaults to 0 (no KL term, no reference workers); on_policy_distill defaults to 1.0.",
     )
     parser.add_argument(
+        "--algo.kl.loss_agg_mode",
+        type=str,
+        default="token-mean",
+        choices=["token-mean", "seq-mean-token-mean"],
+        help="Aggregation of the KL loss term (--algo.kl.use_loss): token-mean (global token mean) or "
+        "seq-mean-token-mean (token mean inside each sequence, then every sequence weighs the same, as the policy "
+        "loss under --actor.loss_agg_mode seq-mean-token-mean, which it requires).",
+    )
+    parser.add_argument(
         "--algo.kl.target",
         type=float,
         default=None,
@@ -1122,6 +1131,10 @@ if __name__ == "__main__":
         # KL(rollout || policy); k2 / k3 descend it.
         raise ValueError(
             "--algo.kl.estimator k1 as a loss has the wrong sign under --algo.kl.ref rollout; use k3 (or k2)."
+        )
+    if args.algo.kl.loss_agg_mode != "token-mean" and args.actor.loss_agg_mode != args.algo.kl.loss_agg_mode:
+        raise ValueError(
+            f"--algo.kl.loss_agg_mode {args.algo.kl.loss_agg_mode} requires the same --actor.loss_agg_mode."
         )
     if args.algo.kl.use_loss and args.algo.kl.estimator not in ("k2", "k3"):
         print(f"Recommend setting {args.algo.kl.estimator} to 'k2' or 'k3' when using KL as a loss")

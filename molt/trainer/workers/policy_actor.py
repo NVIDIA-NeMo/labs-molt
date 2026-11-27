@@ -600,9 +600,10 @@ class PolicyTrainer:
             kl_loss = agg_loss(
                 approx_kl,
                 action_mask,
-                "token-mean",
+                self.args.algo.kl.loss_agg_mode,
                 dp_size=loss_data_parallel_size,
                 batch_num_tokens=batch_num_tokens,
+                global_batch_size=batch_num_seqs,
             )
             mean_logprob_diff = masked_mean(logprob_diff, action_mask)
             # Report a plain per-token mean (kl_loss itself is global-token-mean
