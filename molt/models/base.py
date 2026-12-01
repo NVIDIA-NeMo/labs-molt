@@ -482,9 +482,9 @@ class BaseModel(nn.Module):
         if routing_replay:
             # R3: give every MoE gate a RouterReplay handle so the training forward
             # replays the rollout's expert selection. Done post from_pretrained (not via
-            # MoEConfig) to stay model-agnostic. vLLM indexes its routing buffer by GLOBAL
-            # decoder-layer id, so each gate replays against its own global-id row (read
-            # from the module path); uniform-MoE models parse to 0..N-1 (no-op reorder).
+            # MoEConfig) to stay model-agnostic. vLLM keeps one routing row per visit of a
+            # decoder layer, so each gate replays the rows of its own layer (the global id
+            # read from the module path). Without a loop that is row = global id.
             import re
 
             from nemo_automodel.components.moe.router_replay import RouterReplay
@@ -584,8 +584,9 @@ class BaseModel(nn.Module):
         with no captured routing carry a -1 sentinel that ``RouterReplay`` keeps at the live
         selection.
 
-        vLLM indexes its layer dim by GLOBAL decoder-layer id, so we pick each gate's own
-        rows (``_routing_rows``); uniform-MoE ids are 0..N-1 (plain order).
+        vLLM's layer dim holds one row per visit of a decoder layer: row = GLOBAL layer id
+        without a loop, one row per pass for a looped layer. Each gate takes its own rows
+        (``_routing_rows``).
         """
         rows = self._routing_rows
         routing = routed_experts  # (B, vllm_layers, topk, S), seq last
