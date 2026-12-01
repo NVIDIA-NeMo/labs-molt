@@ -15,15 +15,19 @@ optimization overlap. This page covers the switches and how to keep stale sample
 | `--train.force_sync_mode` | off | Frees the rollout slot only after the trainer has refit vLLM, so the next batch is generated with the weights the trainer recomputes it under. |
 | `--train.force_on_policy` | off | Accumulates gradients over the whole rollout batch and takes a single optimizer step. |
 
-The queue size bounds how much work is buffered, and so how many updates a sample can trail the
-trainer by.
+The queue size bounds how many finished batches wait for the trainer. It does not bound how many
+updates a sample trails the trainer by: under `--train.partial_rollout_enable` the sampler keeps
+`--rollout.vllm_generate_batch_size` prompts in flight, and an unfinished one stays there across
+weight syncs until it completes.
 
 ## Partial rollout
 
 With `--train.partial_rollout_enable`, a request that is in progress during a weight sync keeps
 its generated prefix and continues under the new weights. One trajectory can then mix policy
-versions. Molt records how many leading tokens of each action were generated under the old
-weights and drops them from the action mask, so they receive no gradient.
+versions. The tokens generated under the old weights are not masked: the rollout path cannot see
+where in a request the weights changed. They are corrected like any other stale token, by
+[IS correction](is-correction.md) on the log-probability each token was sampled with. The CLI
+rejects partial rollout when neither IS correction nor score centering is on.
 
 Partial rollout cannot be combined with `--train.routing_replay`. Every weight sync preempts the
 requests still in flight, and vLLM frees the routing it captured for a preempted request.
