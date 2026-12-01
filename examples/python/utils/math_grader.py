@@ -94,9 +94,20 @@ def _last_tagged_answer_span(text: str) -> tuple[str, int] | None:
 
 def extract_answer(text: str) -> str | None:
     """Extract the final answer: prefer the last explicit \\boxed{}/\\fbox{} or
-    <answer>...</answer> marker, then an "answer is ..." phrase, then the last number."""
+    <answer>...</answer> marker, then an "answer is ..." phrase, then the last number.
+
+    Reasoning is scratch work: the answer is read after the last </think>, and inside the
+    reasoning (closed, or still open at the end of the text) only an explicit marker counts."""
     if not text:
         return None
+
+    reasoning, closed, after = text.rpartition("</think>")
+    markers_only = "<think>" in after  # the reasoning is still open at the end of the text
+    if closed and not markers_only:
+        answer = extract_answer(after)
+        if answer:
+            return answer
+        text, markers_only = reasoning, True  # nothing after the reasoning: look inside it
 
     boxed = _last_braced_answer_span(text)
     tagged = _last_tagged_answer_span(text)
@@ -106,6 +117,8 @@ def extract_answer(text: str) -> str | None:
         return boxed[0]
     if tagged:
         return tagged[0]
+    if markers_only:
+        return None
 
     answer_matches = list(
         re.finditer(
@@ -490,6 +503,10 @@ def answers_match(prediction: Any, target: Any) -> bool:
 def score_response(query: str, prompt: Any, label: Any) -> dict[str, Any]:
     target = _ground_truth_from_label(label)
     response = _strip_prompt(query, prompt)
+    # Some chat templates open the reasoning block at the end of the prompt, so a response cut
+    # inside its reasoning carries no <think> of its own.
+    if isinstance(prompt, str) and prompt.rstrip().endswith("<think>"):
+        response = "<think>" + response
     prediction = extract_answer(response)
     correct = answers_match(prediction, target)
     return {

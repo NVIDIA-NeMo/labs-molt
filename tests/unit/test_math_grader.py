@@ -250,6 +250,32 @@ def test_score_response_extracts_answer_tags_and_word_bounded_phrases(
     assert result["reward"] == expected_reward
 
 
+@pytest.mark.parametrize(
+    "prompt,response,expected_prediction",
+    [
+        # Cut inside the reasoning: its last intermediate number is not an answer.
+        ("", "<think>\nLet me see. 6*7 = 42. Now I should double check with", ""),
+        ("Question<think>\n", "Let me see. 6*7 = 42. Now I should double check with", ""),  # opened by the template
+        ("", "<think>So the answer is 42", ""),
+        ("", r"<think>So \boxed{42}", "42"),  # an explicit marker counts anywhere
+        # Closed reasoning: what follows it beats a box inside it, which is only the last resort.
+        ("", r"<think>maybe \boxed{41}</think> final Answer: 42", "42"),
+        ("Question<think>\n", "6*7 = 41?\n</think>\nThe answer is 42", "42"),
+        ("", r"<think>So \boxed{42}</think>", "42"),
+        ("", "<think>6*7 = 42</think>", ""),
+        # Unchanged: a box or a tag after the reasoning, and a plain last number without tags.
+        ("", r"<think>6*7 = 41?</think>\boxed{42}", "42"),
+        ("", "<think>6*7 = 41?</think><answer>42</answer>", "42"),
+        ("", "6*7 is 42", "42"),
+    ],
+)
+def test_score_response_reads_the_answer_after_the_reasoning(prompt, response, expected_prediction):
+    result = mg.score_response(prompt + response, prompt, {"ground_truth": "42"})
+    assert result["prediction"] == expected_prediction
+    assert result["reward"] == (1.0 if expected_prediction else 0.0)
+    assert result["missing_answer"] == (0.0 if expected_prediction else 1.0)
+
+
 if __name__ == "__main__":
     test_answer_equivalence()
     test_answer_equivalence_sympy()
