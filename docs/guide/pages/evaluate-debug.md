@@ -72,7 +72,7 @@ which is faster and fails any sync that does not carry every weight the engine l
 | Metric | Tells you |
 |---|---|
 | `vllm_kl` | How far rollout and trainer log-probs are apart |
-| `is_filter_ratio` | How many sequences the IS-correction gate removed |
+| `is_filter_ratio` | How much falls outside the IS-correction band: sequences, or response tokens at `is_correction_level token` |
 | `rollout/truncated_rate` | How often rollouts hit a length or turn limit |
 
 [Asynchronous training](async-training.md) lists the mismatch metrics in detail.

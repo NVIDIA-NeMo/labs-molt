@@ -134,7 +134,7 @@
 
 | Flag | Default | Description |
 |---|---|---|
-| `--algo.advantage.estimator` | `"reinforce"` | Advantage estimation method: reinforce, rloo, reinforce_baseline, grpo, dr_grpo, on_policy_distill (per-token reverse KL to the --ref.model_name_or_path teacher), gae (PPO value baseline — builds a colocated critic; see --critic.\*), or flash_reinforce (FlashREINFORCE: reward minus the rollout-batch mean, no group, no whitening — the n_samples_per_prompt=1 estimator; see examples/scripts/quick_start/rl_flash_reinforce_r1d_1p5b.sh) |
+| `--algo.advantage.estimator` | `"reinforce"` | Advantage estimation method: reinforce, rloo, reinforce_baseline, grpo, dr_grpo, on_policy_distill (per-token reverse KL to the --ref.model_name_or_path teacher), gae (PPO value baseline — builds a critic, on its own GPUs unless --train.colocate_fsdp_models; see --critic.\*), or flash_reinforce (FlashREINFORCE: reward minus the rollout-batch mean, no group, no whitening — the n_samples_per_prompt=1 estimator; see examples/scripts/quick_start/rl_flash_reinforce_r1d_1p5b.sh) |
 | `--algo.advantage.gamma` | `1` | discount factor |
 | `--algo.advantage.lam` | `1.0` | GAE lambda (PPO only). 1.0 = Monte-Carlo return minus the value baseline. `length_adaptive` (VAPO, https://arxiv.org/abs/2504.05118): each sample's lambda is max(0, 1 - 1/(alpha \* H)), H its generated tokens, and the value target uses lambda 1 (decoupled GAE). |
 | `--algo.advantage.length_adaptive_alpha` | `0.5` | alpha of `--algo.advantage.lam length_adaptive`. The outcome reward keeps about exp(-1/alpha) of the weight at the first token whatever the length (0.1: 5e-5, 0.5: 0.14, 1.5: 0.51). |

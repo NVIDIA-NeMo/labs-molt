@@ -48,8 +48,9 @@ KL is off by default. Turn it on with a coefficient:
 
 ## PPO critic
 
-`--algo.advantage.estimator gae` adds a value model. It runs as its own Ray group, colocated on
-the actor's GPUs by default, and it uses the same TP, EP, and CP path as the actor.
+`--algo.advantage.estimator gae` adds a value model. It runs as its own Ray group, on as many
+GPUs of its own as the actor has or, with `--train.colocate_fsdp_models`, on the actor's GPUs,
+and it uses the same TP, EP, and CP path as the actor.
 
 | Flag | Meaning |
 |---|---|

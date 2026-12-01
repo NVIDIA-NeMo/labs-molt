@@ -45,7 +45,7 @@ recipes, FlashREINFORCE and REINFORCE Zero.
 | `mismatch/k3_kl` | k3 estimate of the KL |
 | `mismatch/is_weight_mean` | Mean importance weight, the ratio of trainer to rollout probability |
 | `mismatch/is_weight_sq_mean` | Mean squared importance weight |
-| `is_filter_ratio` | Fraction of sequences removed by the IS-correction gate |
+| `is_filter_ratio` | Fraction outside the IS-correction band: of sequences at `is_correction_level seq` and `geo`, of response tokens at `token` |
 
 `bitwise_frac` is only meaningful in a strictly synchronous run with `--train.force_sync_mode`.
 Under any lag the rollout came from older weights, and the fraction reads about 1.

@@ -476,7 +476,8 @@ if __name__ == "__main__":
         default="reinforce",
         help="Advantage estimation method: reinforce, rloo, reinforce_baseline, grpo, dr_grpo, "
         "on_policy_distill (per-token reverse KL to the --ref.model_name_or_path teacher), gae "
-        "(PPO value baseline — builds a colocated critic; see --critic.*), or flash_reinforce "
+        "(PPO value baseline — builds a critic, on its own GPUs unless --train.colocate_fsdp_models; "
+        "see --critic.*), or flash_reinforce "
         "(FlashREINFORCE: reward minus the rollout-batch mean, no group, no whitening — the "
         "n_samples_per_prompt=1 estimator; see examples/scripts/quick_start/rl_flash_reinforce_r1d_1p5b.sh)",
     )
