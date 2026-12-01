@@ -259,7 +259,10 @@ class PolicyTrainer:
             self.replay_buffer,
             batch_size=self.replay_buffer.sample_batch_size,
             shuffle=should_shuffle,
-            drop_last=True,
+            # Force-on-policy trains the whole buffer in one step, its short last microbatch included:
+            # the window takes its denominators from the microbatches it holds, and
+            # balance_experiences gives every rank the same sample count.
+            drop_last=not self.args.train.force_on_policy,
             pin_memory=self.dataloader_pin_memory,
             collate_fn=self.replay_buffer.collate_fn,
         )
