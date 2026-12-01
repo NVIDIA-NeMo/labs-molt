@@ -77,7 +77,8 @@ jobs:
       validate-only: ${{ github.event_name != 'workflow_dispatch' }}
       dry-run: ${{ inputs.dry-run || false }}
       version-bump-branch: ${{ inputs.version-bump-branch || github.ref_name }}
-      create-gh-release: ${{ inputs.create-gh-release || true }}
+      # Not `inputs.create-gh-release || true`: that is also true when a manual run unticks the box.
+      create-gh-release: ${{ github.event_name != 'workflow_dispatch' || inputs.create-gh-release }}
       has-src-dir: false
       skip-test-wheel: true
       skip-wheel-build: true
