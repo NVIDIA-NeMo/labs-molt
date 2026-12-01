@@ -94,7 +94,7 @@ class CriticTrainer:
         try:
             from nemo_automodel._transformers.mfu import AutoMFU
 
-            self._mfu = AutoMFU.from_config(self.critic.model, device=torch.cuda.get_device_name())
+            self._mfu = AutoMFU.from_config(self.critic.model)
         except Exception as exc:
             logger.warning(f"perf: critic MFU unavailable ({exc!r}); reporting memory only.")
         torch_dist_barrier_and_cuda_sync()

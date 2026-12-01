@@ -124,7 +124,7 @@ class PolicyTrainer:
         try:
             from nemo_automodel._transformers.mfu import AutoMFU
 
-            self._mfu = AutoMFU.from_config(self.actor.model, device=torch.cuda.get_device_name())
+            self._mfu = AutoMFU.from_config(self.actor.model)
         except Exception as exc:
             logger.warning(f"perf: MFU unavailable ({exc!r}); reporting memory only.")
 

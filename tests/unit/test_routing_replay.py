@@ -179,6 +179,22 @@ def test_build_routing_targets_gives_a_looped_layer_one_row_per_visit():
     assert targets[1][:, :, 0].tolist() == [[10, 11], [20, 21], [30, 31]]
 
 
+def test_router_replay_gives_a_looped_gate_the_target_of_its_pass():
+    # The pinned AutoModel must take a (visits, tokens, topk) target: its looped models set
+    # RouterReplay.visit before each pass of a core layer.
+    from nemo_automodel.components.moe.router_replay import RouterReplay
+
+    RouterReplay.clear_registry()
+    replay = RouterReplay()
+    targets = torch.arange(3 * 2 * K).reshape(3, 2, K)
+    live = torch.zeros(2, K, dtype=torch.long)
+    with RouterReplay.replay([targets]):
+        for visit in range(3):
+            replay.visit = visit
+            assert replay.apply(live).tolist() == targets[visit].tolist()
+    RouterReplay.clear_registry()
+
+
 def test_build_routing_targets_cp_delegates_to_sharder():
     # Under CP the head-tail shard is owned by the AutoModel sharder; _build_routing_targets
     # just hands it the routing (seq_dim=3, -1 fill so CP pad tokens keep live routing) and
