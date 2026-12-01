@@ -25,6 +25,11 @@ Eval sampling falls back to the rollout settings. Override any of them:
 `--ckpt.best_metric_key` names the eval metric that selects the best checkpoint. Left empty, the
 first pass@1 metric is used. Set it to `none` to disable.
 
+The best checkpoint holds the trainer's weights at the time the eval result arrives. Training goes
+on while an eval runs, so they are usually ahead of the evaluated weights: by one update by
+default, by up to `--train.async_queue_size` updates with a larger queue. The two are sure to be
+the same only with `--train.force_sync_mode` and `--train.async_queue_size 1`.
+
 ## Evaluate a checkpoint only
 
 ```bash
