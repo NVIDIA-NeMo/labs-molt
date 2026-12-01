@@ -699,6 +699,13 @@ class FsdpStrategy:
             data = data / dist.get_world_size()
         return data.item() if data.ndim == 0 else data
 
+    def all_gather_object(self, obj) -> list:
+        """Every rank's ``obj``, in rank order: for a dict whose keys can differ by rank, which the
+        all-reduce above would pair up by position."""
+        parts = [None] * dist.get_world_size()
+        dist.all_gather_object(parts, obj)
+        return parts
+
     def print(self, *msg):
         if self.is_rank_0():
             print(*msg)
