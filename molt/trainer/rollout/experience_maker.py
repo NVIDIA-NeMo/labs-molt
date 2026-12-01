@@ -26,7 +26,7 @@ import torch
 
 from molt.models.utils import compute_approx_kl, masked_mean
 from molt.trainer.algorithm.advantage import (
-    GROUP_ADVANTAGE_ESTIMATORS,
+    PER_SAMPLE_ADVANTAGE_ESTIMATORS,
     AdvantageContext,
     get_advantage_estimator,
 )
@@ -246,7 +246,7 @@ class RemoteExperienceMaker:
 
         reinforce / gae / on_policy_distill score each sample independently, so a
         multi-turn rollout split into several samples must NOT collapse to one reward
-        (only the group baselines need that). Each sample keeps its own reward; the
+        (only the group and batch baselines need that). Each sample keeps its own reward; the
         identity sample->row map leaves the per-sample broadcast unchanged.
         """
         rewards = torch.cat([e.rewards for e in experiences], dim=0)
@@ -264,16 +264,16 @@ class RemoteExperienceMaker:
 
         Estimators live in `advantage.py` and never see `Experience`: this method extracts the small
         tensor inputs (rewards, action masks, per-token KL), builds the `AdvantageContext`, and
-        writes the returned advantages/returns/info back onto each experience. Only the group
-        baselines merge multi-turn step-samples to one reward per rollout; reinforce/gae score
-        each sample independently (see `_per_sample_rewards`). Length penalties (when enabled)
-        apply to the merged per-rollout rewards before the clip.
+        writes the returned advantages/returns/info back onto each experience. Multi-turn
+        step-samples merge to one reward per rollout, except for reinforce/gae/on_policy_distill,
+        which score each sample independently (see `_per_sample_rewards`). Length penalties (when
+        enabled) apply to the merged per-rollout rewards before the clip.
         """
         args = self.args
-        if self.advantage_estimator in GROUP_ADVANTAGE_ESTIMATORS:
-            rollouts = self._merge_rollout_rewards(experiences)
-        else:
+        if self.advantage_estimator in PER_SAMPLE_ADVANTAGE_ESTIMATORS:
             rollouts = self._per_sample_rewards(experiences)
+        else:
+            rollouts = self._merge_rollout_rewards(experiences)
 
         rewards = shape_length_penalties(args, experiences, rollouts)
 

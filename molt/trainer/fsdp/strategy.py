@@ -482,7 +482,12 @@ class FsdpStrategy:
                         dp_group_size=getattr(self, "dp_cp_size", self.dp_size),
                     )
                 )
-        if self._optimizer_offloader is not None:
+        if not math.isfinite(self._last_grad_norm):
+            # A non-finite gradient would write NaN into the weights and the Adam moments, and the next
+            # weight sync would send them to every engine. The norm is reduced over all ranks, so they
+            # all skip this update together.
+            self.print(f"[{name}] gradient norm is {self._last_grad_norm}: skipping this optimizer step.")
+        elif self._optimizer_offloader is not None:
             self._optimizer_offloader.step(optimizer, params)  # CPU AdamW (params stay on GPU)
         else:
             optimizer.step()
@@ -693,6 +698,13 @@ class FsdpStrategy:
         if op == "mean":
             data = data / dist.get_world_size()
         return data.item() if data.ndim == 0 else data
+
+    def all_gather_object(self, obj) -> list:
+        """Every rank's ``obj``, in rank order: for a dict whose keys can differ by rank, which the
+        all-reduce above would pair up by position."""
+        parts = [None] * dist.get_world_size()
+        dist.all_gather_object(parts, obj)
+        return parts
 
     def print(self, *msg):
         if self.is_rank_0():

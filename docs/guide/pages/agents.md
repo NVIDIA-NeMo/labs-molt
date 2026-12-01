@@ -126,6 +126,7 @@ reply is the agent's decision.
 | The client hangs up before the reply arrives | Nothing is recorded. |
 | A system error: 5xx or a dropped connection | Molt retries 20 times, a second apart, then fails the rollout. |
 | A training group loses a rollout | The whole group is dropped and its slot refilled with a fresh prompt. Eval keeps the rollouts it has. |
+| Rollouts keep failing in training | Once a full pool of rollouts (`--rollout.vllm_generate_batch_size` × `--rollout.n_samples_per_prompt`) has failed before any group of the batch was accepted, the run stops with an error. The cause is in the `[runner] dropping failed rollout` log lines. |
 
 ## Context compaction
 
@@ -135,8 +136,8 @@ re-rendering an earlier assistant turn without its thinking block.
 
 The server detects this. When a request rewrites the prefix instead of extending it, the server
 seals the current segment and starts a new token-exact one. One rollout then yields several
-segments that share its reward and `rollout_id`. Group baselines count one reward per rollout,
-and every segment still contributes its generated tokens to the gradient.
+segments that share its reward and `rollout_id`. Group and batch baselines count one reward per
+rollout, and every segment still contributes its generated tokens to the gradient.
 
 No agent-side change is needed. This also covers external harnesses whose compaction logic Molt
 cannot see.

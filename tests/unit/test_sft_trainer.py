@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from contextlib import ExitStack
 from types import SimpleNamespace
 
@@ -252,6 +253,27 @@ def test_backward_divides_main_loss_by_accumulated_gradient():
     loss = (w * 3.0).sum()
     strat.backward(loss, model, optimizer=None)
     assert w.grad.item() == 3.0 / 4
+
+
+def test_optimizer_step_skips_the_update_when_the_gradient_norm_is_not_finite(capsys):
+    # The plain optimizer and the CPU-offloaded one.
+    cpu_offloader = SimpleNamespace(step=lambda optimizer, params: optimizer.step())
+    for offloader in (None, cpu_offloader):
+        model = torch.nn.Linear(2, 1, bias=False)
+        optimizer = torch.optim.SGD(model.parameters(), lr=1.0)
+        before = model.weight.detach().clone()
+        model.weight.grad = torch.tensor([[float("nan"), 1.0]])
+        scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1)
+        strat = _bare_strategy(cp_size=1)
+        strat.max_norm, strat._max_norm_by_optimizer = 1.0, {}
+        strat.device_mesh, strat._optimizer_offloader = None, offloader
+
+        strat.optimizer_step(optimizer, model, scheduler, name="actor", accumulate=False)
+
+        assert math.isnan(strat.get_grad_norm(model))
+        torch.testing.assert_close(model.weight, before)  # no NaN written into the weights
+        assert scheduler.last_epoch == 1 and model.weight.grad is None  # the schedule still advances
+    assert capsys.readouterr().out.count("[actor] gradient norm is nan") == 2
 
 
 def test_fit_logs_the_window_token_mean_not_a_microbatch_fraction():

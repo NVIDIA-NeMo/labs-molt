@@ -241,6 +241,7 @@ class SamplesGenerator:
         prompts_dispatched = 0
         groups_accepted = 0
         groups_completed = 0
+        stalled_s = 0  # how long the wait below has gone without a finished rollout
         drop_counts: Dict[str, int] = defaultdict(int)
         score_stats: Dict[str, float] = defaultdict(float)  # pre-DAPO-filter score stats
         progress = tqdm(
@@ -268,8 +269,12 @@ class SamplesGenerator:
             if not self._inflight_rollouts:
                 break  # dataloader drained and pool empty — emit whatever finished
 
-            # Take the first rollout to finish; the slow ones keep generating in vLLM.
-            ready, self._inflight_rollouts = ray.wait(self._inflight_rollouts, num_returns=1)
+            # Take the first rollout to finish; the slow ones keep generating in vLLM. The rollout client
+            # has no timeout, so a wedged engine, agent or grader would wait here in silence: say so.
+            ready, self._inflight_rollouts = ray.wait(self._inflight_rollouts, num_returns=1, timeout=600)
+            stalled_s = 0 if ready else stalled_s + 600
+            if stalled_s:
+                logger.warning(f"No rollout finished in {stalled_s} s; {len(self._inflight_rollouts)} in flight.")
             for finished_rollout in ready:
                 groups_completed += 1
                 # Dropped groups (filtered, or short of a rollout) come back empty; their
@@ -286,6 +291,15 @@ class SamplesGenerator:
                     self._finished_samples.extend(group_samples)
                     groups_accepted += 1
                     progress.update(1)
+                # A whole pool of rollouts failed before any group was accepted: the agent, router or
+                # engine is broken. Refilling would only drain the dataset and export an untrained model.
+                failed_rollouts = drop_counts.get("runner_error", 0)
+                n_samples = generate_kwargs.get("n_samples_per_prompt", self.args.rollout.n_samples_per_prompt)
+                if not groups_accepted and failed_rollouts >= inflight_capacity * n_samples:
+                    raise RuntimeError(
+                        f"{failed_rollouts} rollouts failed before any group was accepted. The cause is in "
+                        "the '[runner] dropping failed rollout' lines of the log."
+                    )
         progress.close()
 
         # Observability: per-reason drop counts + (when filtering) the pass rate.
@@ -561,6 +575,14 @@ class SamplesGenerator:
                     "misalignment). Increase --max_len or --max_new_tokens."
                 )
                 return None, "vlm_truncation"
+
+        # The training forward marks every placeholder id as a vision position, generated tokens
+        # included. A placeholder the policy sampled has no image behind it, so the vision embeddings
+        # would no longer line up with their positions.
+        action_tokens = (t for start, end in response.action_ranges for t in trajectory_tokens[start:end])
+        if media_ids and any(t in media_ids for t in action_tokens):
+            logger.warning("Skipping rollout: the policy sampled an image/video placeholder token.")
+            return None, "sampled_media_token"
 
         reward_val = _to_scalar(response.reward)
         score_val = _to_scalar(response.scores)

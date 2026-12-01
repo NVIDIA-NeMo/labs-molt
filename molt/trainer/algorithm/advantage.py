@@ -119,11 +119,11 @@ def normalize_advantages(advantages: List[torch.Tensor], ctx: AdvantageContext) 
     return [(a - mean) * rstd for a in advantages]
 
 
-# Estimators that normalize rewards within a prompt group; only these need the
-# rollout-reward merge (one reward per rollout, grouped by prompt). reinforce / gae /
-# on_policy_distill score each sample independently, so in multi-turn rollouts that
-# split one trajectory into several samples they must NOT merge (see compute_advantages).
-GROUP_ADVANTAGE_ESTIMATORS = frozenset({"grpo", "dr_grpo", "reinforce_baseline", "rloo"})
+# Estimators that score each sample independently: in multi-turn rollouts that split one
+# trajectory into several samples they must NOT merge (see compute_advantages_and_returns).
+# Every other name, a registered custom estimator included, gets the rollout-reward merge
+# (one reward per rollout, grouped by prompt), so a baseline counts each rollout once.
+PER_SAMPLE_ADVANTAGE_ESTIMATORS = frozenset({"reinforce", "gae", "on_policy_distill"})
 
 
 # ──────────────────────────────── estimators ────────────────────────────────

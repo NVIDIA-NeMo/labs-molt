@@ -108,7 +108,7 @@ class CriticTrainer:
             self.replay_buffer,
             batch_size=self.replay_buffer.sample_batch_size,
             shuffle=should_shuffle,
-            drop_last=True,
+            drop_last=not self.args.train.force_on_policy,  # as in PolicyTrainer.policy_train
             pin_memory=self.dataloader_pin_memory,
             collate_fn=self.replay_buffer.collate_fn,
         )

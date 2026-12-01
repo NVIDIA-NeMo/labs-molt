@@ -23,11 +23,13 @@ invisible to reward/vllm_kl at run time.
 from types import SimpleNamespace
 
 import pytest
+from datasets import Dataset
 from PIL import Image
 
 from molt.agents.chat_agent import _wire_messages
 from molt.datasets.prompts_dataset import PromptDataset, preprocess_data
-from molt.trainer.rl_trainer import compute_eval_metrics
+from molt.trainer.fsdp import FsdpStrategy
+from molt.trainer.rl_trainer import compute_eval_metrics, prepare_datasets
 
 ROW = {
     "prompt": [
@@ -99,6 +101,29 @@ def test_dataset_row_is_five_tuple_and_collate_matches():
     assert len(item) == 5  # (datasource, prompt, label, images, tools) — dispatch chain contract
     datasources, prompts, labels, images, tools = ds.collate_fn([item])
     assert prompts == [ROW["prompt"]] and images == [["a.png"]] and tools == [TOOLS]
+
+
+# ----------------------------- prepare_datasets ------------------------------
+
+
+def test_eval_only_builds_the_eval_loader_without_a_training_set(tmp_path):
+    Dataset.from_list([{"prompt": "1+1?", "answer": "2"}]).save_to_disk(tmp_path)
+    args = SimpleNamespace(
+        fsdp=SimpleNamespace(),
+        use_ms=False,
+        train=SimpleNamespace(agent_path=None),
+        data=SimpleNamespace(
+            prompt_dataset=None,
+            input_key="prompt",
+            label_key="answer",
+            apply_chat_template=False,
+            dataloader_num_workers=0,
+        ),
+        eval=SimpleNamespace(eval_only=True, dataset=str(tmp_path), split="train"),
+    )
+    prompts_dataloader, eval_dataloader, max_steps = prepare_datasets(FsdpStrategy(args=args), _Tok())
+    assert prompts_dataloader is None and max_steps == 0
+    assert [prompts for _, prompts, *_ in eval_dataloader] == [["1+1?"]]
 
 
 # ------------------------------ _wire_messages -------------------------------

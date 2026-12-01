@@ -231,6 +231,45 @@ def test_unclosed_latex_nest_is_wrong_and_returns() -> None:
 
 
 @pytest.mark.parametrize(
+    "answer",
+    [
+        "2**2**2**2**2**2",  # a tower of powers in Python notation
+        "2^{-9^9}",  # ... and in LaTeX, behind a sign
+        "9**100000000",  # a long exponent
+        "10^{-99999999}",
+        "1e9999999",
+        "99999999!",  # the factorial of a large number
+        "(20!)!",  # ... of a factorial
+        "(9^9)!",  # ... of a power
+        pytest.param("0." + "3" * 50000, id="runaway decimal"),
+    ],
+)
+def test_answer_sympy_cannot_finish_is_not_evaluated(answer):
+    """sympy does not return on any of these in useful time: the filter has to stop them before it starts."""
+    assert not mg._should_allow_eval(f"(0.5)-({mg._normalize(answer)})")
+    assert not mg.answers_match(answer, "0.5")
+
+
+@pytest.mark.parametrize(
+    "answer,target",
+    [
+        ("2^{-10}", r"\frac{1}{1024}"),
+        ("(1/2)**10", r"\frac{1}{1024}"),
+        ("2**(1/2)", r"\sqrt{2}"),
+        (r"3 \times 10^{-2}", "0.03"),
+        ("2.5e-3", "0.0025"),
+        (r"\frac{3!}{4!}", "0.25"),
+        (r"\frac{(n+1)!}{n!}", "n+1"),
+        ("(x^2+1)^2", "x^4+2x^2+1"),
+    ],
+)
+def test_eval_filter_keeps_small_powers_and_factorials(answer, target):
+    pytest.importorskip("sympy")
+    pytest.importorskip("pylatexenc")
+    assert mg.answers_match(answer, target)
+
+
+@pytest.mark.parametrize(
     "response,target,expected_prediction,expected_reward",
     [
         ("<think>180 - 144 = 36</think><answer>36</answer>", "36", "36", 1.0),
@@ -248,6 +287,32 @@ def test_score_response_extracts_answer_tags_and_word_bounded_phrases(
     result = mg.score_response(response, "", {"ground_truth": target})
     assert result["prediction"] == expected_prediction
     assert result["reward"] == expected_reward
+
+
+@pytest.mark.parametrize(
+    "prompt,response,expected_prediction",
+    [
+        # Cut inside the reasoning: its last intermediate number is not an answer.
+        ("", "<think>\nLet me see. 6*7 = 42. Now I should double check with", ""),
+        ("Question<think>\n", "Let me see. 6*7 = 42. Now I should double check with", ""),  # opened by the template
+        ("", "<think>So the answer is 42", ""),
+        ("", r"<think>So \boxed{42}", "42"),  # an explicit marker counts anywhere
+        # Closed reasoning: what follows it beats a box inside it, which is only the last resort.
+        ("", r"<think>maybe \boxed{41}</think> final Answer: 42", "42"),
+        ("Question<think>\n", "6*7 = 41?\n</think>\nThe answer is 42", "42"),
+        ("", r"<think>So \boxed{42}</think>", "42"),
+        ("", "<think>6*7 = 42</think>", ""),
+        # Unchanged: a box or a tag after the reasoning, and a plain last number without tags.
+        ("", r"<think>6*7 = 41?</think>\boxed{42}", "42"),
+        ("", "<think>6*7 = 41?</think><answer>42</answer>", "42"),
+        ("", "6*7 is 42", "42"),
+    ],
+)
+def test_score_response_reads_the_answer_after_the_reasoning(prompt, response, expected_prediction):
+    result = mg.score_response(prompt + response, prompt, {"ground_truth": "42"})
+    assert result["prediction"] == expected_prediction
+    assert result["reward"] == (1.0 if expected_prediction else 0.0)
+    assert result["missing_answer"] == (0.0 if expected_prediction else 1.0)
 
 
 if __name__ == "__main__":

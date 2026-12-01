@@ -15,15 +15,19 @@ optimization overlap. This page covers the switches and how to keep stale sample
 | `--train.force_sync_mode` | off | Frees the rollout slot only after the trainer has refit vLLM, so the next batch is generated with the weights the trainer recomputes it under. |
 | `--train.force_on_policy` | off | Accumulates gradients over the whole rollout batch and takes a single optimizer step. |
 
-The queue size bounds how much work is buffered, and so how many updates a sample can trail the
-trainer by.
+The queue size bounds how many finished batches wait for the trainer. It does not bound how many
+updates a sample trails the trainer by: under `--train.partial_rollout_enable` the sampler keeps
+`--rollout.vllm_generate_batch_size` prompts in flight, and an unfinished one stays there across
+weight syncs until it completes.
 
 ## Partial rollout
 
 With `--train.partial_rollout_enable`, a request that is in progress during a weight sync keeps
 its generated prefix and continues under the new weights. One trajectory can then mix policy
-versions. Molt records how many leading tokens of each action were generated under the old
-weights and drops them from the action mask, so they receive no gradient.
+versions. The tokens generated under the old weights are not masked: the rollout path cannot see
+where in a request the weights changed. They are corrected like any other stale token, by
+[IS correction](is-correction.md) on the log-probability each token was sampled with. The CLI
+rejects partial rollout when neither IS correction nor score centering is on.
 
 Partial rollout cannot be combined with `--train.routing_replay`. Every weight sync preempts the
 requests still in flight, and vLLM frees the routing it captured for a preempted request.
@@ -43,7 +47,14 @@ recipes, FlashREINFORCE and REINFORCE Zero.
 | `mismatch/bitwise_frac` | Fraction of response tokens whose fp32 log-prob bytes differ |
 | `mismatch/abs_diff_mean` | Mean absolute log-prob difference |
 | `mismatch/k3_kl` | k3 estimate of the KL |
-| `is_filter_ratio` | Fraction of sequences removed by the IS-correction gate |
+| `mismatch/is_weight_mean` | Mean importance weight, the ratio of trainer to rollout probability |
+| `mismatch/is_weight_sq_mean` | Mean squared importance weight |
+| `is_filter_ratio` | Fraction outside the IS-correction band: of sequences at `is_correction_level seq` and `geo`, of response tokens at `token` |
 
 `bitwise_frac` is only meaningful in a strictly synchronous run with `--train.force_sync_mode`.
 Under any lag the rollout came from older weights, and the fraction reads about 1.
+
+The two importance-weight moments give the effective sample size as a fraction of the tokens,
+`is_weight_mean² / is_weight_sq_mean`: 1 when every token weighs the same, near 0 when a few
+tokens carry the update. It is the signal to watch when the IS threshold is open
+(`--algo.advantage.is_correction_threshold inf`) and `is_filter_ratio` is 0 by construction.

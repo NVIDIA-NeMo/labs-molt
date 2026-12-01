@@ -25,6 +25,11 @@ Eval sampling falls back to the rollout settings. Override any of them:
 `--ckpt.best_metric_key` names the eval metric that selects the best checkpoint. Left empty, the
 first pass@1 metric is used. Set it to `none` to disable.
 
+The best checkpoint holds the trainer's weights at the time the eval result arrives. Training goes
+on while an eval runs, so they are usually ahead of the evaluated weights: by one update by
+default, by up to `--train.async_queue_size` updates with a larger queue. The two are sure to be
+the same only with `--train.force_sync_mode` and `--train.async_queue_size 1`.
+
 ## Evaluate a checkpoint only
 
 ```bash
@@ -32,7 +37,8 @@ first pass@1 metric is used. Set it to `none` to disable.
 ```
 
 The run scores the dataset once and exits. vLLM already holds the weights, so the trainer is
-never built and its GPUs go to the evaluation.
+never built and its GPUs go to the evaluation. The training set is not loaded, so
+`--data.prompt_dataset` can be left out.
 
 ## Replay a rollout batch
 
@@ -71,7 +77,7 @@ which is faster and fails any sync that does not carry every weight the engine l
 | Metric | Tells you |
 |---|---|
 | `vllm_kl` | How far rollout and trainer log-probs are apart |
-| `is_filter_ratio` | How many sequences the IS-correction gate removed |
+| `is_filter_ratio` | How much falls outside the IS-correction band: sequences, or response tokens at `is_correction_level token` |
 | `rollout/truncated_rate` | How often rollouts hit a length or turn limit |
 
 [Asynchronous training](async-training.md) lists the mismatch metrics in detail.

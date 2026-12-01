@@ -72,4 +72,25 @@ def test_identical_bytes_read_exactly_zero_everywhere():
     rollout = torch.randn(2, 5)
     mask = torch.ones(2, 5, dtype=torch.bool)
     m = mismatch_metrics(rollout, rollout.clone(), mask)
+    # Every importance weight is exactly 1; the difference metrics are exactly 0.
+    assert m.pop("mismatch/is_weight_mean").item() == m.pop("mismatch/is_weight_sq_mean").item() == 1.0
     assert all(v.item() == 0.0 for v in m.values())
+
+
+def test_importance_weight_moments_match_a_direct_computation():
+    rollout = torch.tensor([[-1.0, -2.0, -0.5, -3.0], [-0.1, -4.0, -1.5, -2.5]])
+    d = torch.tensor([[0.3, -0.7, 3.0, 5.0], [-1.2, 0.0, 0.5, -2.0]])  # train - rollout
+    mask = torch.tensor([[True, True, True, False], [True, True, True, True]])
+    m = mismatch_metrics(rollout, rollout + d, mask)
+
+    weights = d[mask].exp()  # the masked token is left out
+    torch.testing.assert_close(m["mismatch/is_weight_mean"], weights.mean())
+    torch.testing.assert_close(m["mismatch/is_weight_sq_mean"], weights.square().mean())
+    # Effective sample size as a fraction of the tokens: one of the seven carries most of the weight.
+    ess = m["mismatch/is_weight_mean"] ** 2 / m["mismatch/is_weight_sq_mean"]
+    assert 1 / 7 < ess.item() < 2 / 7
+
+    # The loss's clamp: a NaN log-ratio weighs 1 and the log-ratio stops at 30.
+    m = mismatch_metrics(torch.zeros(1, 2), torch.tensor([[float("nan"), 40.0]]), torch.ones(1, 2, dtype=torch.bool))
+    torch.testing.assert_close(m["mismatch/is_weight_mean"], (1 + torch.tensor(30.0).exp()) / 2)
+    torch.testing.assert_close(m["mismatch/is_weight_sq_mean"], (1 + torch.tensor(60.0).exp()) / 2)

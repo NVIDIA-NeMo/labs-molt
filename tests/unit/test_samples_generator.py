@@ -90,7 +90,7 @@ def _wire_fake_vllm(generator, monkeypatch, to_sample):
         SimpleNamespace(group_id=prompt) for prompt in prompts
     ]
     monkeypatch.setattr(
-        samples_generator.ray, "wait", lambda handles, num_returns=1: ([handles[0]], list(handles[1:]))
+        samples_generator.ray, "wait", lambda handles, num_returns=1, timeout=None: ([handles[0]], list(handles[1:]))
     )
     monkeypatch.setattr(samples_generator.ray, "get", lambda handle: [(to_sample(handle.group_id), None)])
 
@@ -340,6 +340,26 @@ def test_generate_samples_drops_filtered_groups_and_refills_their_slots(monkeypa
     assert rollout_metrics["rollout/dropped/total"] == 1.0
 
 
+def test_generate_samples_stops_once_a_whole_pool_of_rollouts_failed(monkeypatch):
+    generator = object.__new__(SamplesGenerator)
+    generator.args = SimpleNamespace(
+        rollout=SimpleNamespace(batch_size=3, n_samples_per_prompt=2, vllm_generate_batch_size=3),
+        algo=SimpleNamespace(dynamic_filtering_enable=False),
+    )
+    generator.prompts_dataloader = _prompt_loader(10)
+    _wire_fake_vllm(generator, monkeypatch, _sample)
+
+    # Rollouts dropped for any other reason keep refilling their slots until the dataset is spent.
+    monkeypatch.setattr(samples_generator.ray, "get", lambda handle: [(None, "no_action_tokens")] * 2)
+    samples, rollout_metrics, _, exhausted = generator.generate_samples()
+    assert samples == [] and exhausted and rollout_metrics["rollout/dropped/no_action_tokens"] == 20.0
+
+    # Every rollout failing in the runner stops the run after one pool: 3 prompts x 2 rollouts.
+    monkeypatch.setattr(samples_generator.ray, "get", lambda handle: [(None, "runner_error")] * 2)
+    with pytest.raises(RuntimeError, match="6 rollouts failed before any group was accepted"):
+        generator.generate_samples()
+
+
 def test_dynamic_filtering_counts_compaction_segments_once_per_rollout(monkeypatch):
     generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
@@ -447,6 +467,31 @@ def test_process_response_skips_misaligned_rollout_logprobs():
 
     assert experience is None
     assert drop_reason == "logprob_misalign"
+
+
+def test_process_response_drops_a_rollout_that_sampled_an_image_placeholder():
+    # Token 9 is the image placeholder: in the prompt (position 1) it has an image behind it, among
+    # the generated tokens (action range 3..5) it has none.
+    def process(observation_tokens):
+        return SamplesGenerator._process_response_into_experience(
+            Trajectory(
+                prompt="p",
+                label="l",
+                images=None,
+                observation_text="",
+                observation_tokens=observation_tokens,
+                action_ranges=[(3, 5)],
+                rollout_log_probs=[0.0] * 5,
+                reward=1.0,
+                scores=1.0,
+            ),
+            media_ids={9},
+            truncate_length=8,
+        )
+
+    assert process([0, 9, 2, 3, 9]) == (None, "sampled_media_token")
+    experience, drop_reason = process([0, 9, 2, 3, 4])
+    assert drop_reason is None and experience.response_length.item() == 2
 
 
 def test_warm_resume_state_dict_materializes_lazy_samples(tmp_path, monkeypatch):
@@ -645,3 +690,29 @@ def test_dispatch_always_asks_for_the_sampled_tokens_logprob(monkeypatch):
     generator._dispatch_to_agent_runners(["p"], ["l"])
 
     assert sent[0].logprobs == 1
+
+
+def test_generate_samples_warns_while_no_rollout_finishes(monkeypatch):
+    generator = object.__new__(SamplesGenerator)
+    generator.args = SimpleNamespace(
+        rollout=SimpleNamespace(batch_size=1, n_samples_per_prompt=1, vllm_generate_batch_size=1),
+        algo=SimpleNamespace(dynamic_filtering_enable=False),
+    )
+    generator.prompts_dataloader = _prompt_loader(3)
+    _wire_fake_vllm(generator, monkeypatch, _sample)
+    timed_out = iter([True, True])  # the first two waits end with nothing ready
+
+    def wait(handles, num_returns=1, timeout=None):
+        return ([], handles) if next(timed_out, False) else ([handles[0]], list(handles[1:]))
+
+    monkeypatch.setattr(samples_generator.ray, "wait", wait)
+    warnings = []
+    monkeypatch.setattr(samples_generator.logger, "warning", warnings.append)
+
+    samples, *_ = generator.generate_samples()
+
+    assert [sample.group_ids[0] for sample in samples] == ["p0"]  # it kept waiting for the rollout
+    assert warnings == [
+        "No rollout finished in 600 s; 1 in flight.",
+        "No rollout finished in 1200 s; 1 in flight.",
+    ]

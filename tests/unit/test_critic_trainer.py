@@ -28,6 +28,7 @@ class _Strategy:
         self.args = SimpleNamespace(
             critic=SimpleNamespace(value_clip=0.2, max_epochs=1),
             train=SimpleNamespace(dynamic_batch_enable=False, max_epochs=1, force_on_policy=True),
+            fsdp=SimpleNamespace(cp_size=1, tp_size=1),
         )
         self.dp_size = 1
         self.accumulated_gradient = 1  # what backward() falls back to when the window is not passed
@@ -47,6 +48,16 @@ class _Strategy:
 
     def is_rank_0(self):
         return True
+
+    # One DP rank: the reductions are the identity.
+    def global_token_count(self, count):
+        return count
+
+    def all_reduce(self, data, op="mean"):
+        return data
+
+    def compute_perf_metrics(self, *args, **kwargs):
+        return {}
 
 
 class _Critic(torch.nn.Module):
@@ -92,3 +103,25 @@ def test_critic_backward_gets_the_window_microbatch_count(monkeypatch):
 
     assert strategy.backward_kwargs[-1]["num_microbatches"] == 3
     assert strategy.accumulated_gradient != 3  # the fallback would have scaled the aux gradient wrong
+
+
+def test_force_on_policy_value_train_accumulates_every_sample(monkeypatch):
+    # 5 samples of 4 action tokens in microbatches of 2: the short last microbatch trains too,
+    # shares the window's token count and is the one optimizer step.
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda device: None)
+    trainer, _ = _make_trainer(monkeypatch)
+    trainer.dataloader_pin_memory = False
+    trainer.replay_buffer.sample_batch_size = 2
+    for _ in range(5):
+        trainer.replay_buffer.append(_experience())
+    rows = []
+
+    def training_step(exp, num_tokens, num_microbatches, is_optimizer_step):
+        rows.append((len(exp.sequences), int(num_tokens), num_microbatches, is_optimizer_step))
+        return 0.0, 0.0, None
+
+    trainer.training_step = training_step
+    trainer.value_train()
+
+    assert rows == [(2, 20, 3, False), (2, 20, 3, False), (1, 20, 3, True)]

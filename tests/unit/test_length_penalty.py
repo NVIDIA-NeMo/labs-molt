@@ -11,6 +11,7 @@ import torch
 
 import molt.trainer.rollout.experience_maker as em
 from molt.agents.base import Trajectory
+from molt.trainer.algorithm import advantage
 from molt.trainer.algorithm.experience import Experience
 from molt.trainer.rollout.experience_maker import RemoteExperienceMaker
 
@@ -143,6 +144,51 @@ def test_per_sample_estimators_keep_distinct_rewards(record_rewards, estimator):
     samples = [_sample("A", "g", 1, 100, 1908, True, 0), _sample("A", "g", 1, 100, 600, False, 1)]
     _maker(estimator, stop_properly_penalty_coef=-2).compute_advantages_and_returns(samples)
     torch.testing.assert_close(record_rewards["rewards"], torch.tensor([-2.0, 1.0]))
+
+
+def test_registered_custom_estimator_gets_prompt_groups(monkeypatch):
+    """An estimator registered as the docs show sees the rollouts of a prompt as one group; with
+    singleton groups its group-mean baseline would cancel every reward."""
+    monkeypatch.setattr(advantage, "ADVANTAGE_ESTIMATORS", dict(advantage.ADVANTAGE_ESTIMATORS))
+
+    @advantage.register_advantage_estimator("group_mean")
+    def group_mean(rewards, groups, ctx):
+        advantages = rewards.clone()
+        for group in groups:
+            advantages[group] = rewards[group] - rewards[group].mean()
+        returns = advantage.broadcast_advantages(advantages, ctx)
+        return [ret.clone() for ret in returns], returns
+
+    samples = [_sample("A", "g", 1, 100, 600, False, 0), _sample("B", "g", 0, 100, 600, False, 1)]
+    _maker("group_mean").compute_advantages_and_returns(samples)
+    for s, expected in zip(samples, [0.5, -0.5]):
+        torch.testing.assert_close(s.advantages, torch.full((1, 4), expected))
+
+
+@pytest.mark.parametrize("stamped", [True, False])
+def test_flash_reinforce_single_segment_matches_per_sample_mean(stamped):
+    """One segment per rollout, with or without stamped ids: the batch baseline is bitwise the
+    mean over samples."""
+    rewards = torch.tensor([1.0, 0.0, 0.0])
+    samples = [_sample(f"r{i}", f"g{i}", r, 100, 600, False, i) for i, r in enumerate(rewards)]
+    if not stamped:
+        for s in samples:
+            s.rollout_ids, s.group_ids = [], []
+    _maker("flash_reinforce").compute_advantages_and_returns(samples)
+    for s, expected in zip(samples, rewards - rewards.mean()):
+        assert torch.equal(s.advantages, expected.expand(1, 4))
+
+
+def test_flash_reinforce_counts_a_split_rollout_once():
+    """A rollout split into two segments has one vote in the batch baseline: 1/2, not 2/3."""
+    samples = [
+        _sample("A", "a", 1, 100, 600, False, 0),
+        _sample("A", "a", 1, 100, 600, False, 1),
+        _sample("B", "b", 0, 100, 600, False, 2),
+    ]
+    _maker("flash_reinforce").compute_advantages_and_returns(samples)
+    for s, expected in zip(samples, [0.5, 0.5, -0.5]):
+        torch.testing.assert_close(s.advantages, torch.full((1, 4), expected))
 
 
 def test_disabled_preserves_reward_dtype_and_needs_no_lengths(record_rewards):

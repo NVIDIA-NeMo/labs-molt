@@ -200,12 +200,11 @@ class PolicyTrainer:
         n_tokens = status["num_action_tokens"]
         n_samples = status["num_samples"]
 
-        # Weighted mean of each metric across DP ranks: scale this rank's value by
-        # its local token/sample count, all-reduce the weighted sums together with
-        # the counts (carried as "_num_*" so they ride the same reduce), then divide
-        # by the reduced totals. weight is None means "report as-is" (e.g. lr) -> kept
-        # out of the reduce in last_metrics.
-        reduced_status = {"_num_action_tokens": n_tokens, "_num_samples": n_samples}
+        # Weighted mean of each metric across ranks: this rank sends (value * its local token/sample
+        # count, that count) per key, and a key is summed over the ranks that report it. Gathered, not
+        # all-reduced key by key: an info key only some samples carry can be missing on a rank, and
+        # reduces paired by position would mix metrics. weight None = "report as-is" (e.g. lr).
+        local = {"_num_action_tokens": (n_tokens, 1), "_num_samples": (n_samples, 1)}  # per-rank means
         last_metrics = {}
         for k, value in metrics.items():
             weight = weights[k]
@@ -213,24 +212,16 @@ class PolicyTrainer:
                 last_metrics[k] = value
                 continue
             scale = n_tokens if weight == "token" else n_samples
-            reduced_status[k] = (
-                value.float().mean().item() * scale if isinstance(value, torch.Tensor) else value * scale
-            )
+            mean = value.float().mean().item() if isinstance(value, torch.Tensor) else value
+            local[k] = (mean * scale, scale)
 
-        reduced_status = self.strategy.all_reduce(reduced_status)
-
-        # n_tokens/n_samples above were this rank's local counts; these are the
-        # cross-rank totals that serve as the weighted-mean denominators.
-        total_tokens = reduced_status.pop("_num_action_tokens")
-        total_samples = reduced_status.pop("_num_samples")
+        parts = self.strategy.all_gather_object(local)
         merged_status = {}
-        for k, value in reduced_status.items():
-            denom = total_tokens if weights[k] == "token" else total_samples
-            merged_status[k] = value / denom
+        for k in dict.fromkeys(k for part in parts for k in part):  # rank order: the log keeps its key order
+            pairs = [part[k] for part in parts if k in part]
+            merged_status[k] = sum(total for total, _ in pairs) / sum(count for _, count in pairs)
 
         merged_status.update(last_metrics)
-        merged_status["_num_samples"] = total_samples
-        merged_status["_num_action_tokens"] = total_tokens
         merged_status["_weights"] = weights
 
         short_status = {
@@ -259,7 +250,10 @@ class PolicyTrainer:
             self.replay_buffer,
             batch_size=self.replay_buffer.sample_batch_size,
             shuffle=should_shuffle,
-            drop_last=True,
+            # Force-on-policy trains the whole buffer in one step, its short last microbatch included:
+            # the window takes its denominators from the microbatches it holds, and
+            # balance_experiences gives every rank the same sample count.
+            drop_last=not self.args.train.force_on_policy,
             pin_memory=self.dataloader_pin_memory,
             collate_fn=self.replay_buffer.collate_fn,
         )
