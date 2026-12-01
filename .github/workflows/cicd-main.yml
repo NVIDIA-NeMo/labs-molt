@@ -109,10 +109,13 @@ jobs:
             *) q="" ;;
           esac
           build=false
-          # pulls/N/files answers with an array, compare and commits with {files: [...]}.
-          if [ -n "$q" ] && gh api "$q" --paginate --jq 'if type == "array" then . else .files end | .[].filename' \
-               | grep -qE '^(dockerfile/|requirements\.txt$|setup\.py$|pyproject\.toml$)'; then
-            build=true; IMAGE="molt-e2e:${GITHUB_SHA::8}"
+          if [ -n "$q" ]; then
+            # Listed into a variable first: a failed listing stops the step with its error, instead of reading
+            # as "no image input changed". pulls/N/files answers with an array, compare and commits with {files: [...]}.
+            files=$(gh api "$q" --paginate --jq 'if type == "array" then . else .files end | .[].filename')
+            if grep -qE '^(dockerfile/|requirements\.txt$|setup\.py$|pyproject\.toml$)' <<< "$files"; then
+              build=true; IMAGE="molt-e2e:${GITHUB_SHA::8}"
+            fi
           fi
           echo "image=$IMAGE build=$build"
           { echo "image=$IMAGE"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
