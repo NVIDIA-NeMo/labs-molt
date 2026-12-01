@@ -163,16 +163,23 @@ def mismatch_metrics(rollout_log_probs: torch.Tensor, train_log_probs: torch.Ten
     diagnostics on d = train - rollout: mean |d| and the k3 KL estimate exp(d) - 1 - d. All three
     are masked means, so the token-weighted reduction over microbatches and ranks stays exact
     (a max would not survive that reduction; replay comparisons report it).
+
+    ``is_weight_mean`` and ``is_weight_sq_mean`` are masked means too: the first two moments of the
+    importance weight exp(d), under the loss's clamp on d. mean^2 / sq_mean is the effective sample
+    size as a fraction of the tokens: how concentrated the weights are when no token is filtered.
     """
     valid = mask.bool()
     rollout = rollout_log_probs.float().contiguous()
     train = train_log_probs.detach().float().contiguous()
     d = torch.where(valid, train - rollout, torch.zeros_like(train))
     differs = (rollout.view(torch.int32) != train.view(torch.int32)).float()
+    weight = torch.nan_to_num(d, nan=0.0, posinf=30.0, neginf=-30.0).clamp(min=-30.0, max=30.0).exp()
     return {
         "mismatch/bitwise_frac": masked_mean(differs, valid),
         "mismatch/abs_diff_mean": masked_mean(d.abs(), valid),
         "mismatch/k3_kl": masked_mean(d.exp() - 1 - d, valid),
+        "mismatch/is_weight_mean": masked_mean(weight, valid),
+        "mismatch/is_weight_sq_mean": masked_mean(weight.square(), valid),
     }
 
 
