@@ -93,32 +93,30 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Resolve the image
         id: image
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         env:
-          GH_TOKEN: ${{ github.token }}
           IMAGE: ${{ inputs.image || 'hijkzzz/molt:latest' }}
-          PR: ${{ github.event.pull_request.number }}
-          BEFORE: ${{ github.event.before }}
-        run: |
-          # The files under test: the PR's, or the pushed range's (the head commit alone on a new branch).
-          case "$GITHUB_EVENT_NAME" in
-            pull_request_target) q="repos/$GITHUB_REPOSITORY/pulls/$PR/files" ;;
-            push) case "$BEFORE" in
-                    ''|0000000000000000000000000000000000000000) q="repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" ;;
-                    *) q="repos/$GITHUB_REPOSITORY/compare/$BEFORE...$GITHUB_SHA" ;;
-                  esac ;;
-            *) q="" ;;
-          esac
-          build=false
-          if [ -n "$q" ]; then
-            # Listed into a variable first: a failed listing stops the step with its error, instead of reading
-            # as "no image input changed". pulls/N/files answers with an array, compare and commits with {files: [...]}.
-            files=$(gh api "$q" --paginate --jq 'if type == "array" then . else .files end | .[].filename')
-            if grep -qE '^(dockerfile/|requirements\.txt$|setup\.py$|pyproject\.toml$)' <<< "$files"; then
-              build=true; IMAGE="molt-e2e:${GITHUB_SHA::8}"
-            fi
-          fi
-          echo "image=$IMAGE build=$build"
-          { echo "image=$IMAGE"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+        with:
+          script: |
+            // The files under test: the PR's, or the pushed range's (the head commit alone on a new branch).
+            // Listed with this action's API client, because the runner has no `gh`. A failed listing fails
+            // the step, instead of reading as "no image input changed".
+            const before = context.payload.before;
+            let files = [];
+            if (context.eventName === 'pull_request_target') {
+              files = await github.paginate('GET /repos/{owner}/{repo}/pulls/{pull_number}/files', {
+                ...context.repo, pull_number: context.payload.pull_request.number, per_page: 100,
+              });
+            } else if (context.eventName === 'push') {
+              const range = before && !/^0+$/.test(before) ? `compare/${before}...${context.sha}` : `commits/${context.sha}`;
+              files = (await github.request(`GET /repos/{owner}/{repo}/${range}`, context.repo)).data.files;
+            }
+            const imageInputs = /^(dockerfile\/|requirements\.txt$|setup\.py$|pyproject\.toml$)/;
+            const build = files.some((file) => imageInputs.test(file.filename));
+            const image = build ? `molt-e2e:${context.sha.slice(0, 8)}` : process.env.IMAGE;
+            core.info(`image=${image} build=${build}`);
+            core.setOutput('image', image);
+            core.setOutput('build', build);
       - if: steps.image.outputs.build == 'true'
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Build the image (the change under test touched its inputs)
