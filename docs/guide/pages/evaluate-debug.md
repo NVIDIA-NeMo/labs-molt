@@ -32,7 +32,8 @@ first pass@1 metric is used. Set it to `none` to disable.
 ```
 
 The run scores the dataset once and exits. vLLM already holds the weights, so the trainer is
-never built and its GPUs go to the evaluation.
+never built and its GPUs go to the evaluation. The training set is not loaded, so
+`--data.prompt_dataset` can be left out.
 
 ## Replay a rollout batch
 

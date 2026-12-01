@@ -63,28 +63,6 @@ def prepare_datasets(strategy, tokenizer):
             "server renders them once with the model's own template."
         )
 
-    # prepare datasets
-    train_data = blending_datasets(
-        args.data.prompt_dataset,
-        args.data.prompt_probs,
-        strategy,
-        args.train.seed,
-        max_count=args.data.max_samples,
-        dataset_split=args.data.prompt_split,
-    )
-
-    # Create train dataset
-    train_data = train_data.select(range(min(args.data.max_samples, len(train_data))))
-    prompts_dataset = PromptDataset(train_data, tokenizer, strategy, prerender=prerender)
-    prompts_dataloader = strategy.setup_dataloader(
-        prompts_dataset,
-        batch_size=1,
-        pin_memory=True,
-        shuffle=True,
-        collate_fn=prompts_dataset.collate_fn,
-        num_workers=args.data.dataloader_num_workers,
-    )
-
     # Create eval dataset if eval data exists
     if getattr(args.eval, "dataset", None):
         eval_data = blending_datasets(
@@ -107,6 +85,33 @@ def prepare_datasets(strategy, tokenizer):
         )
     else:
         eval_dataloader = None
+
+    # A score-only run never draws a training prompt: it loads no training set
+    # (--data.prompt_dataset may be unset) and has no schedule to size.
+    if args.eval.eval_only:
+        return None, eval_dataloader, 0
+
+    # prepare datasets
+    train_data = blending_datasets(
+        args.data.prompt_dataset,
+        args.data.prompt_probs,
+        strategy,
+        args.train.seed,
+        max_count=args.data.max_samples,
+        dataset_split=args.data.prompt_split,
+    )
+
+    # Create train dataset
+    train_data = train_data.select(range(min(args.data.max_samples, len(train_data))))
+    prompts_dataset = PromptDataset(train_data, tokenizer, strategy, prerender=prerender)
+    prompts_dataloader = strategy.setup_dataloader(
+        prompts_dataset,
+        batch_size=1,
+        pin_memory=True,
+        shuffle=True,
+        collate_fn=prompts_dataset.collate_fn,
+        num_workers=args.data.dataloader_num_workers,
+    )
 
     if args.train.force_on_policy:
         # On-policy: one optimizer step per rollout batch (per epoch), regardless
