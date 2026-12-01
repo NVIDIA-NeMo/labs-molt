@@ -136,8 +136,8 @@ re-rendering an earlier assistant turn without its thinking block.
 
 The server detects this. When a request rewrites the prefix instead of extending it, the server
 seals the current segment and starts a new token-exact one. One rollout then yields several
-segments that share its reward and `rollout_id`. Group baselines count one reward per rollout,
-and every segment still contributes its generated tokens to the gradient.
+segments that share its reward and `rollout_id`. Group and batch baselines count one reward per
+rollout, and every segment still contributes its generated tokens to the gradient.
 
 No agent-side change is needed. This also covers external harnesses whose compaction logic Molt
 cannot see.
