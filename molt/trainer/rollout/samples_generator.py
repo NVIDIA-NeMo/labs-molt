@@ -241,6 +241,7 @@ class SamplesGenerator:
         prompts_dispatched = 0
         groups_accepted = 0
         groups_completed = 0
+        stalled_s = 0  # how long the wait below has gone without a finished rollout
         drop_counts: Dict[str, int] = defaultdict(int)
         score_stats: Dict[str, float] = defaultdict(float)  # pre-DAPO-filter score stats
         progress = tqdm(
@@ -268,8 +269,12 @@ class SamplesGenerator:
             if not self._inflight_rollouts:
                 break  # dataloader drained and pool empty — emit whatever finished
 
-            # Take the first rollout to finish; the slow ones keep generating in vLLM.
-            ready, self._inflight_rollouts = ray.wait(self._inflight_rollouts, num_returns=1)
+            # Take the first rollout to finish; the slow ones keep generating in vLLM. The rollout client
+            # has no timeout, so a wedged engine, agent or grader would wait here in silence: say so.
+            ready, self._inflight_rollouts = ray.wait(self._inflight_rollouts, num_returns=1, timeout=600)
+            stalled_s = 0 if ready else stalled_s + 600
+            if stalled_s:
+                logger.warning(f"No rollout finished in {stalled_s} s; {len(self._inflight_rollouts)} in flight.")
             for finished_rollout in ready:
                 groups_completed += 1
                 # Dropped groups (filtered, or short of a rollout) come back empty; their

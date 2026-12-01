@@ -90,7 +90,7 @@ def _wire_fake_vllm(generator, monkeypatch, to_sample):
         SimpleNamespace(group_id=prompt) for prompt in prompts
     ]
     monkeypatch.setattr(
-        samples_generator.ray, "wait", lambda handles, num_returns=1: ([handles[0]], list(handles[1:]))
+        samples_generator.ray, "wait", lambda handles, num_returns=1, timeout=None: ([handles[0]], list(handles[1:]))
     )
     monkeypatch.setattr(samples_generator.ray, "get", lambda handle: [(to_sample(handle.group_id), None)])
 
@@ -690,3 +690,29 @@ def test_dispatch_always_asks_for_the_sampled_tokens_logprob(monkeypatch):
     generator._dispatch_to_agent_runners(["p"], ["l"])
 
     assert sent[0].logprobs == 1
+
+
+def test_generate_samples_warns_while_no_rollout_finishes(monkeypatch):
+    generator = object.__new__(SamplesGenerator)
+    generator.args = SimpleNamespace(
+        rollout=SimpleNamespace(batch_size=1, n_samples_per_prompt=1, vllm_generate_batch_size=1),
+        algo=SimpleNamespace(dynamic_filtering_enable=False),
+    )
+    generator.prompts_dataloader = _prompt_loader(3)
+    _wire_fake_vllm(generator, monkeypatch, _sample)
+    timed_out = iter([True, True])  # the first two waits end with nothing ready
+
+    def wait(handles, num_returns=1, timeout=None):
+        return ([], handles) if next(timed_out, False) else ([handles[0]], list(handles[1:]))
+
+    monkeypatch.setattr(samples_generator.ray, "wait", wait)
+    warnings = []
+    monkeypatch.setattr(samples_generator.logger, "warning", warnings.append)
+
+    samples, *_ = generator.generate_samples()
+
+    assert [sample.group_ids[0] for sample in samples] == ["p0"]  # it kept waiting for the rollout
+    assert warnings == [
+        "No rollout finished in 600 s; 1 in flight.",
+        "No rollout finished in 1200 s; 1 in flight.",
+    ]
