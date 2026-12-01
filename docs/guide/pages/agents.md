@@ -126,6 +126,7 @@ reply is the agent's decision.
 | The client hangs up before the reply arrives | Nothing is recorded. |
 | A system error: 5xx or a dropped connection | Molt retries 20 times, a second apart, then fails the rollout. |
 | A training group loses a rollout | The whole group is dropped and its slot refilled with a fresh prompt. Eval keeps the rollouts it has. |
+| Rollouts keep failing in training | Once a full pool of rollouts (`--rollout.vllm_generate_batch_size` × `--rollout.n_samples_per_prompt`) has failed before any group of the batch was accepted, the run stops with an error. The cause is in the `[runner] dropping failed rollout` log lines. |
 
 ## Context compaction
 

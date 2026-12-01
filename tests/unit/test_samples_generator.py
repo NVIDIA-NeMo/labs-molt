@@ -340,6 +340,26 @@ def test_generate_samples_drops_filtered_groups_and_refills_their_slots(monkeypa
     assert rollout_metrics["rollout/dropped/total"] == 1.0
 
 
+def test_generate_samples_stops_once_a_whole_pool_of_rollouts_failed(monkeypatch):
+    generator = object.__new__(SamplesGenerator)
+    generator.args = SimpleNamespace(
+        rollout=SimpleNamespace(batch_size=3, n_samples_per_prompt=2, vllm_generate_batch_size=3),
+        algo=SimpleNamespace(dynamic_filtering_enable=False),
+    )
+    generator.prompts_dataloader = _prompt_loader(10)
+    _wire_fake_vllm(generator, monkeypatch, _sample)
+
+    # Rollouts dropped for any other reason keep refilling their slots until the dataset is spent.
+    monkeypatch.setattr(samples_generator.ray, "get", lambda handle: [(None, "no_action_tokens")] * 2)
+    samples, rollout_metrics, _, exhausted = generator.generate_samples()
+    assert samples == [] and exhausted and rollout_metrics["rollout/dropped/no_action_tokens"] == 20.0
+
+    # Every rollout failing in the runner stops the run after one pool: 3 prompts x 2 rollouts.
+    monkeypatch.setattr(samples_generator.ray, "get", lambda handle: [(None, "runner_error")] * 2)
+    with pytest.raises(RuntimeError, match="6 rollouts failed before any group was accepted"):
+        generator.generate_samples()
+
+
 def test_dynamic_filtering_counts_compaction_segments_once_per_rollout(monkeypatch):
     generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(

@@ -286,6 +286,15 @@ class SamplesGenerator:
                     self._finished_samples.extend(group_samples)
                     groups_accepted += 1
                     progress.update(1)
+                # A whole pool of rollouts failed before any group was accepted: the agent, router or
+                # engine is broken. Refilling would only drain the dataset and export an untrained model.
+                failed_rollouts = drop_counts.get("runner_error", 0)
+                n_samples = generate_kwargs.get("n_samples_per_prompt", self.args.rollout.n_samples_per_prompt)
+                if not groups_accepted and failed_rollouts >= inflight_capacity * n_samples:
+                    raise RuntimeError(
+                        f"{failed_rollouts} rollouts failed before any group was accepted. The cause is in "
+                        "the '[runner] dropping failed rollout' lines of the log."
+                    )
         progress.close()
 
         # Observability: per-reason drop counts + (when filtering) the pass rate.
