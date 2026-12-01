@@ -231,6 +231,45 @@ def test_unclosed_latex_nest_is_wrong_and_returns() -> None:
 
 
 @pytest.mark.parametrize(
+    "answer",
+    [
+        "2**2**2**2**2**2",  # a tower of powers in Python notation
+        "2^{-9^9}",  # ... and in LaTeX, behind a sign
+        "9**100000000",  # a long exponent
+        "10^{-99999999}",
+        "1e9999999",
+        "99999999!",  # the factorial of a large number
+        "(20!)!",  # ... of a factorial
+        "(9^9)!",  # ... of a power
+        pytest.param("0." + "3" * 50000, id="runaway decimal"),
+    ],
+)
+def test_answer_sympy_cannot_finish_is_not_evaluated(answer):
+    """sympy does not return on any of these in useful time: the filter has to stop them before it starts."""
+    assert not mg._should_allow_eval(f"(0.5)-({mg._normalize(answer)})")
+    assert not mg.answers_match(answer, "0.5")
+
+
+@pytest.mark.parametrize(
+    "answer,target",
+    [
+        ("2^{-10}", r"\frac{1}{1024}"),
+        ("(1/2)**10", r"\frac{1}{1024}"),
+        ("2**(1/2)", r"\sqrt{2}"),
+        (r"3 \times 10^{-2}", "0.03"),
+        ("2.5e-3", "0.0025"),
+        (r"\frac{3!}{4!}", "0.25"),
+        (r"\frac{(n+1)!}{n!}", "n+1"),
+        ("(x^2+1)^2", "x^4+2x^2+1"),
+    ],
+)
+def test_eval_filter_keeps_small_powers_and_factorials(answer, target):
+    pytest.importorskip("sympy")
+    pytest.importorskip("pylatexenc")
+    assert mg.answers_match(answer, target)
+
+
+@pytest.mark.parametrize(
     "response,target,expected_prediction,expected_reward",
     [
         ("<think>180 - 144 = 36</think><answer>36</answer>", "36", "36", 1.0),
