@@ -469,6 +469,31 @@ def test_process_response_skips_misaligned_rollout_logprobs():
     assert drop_reason == "logprob_misalign"
 
 
+def test_process_response_drops_a_rollout_that_sampled_an_image_placeholder():
+    # Token 9 is the image placeholder: in the prompt (position 1) it has an image behind it, among
+    # the generated tokens (action range 3..5) it has none.
+    def process(observation_tokens):
+        return SamplesGenerator._process_response_into_experience(
+            Trajectory(
+                prompt="p",
+                label="l",
+                images=None,
+                observation_text="",
+                observation_tokens=observation_tokens,
+                action_ranges=[(3, 5)],
+                rollout_log_probs=[0.0] * 5,
+                reward=1.0,
+                scores=1.0,
+            ),
+            media_ids={9},
+            truncate_length=8,
+        )
+
+    assert process([0, 9, 2, 3, 9]) == (None, "sampled_media_token")
+    experience, drop_reason = process([0, 9, 2, 3, 4])
+    assert drop_reason is None and experience.response_length.item() == 2
+
+
 def test_warm_resume_state_dict_materializes_lazy_samples(tmp_path, monkeypatch):
     """Under distributed rollout every finished sample is offloaded (heavy_ref set). state_dict()
     must MATERIALIZE a local copy (copy + reload) so the warm buffer survives a runner restart,

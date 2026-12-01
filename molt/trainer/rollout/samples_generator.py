@@ -571,6 +571,14 @@ class SamplesGenerator:
                 )
                 return None, "vlm_truncation"
 
+        # The training forward marks every placeholder id as a vision position, generated tokens
+        # included. A placeholder the policy sampled has no image behind it, so the vision embeddings
+        # would no longer line up with their positions.
+        action_tokens = (t for start, end in response.action_ranges for t in trajectory_tokens[start:end])
+        if media_ids and any(t in media_ids for t in action_tokens):
+            logger.warning("Skipping rollout: the policy sampled an image/video placeholder token.")
+            return None, "sampled_media_token"
+
         reward_val = _to_scalar(response.reward)
         score_val = _to_scalar(response.scores)
 
