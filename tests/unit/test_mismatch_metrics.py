@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -72,4 +73,23 @@ def test_identical_bytes_read_exactly_zero_everywhere():
     rollout = torch.randn(2, 5)
     mask = torch.ones(2, 5, dtype=torch.bool)
     m = mismatch_metrics(rollout, rollout.clone(), mask)
-    assert all(v.item() == 0.0 for v in m.values())
+    assert not any(v.any() for v in m.values())
+
+
+def test_bern_kl_is_the_two_outcome_kl_averaged_inside_each_response():
+    rollout = torch.tensor([[0.5, 0.5, 0.9], [0.8, 0.8, 0.8]]).log()
+    train = torch.tensor([[0.25, 0.5, 0.9], [0.8, 0.4, 0.2]]).log()
+    mask = torch.tensor([[True, True, False], [True, True, True]])
+
+    def two_outcome_kl(mu: float, pi: float) -> float:
+        return mu * math.log(mu / pi) + (1 - mu) * math.log((1 - mu) / (1 - pi))
+
+    expected = torch.tensor([two_outcome_kl(0.5, 0.25) / 2, (two_outcome_kl(0.8, 0.4) + two_outcome_kl(0.8, 0.2)) / 3])
+    assert torch.allclose(mismatch_metrics(rollout, train, mask)["mismatch/bern_kl"], expected, atol=1e-6)
+
+
+def test_bern_kl_stays_finite_when_a_probability_rounds_to_one():
+    rollout = torch.tensor([[-1e-6, 0.0]])
+    train = torch.tensor([[0.0, -1e-6]])
+    value = mismatch_metrics(rollout, train, torch.ones(1, 2, dtype=torch.bool))["mismatch/bern_kl"]
+    assert torch.isfinite(value).all() and 0 <= value.item() < 1e-5

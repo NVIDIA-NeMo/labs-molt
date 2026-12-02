@@ -680,6 +680,10 @@ class GenerateSamplesActor:
         # normal eval_steps multiples a continuous run would hit (no per-resume eval).
         # Fresh runs are already in sync (step-0 baseline + _next_eval_step=eval_steps).
         eval_synced = fresh_start
+        # MOLT_EVAL_AT_RESUME_STEP=<restored global step>: the previous process of this run ended before the
+        # evaluation of that step was finished, so it runs before the first rollout. The first slot token of a
+        # resumed run carries 0 (see above) and the engines already hold the restored weights.
+        resume_eval_step = 0 if fresh_start else int(os.environ.get("MOLT_EVAL_AT_RESUME_STEP", "0"))
         for ep in range(episode, self.args.train.num_episodes):
             # Reshuffle prompts each episode (seed+epoch); without this every
             # episode replays the identical order. The generator rebuilds its
@@ -702,6 +706,10 @@ class GenerateSamplesActor:
                 _slot_wait_t0 = time.time()
                 global_step = self.rollout_slots.get(block=True)
                 vllm_idle_wait = time.time() - _slot_wait_t0
+
+                if resume_eval_step > 0:
+                    global_step, self._next_eval_step, eval_synced = resume_eval_step, resume_eval_step, True
+                    resume_eval_step = 0
 
                 # Resume sync (once): advance the eval threshold to the next eval_steps
                 # multiple after the restored step, so a resubmit doesn't trigger an

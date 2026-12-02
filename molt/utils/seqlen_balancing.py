@@ -173,3 +173,32 @@ def get_minimum_num_micro_batch_size(total_lengths, max_tokens_per_gpu, cp_size,
             batches.append(l)
 
     return len(batches)
+
+
+def get_padded_token_budget_partitions(seqlen_list: List[int], max_padded_tokens: int) -> List[List[int]]:
+    """Group sequence indices, longest first, so that each group padded to its longest sequence fits the budget.
+
+    A sequence longer than the budget forms a group of its own.
+    eg: [9, 2, 8, 3, 2], budget 16 -> [[0], [2, 3], [1, 4]] (padded sizes 9, 16, 4).
+    """
+    order = sorted(range(len(seqlen_list)), key=lambda idx: -seqlen_list[idx])
+    partitions: List[List[int]] = []
+    for idx in order:
+        if partitions and (len(partitions[-1]) + 1) * seqlen_list[partitions[-1][0]] <= max_padded_tokens:
+            partitions[-1].append(idx)
+        else:
+            partitions.append([idx])
+    return partitions
+
+
+def split_partitions_to_count(partitions: List[List[int]], count: int) -> List[List[int]]:
+    """Halve the groups with the most sequences until there are ``count`` groups; the group order is kept."""
+    partitions = [list(partition) for partition in partitions]
+    while len(partitions) < count:
+        largest = max(range(len(partitions)), key=lambda i: len(partitions[i]))
+        group = partitions[largest]
+        if len(group) < 2:
+            raise ValueError(f"cannot split {sum(len(p) for p in partitions)} sequences into {count} groups")
+        half = len(group) // 2
+        partitions[largest : largest + 1] = [group[:half], group[half:]]
+    return partitions

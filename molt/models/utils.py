@@ -163,16 +163,28 @@ def mismatch_metrics(rollout_log_probs: torch.Tensor, train_log_probs: torch.Ten
     diagnostics on d = train - rollout: mean |d| and the k3 KL estimate exp(d) - 1 - d. All three
     are masked means, so the token-weighted reduction over microbatches and ranks stays exact
     (a max would not survive that reduction; replay comparisons report it).
+
+    ``bern_kl`` is the rollout-learner KL of REINFORCE-K: the KL from the engine to this forward over the
+    two outcomes {sampled token, any other token}, averaged over the tokens of each response. It has one
+    value per response, so its reduction is the mean over responses.
     """
     valid = mask.bool()
     rollout = rollout_log_probs.float().contiguous()
     train = train_log_probs.detach().float().contiguous()
     d = torch.where(valid, train - rollout, torch.zeros_like(train))
     differs = (rollout.view(torch.int32) != train.view(torch.int32)).float()
+    # 1 - p has no more resolution than fp32 near p = 1; the floor keeps log(1 - p) finite there.
+    floor = torch.finfo(torch.float32).eps / 2
+    rollout_other = (-torch.expm1(rollout.double())).clamp_min(floor)
+    train_other = (-torch.expm1(train.double())).clamp_min(floor)
+    bernoulli = rollout.double().exp() * (rollout.double() - train.double())
+    bernoulli = bernoulli + rollout_other * (rollout_other.log() - train_other.log())
+    bernoulli = torch.where(valid, bernoulli, torch.zeros_like(bernoulli))
     return {
         "mismatch/bitwise_frac": masked_mean(differs, valid),
         "mismatch/abs_diff_mean": masked_mean(d.abs(), valid),
         "mismatch/k3_kl": masked_mean(d.exp() - 1 - d, valid),
+        "mismatch/bern_kl": (bernoulli.sum(-1) / valid.sum(-1).clamp_min(1)).float(),
     }
 
 

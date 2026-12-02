@@ -28,7 +28,12 @@ from molt.trainer.algorithm.experience import (
     remove_padding_in_sequences,
     split_experience_batch,
 )
-from molt.utils.seqlen_balancing import get_minimum_num_micro_batch_size, get_seqlen_balanced_partitions
+from molt.utils.seqlen_balancing import (
+    get_minimum_num_micro_batch_size,
+    get_padded_token_budget_partitions,
+    get_seqlen_balanced_partitions,
+    split_partitions_to_count,
+)
 
 
 class NaiveReplayBuffer:
@@ -89,6 +94,20 @@ class NaiveReplayBuffer:
         if self.dynamic_batch:
             batch = batch[0]
         return make_experience_batch(batch)
+
+    def setup_padded_token_budget(self, strategy, max_padded_tokens: int) -> None:
+        """Microbatches of similar-length samples, as many per microbatch as fit the padded-token budget.
+
+        For padded (not packed) training batches under force_on_policy, where the whole buffer is one
+        optimizer step. Every DP rank runs the same number of microbatches (the largest any rank needs).
+        """
+        lengths = [int(sample.total_length.item()) for sample in self.items]
+        partitions = get_padded_token_budget_partitions(lengths, max_padded_tokens)
+        count = torch.tensor([len(partitions)], dtype=torch.int, device=torch.cuda.current_device())
+        count = int(strategy.all_reduce(count, op="max").item())
+        self.dynamic_indices = split_partitions_to_count(partitions, count)
+        self.dynamic_batch = True
+        self.sample_batch_size = 1
 
     def setup_dynamic_batch(self, strategy):
         args = strategy.args

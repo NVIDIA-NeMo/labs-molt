@@ -437,6 +437,10 @@ class BaseModel(nn.Module):
             # rollout-vs-train logprobs diverge and vllm_kl climbs. Matches slime/verl.
             # Override: MOLT_GATE_PRECISION.
             backend_cfg["gate_precision"] = os.environ.get("MOLT_GATE_PRECISION", "float32")
+            # MOLT_BACKEND_OVERRIDES: path of a JSON file merged into the AutoModel backend block (experimental
+            # switches such as a model's own attention kernel).
+            if os.environ.get("MOLT_BACKEND_OVERRIDES"):
+                backend_cfg.update(json.loads(Path(os.environ["MOLT_BACKEND_OVERRIDES"]).read_text()))
             attn_for_from_pretrained = "sdpa"
             backend_kwarg = {"backend": BackendConfig(**backend_cfg)}
             if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:

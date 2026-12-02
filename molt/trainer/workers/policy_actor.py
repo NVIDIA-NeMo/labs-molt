@@ -91,7 +91,9 @@ def _dither_expert_masters(actor, seed: int) -> None:
     """Move every Transformer Engine expert master to a random position inside its rounding cell.
 
     The released experts sit at the centres of their 4-bit cells, where small updates never change a code.
-    The spread masters quantize to the same values (checked here for every weight).
+    The spread masters quantize to the same values (checked here for every weight). With several
+    data-parallel groups a weight is split over the ranks that hold it: each of them spreads the
+    gathered weight with the same random numbers and keeps its own part.
     """
     import re
     import sys
@@ -100,12 +102,13 @@ def _dither_expert_masters(actor, seed: int) -> None:
     sys.path.insert(0, os.environ["MOLT_PACK_EXPERTS_DIR"])
     import dither_masters as dm
     import pack_experts as pe
+    from torch.distributed.tensor import DTensor, distribute_tensor
 
     begin = time.time()
     first_mxfp8 = int(os.environ["MOLT_MXFP8_FIRST_LAYER"])
     nvfp4, mxfp8 = pe.nvfp4_quantizer(), pe.mxfp8_quantizer()
     rank = torch.distributed.get_rank()
-    generator = torch.Generator(device="cuda").manual_seed(seed * 100003 + rank)
+    generator, owner = None, rank
     weights, moved, worst = 0, 0.0, 0.0
     with torch.no_grad():
         for name, experts in actor.model.named_modules():
@@ -115,7 +118,11 @@ def _dither_expert_masters(actor, seed: int) -> None:
             for linear in (experts.gate_up_linear, experts.down_linear):
                 for local in range(experts.num_local_experts):
                     parameter = getattr(linear, f"weight{local}")
-                    original = parameter.detach().float()
+                    split = isinstance(parameter, DTensor)
+                    if generator is None:
+                        owner = int(parameter.device_mesh.mesh.min()) if split else rank
+                        generator = torch.Generator(device="cuda").manual_seed(seed * 100003 + owner)
+                    original = (parameter.full_tensor() if split else parameter).detach().float()
                     if int(match.group(1)) >= first_mxfp8:
                         spread = dm.dither_mxfp8(original, mxfp8, generator)
                         before = pe.decode_mxfp8(*pe.pack_mxfp8(original, mxfp8))
@@ -126,10 +133,18 @@ def _dither_expert_masters(actor, seed: int) -> None:
                         after = pe.decode_nvfp4(*pe.pack_nvfp4(spread, nvfp4))
                     worst = max(worst, float((after - before).abs().max()), float((before - original).abs().max()))
                     moved += float((spread - original).abs().mean() / original.abs().mean())
-                    parameter.copy_(spread.to(parameter.dtype))
+                    spread = spread.to(parameter.dtype)
+                    if split:
+                        part = distribute_tensor(spread, parameter.device_mesh, parameter.placements)
+                        parameter.to_local().copy_(part.to_local())
+                        if not torch.equal(parameter.full_tensor(), spread):
+                            raise RuntimeError(f"{name}: the ranks holding weight{local} spread it differently")
+                    else:
+                        parameter.copy_(spread)
                     weights += 1
     print(
-        f"[dither] rank {rank}: {weights} expert weights ({parameter.dtype}) spread in {time.time() - begin:.0f} s; "
+        f"[dither] rank {rank} (random stream {owner}): {weights} expert weights ({parameter.dtype}) spread in "
+        f"{time.time() - begin:.0f} s; "
         f"largest change of the quantized values {worst:.1e}; mean |master change| / mean |weight| {moved / max(weights, 1):.3f}",
         flush=True,
     )
@@ -324,6 +339,14 @@ class PolicyTrainer:
             self.replay_buffer.setup_dynamic_batch(self.strategy)
 
         should_shuffle = get_model_parallel_size(self.args) <= 1 and not self.args.train.dynamic_batch_enable
+        padded_token_budget = int(os.environ.get("MOLT_PADDED_TOKEN_BUDGET", "0"))
+        if padded_token_budget and not self.args.train.dynamic_batch_enable:
+            if not self.args.train.force_on_policy:
+                raise ValueError("MOLT_PADDED_TOKEN_BUDGET needs --train.force_on_policy (one step per rollout).")
+            # Short sequences share large microbatches and long ones small microbatches. The loss is
+            # normalized by the counts of the whole optimizer step, so the grouping does not change it.
+            should_shuffle = False
+            self.replay_buffer.setup_padded_token_budget(self.strategy, padded_token_budget)
         dataloader = DataLoader(
             self.replay_buffer,
             batch_size=self.replay_buffer.sample_batch_size,
