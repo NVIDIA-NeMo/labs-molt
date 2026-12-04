@@ -34,6 +34,15 @@ selection ([arXiv:2510.11370](https://arxiv.org/abs/2510.11370)).
   its natural selection.
 - **A looped model replays every pass.** Inkling 2 runs its core layers once per pass, and each
   pass replays the selection the engine made in that pass.
+- **A multi-turn rollout replays each token's first routing.** A token keeps the selection of the
+  turn that first produced it. When the engine re-processes earlier turns (a prefix cache that
+  resumes only at coarse boundaries, as for recurrent-state layers), a later turn ran on a
+  different selection than the one replayed. `--train.routing_replay_per_turn` trains every turn
+  as its own sample under its own request's routing; the turns share the rollout's reward. It
+  costs one extra training forward over the earlier turns per later turn, applies to `Env` agents,
+  and needs `--train.force_on_policy`. The sample count per step then varies: the trainer drops
+  the remainder that does not divide across the data-parallel ranks, and per-sample metrics such
+  as the response length count turns, not rollouts.
 - **It cannot be combined with `--train.partial_rollout_enable`**. Every weight sync preempts the
   requests still in flight, and vLLM frees the routing it captured for a preempted request.
 - **It needs AutoModel's `RouterReplay`**, in `nemo_automodel.components.moe.router_replay`.

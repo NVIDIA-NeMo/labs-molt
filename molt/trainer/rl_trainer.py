@@ -635,6 +635,7 @@ class GenerateSamplesActor:
                 strategy.args.train.agent_path,
                 router_url,
                 model_path=pretrain,
+                routing_replay_per_turn=strategy.args.train.routing_replay_per_turn,
             )
             for _ in range(num_runners)
         ]

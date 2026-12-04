@@ -88,8 +88,12 @@ concatenating reconstructs the sequence (a unified-array engine returns it all o
 the completion, with no prompt split).
 We lay it down first-writer-wins so each token keeps the routing from the turn
 that first produced it, leaving positions the engine gave no routing for as None
-(a sentinel downstream, so the training forward routes them naturally). No-op when
-capture is off. Call AFTER :meth:`append_action` so the generated positions exist.
+(a sentinel downstream, so the training forward routes them naturally). A later turn
+is then replayed with routing its own request did not use wherever the engine
+re-processed earlier tokens; ``--train.routing_replay_per_turn`` avoids that by giving
+each turn a trajectory of its own, which this fills from that turn's request alone.
+No-op when capture is off. Call AFTER :meth:`append_action` so the generated
+positions exist.
 ```
 
 ## `Env`

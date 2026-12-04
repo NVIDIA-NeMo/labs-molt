@@ -38,7 +38,7 @@ import asyncio
 import concurrent.futures
 from abc import ABC, abstractmethod
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 from uuid import uuid4
 
@@ -193,8 +193,12 @@ class Trajectory:
         the completion, with no prompt split).
         We lay it down first-writer-wins so each token keeps the routing from the turn
         that first produced it, leaving positions the engine gave no routing for as None
-        (a sentinel downstream, so the training forward routes them naturally). No-op when
-        capture is off. Call AFTER :meth:`append_action` so the generated positions exist.
+        (a sentinel downstream, so the training forward routes them naturally). A later turn
+        is then replayed with routing its own request did not use wherever the engine
+        re-processed earlier tokens; ``--train.routing_replay_per_turn`` avoids that by giving
+        each turn a trajectory of its own, which this fills from that turn's request alone.
+        No-op when capture is off. Call AFTER :meth:`append_action` so the generated
+        positions exist.
         """
         gen = getattr(request_output.outputs[0], "routed_experts", None)
         if gen is None:
@@ -310,6 +314,8 @@ def load_agent_runner(agent_path: str) -> Runner:
 # tokenization, multimodal accounting, and per-turn budget enforcement.
 # ---------------------------------------------------------------------------
 class StepEnvRunner(Runner):
+    routing_replay_per_turn = False  # --train.routing_replay_per_turn, set by AgentRunnerActor
+
     def __init__(self, env_cls):
         assert issubclass(env_cls, Env), "env_cls must inherit from Env"
         self.env_cls = env_cls
@@ -376,6 +382,7 @@ class StepEnvRunner(Runner):
 
             # Per-turn cap; remaining context dominates if smaller.
             per_turn_cap = sampling_params.max_tokens
+            earlier_turns = []  # --train.routing_replay_per_turn: the finished turns' samples
 
             while True:
                 remaining = max_length - len(trajectory.observation_tokens) - trajectory.image_budget
@@ -389,6 +396,24 @@ class StepEnvRunner(Runner):
                 min_tokens = getattr(turn_sp, "min_tokens", None)
                 if min_tokens is not None and min_tokens > turn_sp.max_tokens:
                     turn_sp.min_tokens = turn_sp.max_tokens
+
+                if self.routing_replay_per_turn and trajectory.action_ranges:
+                    # The engine re-processes the earlier tokens its prefix cache cannot resume and
+                    # may route them differently than the turn that generated them. Close that
+                    # turn's sample and generate this one on a copy without routing, so each turn
+                    # is trained under the routing its own request ran with.
+                    earlier_turns.append(trajectory)
+                    log_probs, top_logprobs = trajectory.rollout_log_probs, trajectory.rollout_top_logprobs
+                    trajectory = replace(
+                        trajectory,
+                        observation_tokens=list(trajectory.observation_tokens),
+                        pil_images=list(trajectory.pil_images),
+                        action_ranges=[],
+                        off_policy_action_lens=[],
+                        rollout_log_probs=list(log_probs) if log_probs is not None else None,
+                        rollout_top_logprobs=[] if top_logprobs is not None else None,
+                        routed_experts=None,
+                    )
 
                 mm_data = {"image": trajectory.pil_images} if trajectory.pil_images else None
                 request_output, off_policy_len = await llm_engine.generate(
@@ -450,7 +475,10 @@ class StepEnvRunner(Runner):
                     trajectory.truncated = trajectory.truncated or result.truncated
                     break
 
-            return trajectory
+            # One rollout, one reward: every turn's sample carries the terminal values.
+            for turn in earlier_turns:
+                turn.reward, turn.scores, turn.extra_logs = trajectory.reward, trajectory.scores, trajectory.extra_logs
+            return [*earlier_turns, trajectory] if earlier_turns else trajectory
         finally:
             # An env can own OS resources (a subprocess, a VM, a browser), and episodes routinely
             # exit without step() ever returning terminated/truncated (context exhaustion,
