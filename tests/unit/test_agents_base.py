@@ -16,6 +16,7 @@
 import asyncio
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -146,3 +147,67 @@ def test_step_env_runner_caps_feedback_at_max_length():
     trajectory = _execute(_NeverEndsEnv, max_length=32)
     assert len(trajectory.observation_tokens) == 32
     assert trajectory.truncated is True
+
+
+class _TwoTurnEnv(Env):
+    def __init__(self):
+        self.turns = 0
+
+    async def step(self, state, **kwargs):
+        self.turns += 1
+        return Result(reward=float(self.turns == 2), observation="ok", terminated=self.turns == 2)
+
+
+class _RoutingEngine:
+    """Returns the routing of every token it processed, and a different one on every request: a later
+    turn that re-processes the whole context (no prefix-cache hit) and routes it differently."""
+
+    def __init__(self):
+        self.routing = []
+
+    async def generate(self, prompt_token_ids, sampling_params, multi_modal_data=None, session_id=None):
+        tokens = [69, 70] if self.routing else [66, 67, 68]
+        rows = np.full((len(prompt_token_ids) + len(tokens) - 1, 2, 2), len(self.routing) + 1, dtype=np.int16)
+        self.routing.append(rows)
+        logprobs = [{token: SimpleNamespace(logprob=-float(token))} for token in tokens]
+        generation = SimpleNamespace(
+            token_ids=tokens, text="", finish_reason="stop", logprobs=logprobs, routed_experts=rows
+        )
+        return SimpleNamespace(outputs=[generation]), 0
+
+
+def _two_turn_rollout(per_turn):
+    runner, engine = StepEnvRunner(_TwoTurnEnv), _RoutingEngine()
+    runner.routing_replay_per_turn = per_turn
+    params = SimpleNamespace(max_tokens=8, logprobs=1)
+    out = asyncio.run(runner.execute("pq", "l", params, 64, _Tokenizer(), engine))
+    return (out if isinstance(out, list) else [out]), engine.routing
+
+
+def test_routing_replay_per_turn_replays_each_turn_under_its_own_request():
+    from molt.trainer.rollout.samples_generator import SamplesGenerator
+
+    (merged,), _ = _two_turn_rollout(per_turn=False)
+    turns, routing = _two_turn_rollout(per_turn=True)
+
+    # Every turn's sample holds exactly what its own request returned; the last sampled token and
+    # the feedback after it were never routed.
+    for turn, rows in zip(turns, routing, strict=True):
+        routed, unrouted = turn.routed_experts[: len(rows)], turn.routed_experts[len(rows) :]
+        assert all((a == b).all() for a, b in zip(routed, rows, strict=True))
+        assert unrouted and all(r is None for r in unrouted)
+    # The gap the flag closes: the merged sample replays turn 1's routing where turn 2 ran on its own.
+    assert (merged.routed_experts[0] == 1).all() and (turns[1].routed_experts[0] == 2).all()
+
+    # The turns partition the merged sample: same tokens, each action range and its logprobs once.
+    assert turns[1].observation_tokens == merged.observation_tokens
+    assert turns[0].observation_tokens == merged.observation_tokens[: len(turns[0].observation_tokens)]
+    assert [r for turn in turns for r in turn.action_ranges] == merged.action_ranges
+    for turn in turns:
+        ((start, end),) = turn.action_ranges
+        assert turn.rollout_log_probs[start:end] == merged.rollout_log_probs[start:end]
+    assert [(turn.reward, turn.scores) for turn in turns] == [(merged.reward, merged.scores)] * 2
+
+    samples = [SamplesGenerator._process_response_into_experience(turn, None, 64)[0] for turn in turns]
+    assert [int(sample.action_mask.sum()) for sample in samples] == [3, 2]
+    assert (samples[1].routed_experts[0, :, :, : len(routing[1])] == 2).all()

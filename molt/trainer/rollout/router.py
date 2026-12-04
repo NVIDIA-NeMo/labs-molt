@@ -350,14 +350,18 @@ class AgentRunnerActor:
     (``--rollout.num_runners``) parallelizes that work; the trainer round-robins rollouts
     across them (no pool wrapper — just a list + an index)."""
 
-    def __init__(self, agent_path, router_url, *, model_path=None, model_name="policy"):
+    def __init__(self, agent_path, router_url, *, model_path=None, model_name="policy", routing_replay_per_turn=False):
         import aiohttp
 
-        from molt.agents.base import load_agent_runner  # lazy: router.py is imported by _chat_server
+        from molt.agents.base import StepEnvRunner, load_agent_runner  # lazy: router.py is imported by _chat_server
         from molt.utils import get_tokenizer
         from molt.utils.vlm_utils import media_token_ids
 
         self._runner = load_agent_runner(agent_path)
+        if routing_replay_per_turn:
+            # Only the step runner splits a rollout per turn; a chat agent would silently keep the merged routing.
+            assert isinstance(self._runner, StepEnvRunner), "--train.routing_replay_per_turn needs a StepEnvRunner"
+            self._runner.routing_replay_per_turn = True
         self._tokenizer = get_tokenizer(model_path, None) if model_path else None
         # Image/video placeholder ids, cached once — _process_response_into_experience uses them to
         # detect an image dropped by max_len truncation (vit-embed misalignment) and count tokens.
