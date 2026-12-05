@@ -195,8 +195,9 @@ VLLM_TP_SIZE="${VLLM_TP_SIZE:-2}"
 # requires the ray executor. Default 1 = unchanged.
 VLLM_DP_SIZE="${VLLM_DP_SIZE:-1}"
 VLLM_GPU_MEMORY_UTILIZATION="${VLLM_GPU_MEMORY_UTILIZATION:-0.85}"
-VLLM_MM_ENCODER_ATTN_BACKEND="${VLLM_MM_ENCODER_ATTN_BACKEND:-TORCH_SDPA}"
-VLLM_GDN_PREFILL_BACKEND="${VLLM_GDN_PREFILL_BACKEND:-triton}"
+# A wrapper that sets either of these empty gets vLLM's own choice for it.
+VLLM_MM_ENCODER_ATTN_BACKEND="${VLLM_MM_ENCODER_ATTN_BACKEND-TORCH_SDPA}"
+VLLM_GDN_PREFILL_BACKEND="${VLLM_GDN_PREFILL_BACKEND-triton}"
 # Qwen3.x GDN is a recurrent linear-attention state, the same class as omni3's
 # Mamba2 SSM: force vLLM's recurrent state cache to fp32 to match the fp32
 # training recompute. The bf16 default rounds per token across a 32K rollout,
@@ -397,8 +398,8 @@ RL_ARGS=(
   --vllm.data_parallel_size "$VLLM_DP_SIZE"
   --vllm.sync_backend nccl
   --vllm.gpu_memory_utilization "$VLLM_GPU_MEMORY_UTILIZATION"
-  --vllm.mm_encoder_attn_backend "$VLLM_MM_ENCODER_ATTN_BACKEND"
-  --vllm.gdn_prefill_backend "$VLLM_GDN_PREFILL_BACKEND"
+  ${VLLM_MM_ENCODER_ATTN_BACKEND:+--vllm.mm_encoder_attn_backend "$VLLM_MM_ENCODER_ATTN_BACKEND"}
+  ${VLLM_GDN_PREFILL_BACKEND:+--vllm.gdn_prefill_backend "$VLLM_GDN_PREFILL_BACKEND"}
   --vllm.mamba_ssm_cache_dtype "$VLLM_MAMBA_SSM_CACHE_DTYPE"
   --vllm.distributed_executor_backend "$VLLM_DISTRIBUTED_EXECUTOR_BACKEND"
   --vllm.mtp_num_speculative_tokens "$MTP_NUM_SPECULATIVE_TOKENS"

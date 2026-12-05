@@ -41,6 +41,7 @@ from molt.trainer.vllm.vllm_engine import batch_vllm_engine_call
 from molt.utils import get_tokenizer
 from molt.utils.distributed_util import torch_dist_barrier_and_cuda_sync
 from molt.utils.logging_utils import init_logger
+from molt.utils.utils import convert_to_torch_dtype
 from molt.utils.vlm_utils import merge_mm_train_inputs
 
 from ..algorithm import NaiveReplayBuffer
@@ -154,7 +155,9 @@ class PolicyTrainer:
                 packed_buffer_size_bytes=512 * 1024**2,
             ),
             client=RayVLLMWeightSyncClient(self.vllm_engines),
-            source=ActorWeights(self.actor.model, self.strategy.ep_size),
+            source=ActorWeights(
+                self.actor.model, self.strategy.ep_size, convert_to_torch_dtype(self.strategy.param_dtype)
+            ),
         )
 
     def verify_weight_sync(self):
