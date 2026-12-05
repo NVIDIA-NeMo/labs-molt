@@ -90,12 +90,14 @@ class ActorWeights(WeightSource):
     Every state-dict entry is sent. A ``requires_grad`` filter is deliberately absent: its names differ
     from the state dict's (AutoModel / FSDP naming), and such a filter once skipped nearly every trained
     weight and left the engines on the base checkpoint. Every tensor travels in its own dtype: vLLM
-    casts on load, so a weight kept in fp32 (an MoE router) is not rounded to bf16 on the way.
+    casts on load, so a weight kept in fp32 (an MoE router) is not rounded to bf16 on the way. The
+    one exception is a row-sharded table that the model's adapter streams, which travels in ``param_dtype``.
     """
 
-    def __init__(self, model: torch.nn.Module, ep_size: int = 1):
+    def __init__(self, model: torch.nn.Module, ep_size: int = 1, param_dtype: torch.dtype | None = None):
         self.model = model
         self.ep_size = ep_size
+        self.param_dtype = param_dtype
 
     @cached_property
     def metadata(self) -> List[ParamMeta]:
@@ -121,6 +123,12 @@ class ActorWeights(WeightSource):
                     "rank 0's experts would reach vLLM. Build the MoE with BackendConfig "
                     "experts='torch_mm' (the default)."
                 )
+            # A row-sharded table (an n-gram embedding) leaves one checkpoint shard at a time, in the
+            # compute dtype the engine stores: gathered whole it would sit on every trainer rank, and
+            # as an fp32 master it would not fit the engine's reload buffer.
+            if name == getattr(adapter, "streamed_table_key", None):
+                yield from adapter.iter_table_shards_to_hf(tensor, dtype=self.param_dtype)
+                continue
             weight = gather_full_param(tensor)
             if name in lora:
                 a_name, b_name, scale = lora[name]

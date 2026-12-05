@@ -80,6 +80,30 @@ def test_state_dict_adapter_names_the_tensors_and_takes_no_options():
     ]
 
 
+def test_row_sharded_table_streams_shard_by_shard_in_the_compute_dtype():
+    class Adapter:  # Qwen4's adapter exports its n-gram table itself, never gathered whole
+        streamed_table_key = "table.weight"
+
+        def iter_table_shards_to_hf(self, tensor, dtype):
+            for index, rows in enumerate(tensor.split(2)):
+                yield f"table.shard_{index}.weight", rows.to(dtype)
+
+        def convert_single_tensor_to_hf(self, fqn, tensor):
+            assert fqn != self.streamed_table_key
+            return [(fqn, tensor)]
+
+    model = nn.Module()
+    model.table = nn.Embedding(4, 3)
+    model.proj = nn.Linear(3, 2, bias=False)
+    model.state_dict_adapter = Adapter()
+    sent = ActorWeights(model, ep_size=1, param_dtype=torch.bfloat16).iter_full()
+    assert [(name, tuple(weight.shape), weight.dtype) for name, weight in sent] == [
+        ("table.shard_0.weight", (2, 3), torch.bfloat16),
+        ("table.shard_1.weight", (2, 3), torch.bfloat16),
+        ("proj.weight", (2, 3), torch.float32),
+    ]
+
+
 def test_adapter_with_the_whole_dict_api_only_names_the_tensors_through_to_hf():
     class Adapter:  # KimiVL's adapter has to_hf / from_hf and nothing per tensor
         def to_hf(self, state_dict):
