@@ -14,7 +14,6 @@
 # limitations under the License.
 
 import os
-from contextlib import contextmanager
 
 
 # Address https://github.com/ray-project/ray/issues/51117
@@ -43,24 +42,29 @@ def model_placement_strategy() -> str:
 
 
 # --train.colocate_all_models: the vLLM engines and the FSDP models share GPUs and take turns on them.
-@contextmanager
-def lend_gpus_to_fsdp(vllm_engines, fsdp_groups, resync: bool = False):
-    """vLLM lends the shared GPUs to the FSDP models for the block and takes them back after it. Used
-    for everything the FSDP models do on a GPU: the model load, a training step, a checkpoint save,
-    the export.
+# These two calls hand the GPUs from one side to the other: for the model load, a training step, a
+# checkpoint save and the export.
+def offload_vllm_reload_fsdp(vllm_engines, fsdp_groups, resync: bool = False):
+    """Take the vLLM engines off the GPUs (they sleep), then bring the FSDP models back onto them from
+    CPU memory.
 
-    Entering, the engines stop generating and free their GPU memory, then the FSDP models come back
-    from CPU memory. Leaving, the models move out again and the engines wake up. Requests in flight
-    are kept and continue then.
+    Asleep, an engine has stopped generating and freed its GPU memory. The requests it had in flight
+    are kept and continue after ``offload_fsdp_reload_vllm``.
 
-    ``resync`` is for a block with a weight sync in it, which rewrites every engine weight: the
-    engines then keep no CPU copy of them.
+    ``resync`` says a weight sync follows before the engines return. It rewrites every engine weight,
+    so the engines then keep no CPU copy of them.
     """
     import ray
 
     ray.get([engine.sleep.remote(2 if resync else 1) for engine in vllm_engines])
     ray.get([ref for group in fsdp_groups for ref in group.async_run_method("to_device", "cuda")])
-    yield
+
+
+def offload_fsdp_reload_vllm(vllm_engines, fsdp_groups):
+    """Take the FSDP models off the GPUs (to CPU memory), then bring the vLLM engines back onto them
+    (they wake up and generate)."""
+    import ray
+
     ray.get([ref for group in fsdp_groups for ref in group.async_run_method("to_device", "cpu")])
     ray.get([engine.wake_up.remote() for engine in vllm_engines])
 
