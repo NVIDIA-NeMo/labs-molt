@@ -60,13 +60,22 @@ Rollout and training take turns on them, and whoever is not working leaves:
    transfer for a trainer on the same GPU.
 5. The FSDP models move back to CPU memory. The engines' KV cache returns and generation resumes.
 
-Each side has the GPU in its turn, less what the other leaves behind: the CUDA and NCCL state of
-its processes. A sleeping engine keeps 1 to 3 GiB per GPU. The idle FSDP processes keep from
-1.5 GiB (one rank) to 5 GiB (eight expert-parallel ranks), so `--vllm.gpu_memory_utilization`
-defaults to `0.9` here; lower it if they need more. A training step that needs a whole GPU when
-the engines are elsewhere does not fit beside a sleeping one: use `--fsdp.offload optimizer`.
-vLLM's CUDA checkpoint executor, which releases a sleeping engine's CUDA state as well, is not
-used: it supports neither weight transfer nor expert parallelism.
+Each side has the whole GPU in its turn, or nearly:
+
+- **The engines leave nothing behind.** Sleep frees their weights and KV cache, and then the NVIDIA
+  driver checkpoints the engine's worker processes, so that their CUDA contexts, kernels and
+  communication buffers (1 to 3 GiB per GPU) wait in host memory as well. It costs one checkpoint
+  and one restore per training step: about a second for a 1.5B model on one GPU, a few seconds
+  each for a 30B model on eight. This happens where the driver has the CUDA checkpoint API
+  (`cuCheckpointProcess*`) and the engine's workers are on one node; elsewhere a sleeping engine
+  keeps that state on the GPU. Tensor-parallel engines then run without vLLM's custom all-reduce,
+  on the FlashInfer and NCCL all-reduce that sleep can release; the first run builds FlashInfer's
+  module for it, once, which takes minutes.
+- **The idle FSDP processes keep their CUDA and NCCL state**: from 1.5 GiB (one rank) to 5 GiB
+  (eight expert-parallel ranks) per GPU. `--vllm.gpu_memory_utilization` therefore defaults to
+  `0.9` here; lower it if they need more.
+
+What else the flag changes:
 
 - `--vllm.num_engines` defaults to as many engines of `--vllm.tensor_parallel_size` GPUs as the
   actor's GPUs hold. Every engine worker shares one GPU with one trainer rank, so the engines are
