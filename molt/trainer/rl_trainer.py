@@ -32,7 +32,7 @@ from molt.datasets.utils import blending_datasets
 from molt.trainer.algorithm.experience import balance_experiences
 from molt.trainer.algorithm.kl_controller import AdaptiveKLController, FixedKLController
 from molt.trainer.fsdp import FsdpStrategy
-from molt.trainer.placement import fsdp_models_on_gpu
+from molt.trainer.placement import lend_gpus_to_fsdp
 from molt.trainer.rollout.experience_maker import RemoteExperienceMaker, rollout_and_group_ids
 from molt.trainer.rollout.samples_generator import SamplesGenerator
 from molt.trainer.vllm.vllm_engine import batch_vllm_engine_call
@@ -727,7 +727,7 @@ class GenerateSamplesActor:
                     self._last_eval_step = global_step
                     self._next_eval_step = (global_step // eval_steps + 1) * eval_steps
                     logger.info(f"Starting async evaluation at step {global_step}...")
-                    with self._engines_held():
+                    with self._generation_lock():
                         eval_metrics = self._run_eval()
                     logger.info(f"Async evaluation completed: {eval_metrics}")
                     self.rollout_queue.put(("eval", global_step, eval_metrics), block=True)
@@ -747,7 +747,7 @@ class GenerateSamplesActor:
                         else f"[rollout_replay] loaded {len(rollout_samples)} samples from {replay_path}"
                     )
                 else:
-                    with self._engines_held():
+                    with self._generation_lock():
                         t0 = time.time()
                         rollout_samples, rollout_metrics, prompts_consumed, is_exhausted = (
                             self.samples_generator.generate_samples(**self.generate_kwargs)
@@ -791,11 +791,11 @@ class GenerateSamplesActor:
         self.rollout_queue.put("done", block=True)
 
     @contextmanager
-    def _engines_held(self):
-        """Generate (a rollout batch, an eval pass) with the trainer kept away from the engines: its
-        pause for a weight sync waits for vllm_lock.
+    def _generation_lock(self):
+        """Hold vllm_lock while generating (a rollout batch, an eval pass), so that the trainer's
+        pause for a weight sync waits until the batch is done.
 
-        Partial rollout does not hold the lock. The trainer's pause then lands on the requests in
+        Partial rollout does not take the lock. The trainer's pause then lands on the requests in
         flight, which the engines keep and continue afterwards. That goes for eval too: holding the
         lock across a long eval pass would block the sync and with it every training step.
         """
@@ -974,7 +974,7 @@ class TrainingActor(BaseRLTrainer):
         self._rollout_pause_held = True
         try:
             if self._colocated:
-                with fsdp_models_on_gpu(self.vllm_engines, self._fsdp_groups, resync):
+                with lend_gpus_to_fsdp(self.vllm_engines, self._fsdp_groups, resync):
                     yield
             else:
                 batch_vllm_engine_call(self.vllm_engines, "pause_generation")

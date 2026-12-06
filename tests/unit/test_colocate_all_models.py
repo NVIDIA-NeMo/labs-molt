@@ -165,7 +165,7 @@ def test_the_sampler_holds_the_lock_for_a_batch_unless_rollout_is_partial(monkey
         acquire=SimpleNamespace(remote=lambda: calls.append(("lock",))),
         release=SimpleNamespace(remote=lambda: calls.append(("unlock",))),
     )
-    with pytest.raises(RuntimeError, match="boom"), sampler._engines_held():
+    with pytest.raises(RuntimeError, match="boom"), sampler._generation_lock():
         calls.append(("generate",))
         raise RuntimeError("boom")
     assert calls == expected

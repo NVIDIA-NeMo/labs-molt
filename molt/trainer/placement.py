@@ -44,9 +44,10 @@ def model_placement_strategy() -> str:
 
 # --train.colocate_all_models: the vLLM engines and the FSDP models share GPUs and take turns on them.
 @contextmanager
-def fsdp_models_on_gpu(vllm_engines, fsdp_groups, resync: bool = False):
-    """Inside the block the FSDP models are on the shared GPUs and the vLLM engines are off them: for
-    the model load, a training step, a checkpoint save, the export.
+def lend_gpus_to_fsdp(vllm_engines, fsdp_groups, resync: bool = False):
+    """vLLM lends the shared GPUs to the FSDP models for the block and takes them back after it. Used
+    for everything the FSDP models do on a GPU: the model load, a training step, a checkpoint save,
+    the export.
 
     Entering, the engines stop generating and free their GPU memory, then the FSDP models come back
     from CPU memory. Leaving, the models move out again and the engines wake up. Requests in flight
