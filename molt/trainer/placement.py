@@ -44,15 +44,15 @@ def model_placement_strategy() -> str:
 
 # --train.colocate_all_models: the vLLM engines and the FSDP models share GPUs and take turns on them.
 @contextmanager
-def fsdp_turn(vllm_engines, fsdp_groups, resync: bool = False):
-    """The FSDP models' turn on the shared GPUs: the model load, a training step, a checkpoint save, the
-    export. Whoever is not working leaves.
+def fsdp_models_on_gpu(vllm_engines, fsdp_groups, resync: bool = False):
+    """Inside the block the FSDP models are on the shared GPUs and the vLLM engines are off them: for
+    the model load, a training step, a checkpoint save, the export.
 
-    The engines stop generating and free their GPU memory, then the FSDP models come back from CPU
-    memory. After the turn the models move out again and the engines wake up. Requests in flight
+    Entering, the engines stop generating and free their GPU memory, then the FSDP models come back
+    from CPU memory. Leaving, the models move out again and the engines wake up. Requests in flight
     are kept and continue then.
 
-    ``resync`` is for a turn with a weight sync in it, which rewrites every engine weight: the
+    ``resync`` is for a block with a weight sync in it, which rewrites every engine weight: the
     engines then keep no CPU copy of them.
     """
     import ray

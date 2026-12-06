@@ -56,7 +56,7 @@ def train(args):
     import ray
     from ray.util.placement_group import placement_group
 
-    from molt.trainer.placement import fsdp_turn, model_placement_strategy
+    from molt.trainer.placement import fsdp_models_on_gpu, model_placement_strategy
     from molt.trainer.vllm import create_vllm_engines
     from molt.trainer.workers.actor_group import RayActorGroup, ReferenceModelActor
     from molt.trainer.workers.policy_actor import PolicyModelActor
@@ -283,10 +283,10 @@ def train(args):
     # Colocated, the GPUs change hands for everything the FSDP models do on them: their load and the
     # final export here, the training steps and checkpoint saves in the trainer.
     fsdp_groups = [group for group in (actor_model, ref_model, critic_model) if group]
-    gpus_for_fsdp = partial(fsdp_turn, vllm_engines, fsdp_groups) if colocated else nullcontext
+    fsdp_on_gpu = partial(fsdp_models_on_gpu, vllm_engines, fsdp_groups) if colocated else nullcontext
 
     # init actor/reference models
-    with gpus_for_fsdp():
+    with fsdp_on_gpu():
         refs = []
         refs.extend(
             actor_model.async_init_model_from_pretrained(
@@ -307,7 +307,7 @@ def train(args):
 
     # save model
     if not args.ckpt.disable_final_save:
-        with gpus_for_fsdp():
+        with fsdp_on_gpu():
             ray.get(actor_model.async_export_hf_model())
 
 

@@ -32,7 +32,7 @@ from molt.datasets.utils import blending_datasets
 from molt.trainer.algorithm.experience import balance_experiences
 from molt.trainer.algorithm.kl_controller import AdaptiveKLController, FixedKLController
 from molt.trainer.fsdp import FsdpStrategy
-from molt.trainer.placement import fsdp_turn
+from molt.trainer.placement import fsdp_models_on_gpu
 from molt.trainer.rollout.experience_maker import RemoteExperienceMaker, rollout_and_group_ids
 from molt.trainer.rollout.samples_generator import SamplesGenerator
 from molt.trainer.vllm.vllm_engine import batch_vllm_engine_call
@@ -974,7 +974,7 @@ class TrainingActor(BaseRLTrainer):
         self._rollout_pause_held = True
         try:
             if self._colocated:
-                with fsdp_turn(self.vllm_engines, self._fsdp_groups, resync):
+                with fsdp_models_on_gpu(self.vllm_engines, self._fsdp_groups, resync):
                     yield
             else:
                 batch_vllm_engine_call(self.vllm_engines, "pause_generation")
