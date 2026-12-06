@@ -49,6 +49,10 @@ def is_vlm_model(pretrain: str) -> bool:
     from transformers import AutoConfig
 
     try:
+        # Model types that only AutoModel implements (qwen4_moe) resolve once its registry is imported;
+        # without it a rollout process would read such a VLM as text-only and drop its images.
+        import nemo_automodel._transformers.registry  # noqa: F401
+
         cfg = AutoConfig.from_pretrained(pretrain, trust_remote_code=True)
         return hasattr(cfg, "vision_config")
     except Exception:

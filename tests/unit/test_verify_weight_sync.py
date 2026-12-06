@@ -25,10 +25,12 @@ from molt.trainer.workers.policy_actor import PolicyTrainer
 LOADED = {"dp0:pp0:pcp0:tp0:model.w": "aa", "dp0:pp0:pcp0:tp0:model.b": "bb"}
 
 
-def _verify(monkeypatch, loaded: dict, synced: dict, colocate: bool = False) -> list:
-    """Run the check on one engine that reports `loaded` before the sync and `synced` after it.
+def _verify(monkeypatch, loaded: dict, synced: dict, colocate: bool = False, shifted=None, ngram=False) -> list:
+    """Run the check on one engine that reports `loaded` before the syncs, `shifted` after the sync of the
+    shifted weights (by default every tensor written) and `synced` after the sync of the weights.
     Returns what the check asked of the engine, in order."""
-    checksums = iter([[loaded], [synced]])
+    shifted = {key: "shifted" for key in loaded} if shifted is None else shifted
+    checksums = iter([[loaded], [shifted], [synced]])
     calls = []
 
     def engine_call(engines, method, *args):
@@ -37,36 +39,37 @@ def _verify(monkeypatch, loaded: dict, synced: dict, colocate: bool = False) -> 
 
     monkeypatch.setattr(policy_actor, "batch_vllm_engine_call", engine_call)
     trainer = PolicyTrainer.__new__(PolicyTrainer)
-    trainer.args = SimpleNamespace(train=SimpleNamespace(colocate_all_models=colocate))
+    trainer.args = SimpleNamespace(
+        train=SimpleNamespace(colocate_all_models=colocate), actor=SimpleNamespace(freeze_ngram_embedding=ngram)
+    )
     trainer.vllm_engines = [object()]
-    trainer.broadcast_to_vllm = lambda: calls.append(("sync",))
+    trainer._actor_weights = SimpleNamespace(shift=0.0)
+    trainer.broadcast_to_vllm = lambda: calls.append(("sync", trainer._actor_weights.shift))
     trainer.verify_weight_sync()
     return calls
 
 
 def test_passes_when_the_sync_reproduces_every_digest(monkeypatch):
     calls = _verify(monkeypatch, LOADED, dict(LOADED))
-    assert [c[0] for c in calls] == [
-        "pause_generation",
-        "weight_checksums",
-        "zero_weights",
-        "sync",
-        "weight_checksums",
-        "resume_generation",
+    assert calls == [
+        ("pause_generation",),
+        ("weight_checksums",),
+        ("sync", 1.0),
+        ("weight_checksums",),
+        ("sync", 0.0),
+        ("weight_checksums",),
+        ("resume_generation",),
     ]
 
 
 def test_colocated_engines_are_checked_asleep_with_only_their_weights_back(monkeypatch):
     """The actor is on the GPUs, so the engines sleep: the check wakes their weights and leaves the rest
-    to the handover that follows it. The sync it proves is the one a colocated step makes."""
+    to the handover that follows it. The syncs it proves are the ones a colocated step makes."""
     calls = _verify(monkeypatch, LOADED, dict(LOADED), colocate=True)
-    assert calls == [
-        ("wake_up", ["weights"]),
-        ("weight_checksums",),
-        ("zero_weights",),
-        ("sync",),
-        ("weight_checksums",),
+    assert [call[0] for call in calls] == ["wake_up", "weight_checksums", "sync", "weight_checksums", "sync"] + [
+        "weight_checksums"
     ]
+    assert calls[0] == ("wake_up", ["weights"])
 
 
 def test_fails_on_a_tensor_with_another_digest(monkeypatch):
@@ -82,3 +85,12 @@ def test_fails_on_a_tensor_missing_after_the_sync(monkeypatch):
 def test_fails_when_vllm_reports_no_digests(monkeypatch):
     with pytest.raises(RuntimeError, match="no weight checksums"):
         _verify(monkeypatch, {}, {})
+
+
+def test_a_tensor_no_sync_writes_fails_unless_a_frozen_ngram_table_is_left_out(monkeypatch):
+    """An engine tensor that no sync writes would stay on the checkpoint for good. The n-gram table
+    that --actor.freeze_ngram_embedding freezes is meant to: it is not sent."""
+    unwritten = {**{key: "shifted" for key in LOADED}, "dp0:pp0:pcp0:tp0:model.b": "bb"}
+    with pytest.raises(RuntimeError, match="writes 1 of 2 "):
+        _verify(monkeypatch, LOADED, dict(LOADED), shifted=unwritten)
+    _verify(monkeypatch, LOADED, dict(LOADED), shifted=unwritten, ngram=True)

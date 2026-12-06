@@ -14,6 +14,7 @@ the paths.
 | Qwen3-4B SFT on text math | `quick_start/sft_qwen3_4b.sh` | `slurm/sft_qwen3_4b.sh` |
 | Qwen3.6-35B-A3B VLM RL on geo3k, multi-turn Python tool | `quick_start/rl_qwen3_6_35b.sh` | `slurm/rl_qwen3_6_35b.sh` |
 | Qwen3.6-35B-A3B VLM SFT on geo3k | `quick_start/sft_qwen3_6_35b.sh` | `slurm/sft_qwen3_6_35b.sh` |
+| Qwen4-35B-A3B VLM RL on geo3k, FlashREINFORCE, EP8, n-gram table frozen | | `slurm/rl_qwen4_35b.sh` |
 | FlashREINFORCE on DeepSeek-R1-Distill-Qwen-1.5B | `quick_start/rl_flash_reinforce_r1d_1p5b.sh` | |
 | Nemotron-Omni-30B-A3B VLM RL on geo3k, CP8 + EP8 | | `slurm/rl_omni3_30b.sh` |
 | Nemotron-Omni-30B-A3B VLM SFT on geo3k | | `slurm/sft_omni3_30b.sh` |

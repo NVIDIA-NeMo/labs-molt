@@ -160,20 +160,21 @@ class PolicyTrainer:
                 rank=rank,
                 packed_buffer_size_bytes=chunk_bytes,
             )
+        self._actor_weights = ActorWeights(self.actor.model, self.strategy.ep_size)
         self._weight_transfer = WeightTransferTrainerFactory.trainer_init(
-            init_info=init_info,
-            client=RayVLLMWeightSyncClient(self.vllm_engines),
-            source=ActorWeights(self.actor.model, self.strategy.ep_size),
+            init_info=init_info, client=RayVLLMWeightSyncClient(self.vllm_engines), source=self._actor_weights
         )
 
     def verify_weight_sync(self):
         """--train.check_weight_update_equal: prove the sync before the first update.
 
-        The actor still holds the checkpoint the engines loaded, so a sync must reproduce their weights
-        bit for bit: zero the engines' weights, sync, and compare vLLM's SHA-256 of every parameter on
-        every worker with the digests taken before (vLLM docs: training/weight_updates/weight_checker).
+        The actor still holds the checkpoint the engines loaded. Two syncs: one of the weights shifted
+        by 1, which shows the engine tensors a sync writes, then one of the weights themselves, after
+        which vLLM's SHA-256 of every parameter on every worker must be what it was (vLLM docs:
+        training/weight_updates/weight_checker). A sync has to write every engine tensor, except the
+        n-gram table that --actor.freeze_ngram_embedding leaves out of it.
         Every trainer rank calls this, as the sync is a collective; the engine calls run on rank 0.
-        Colocated engines are asleep while the actor is on the GPUs. They take this sync like every
+        Colocated engines are asleep while the actor is on the GPUs. They take these syncs like every
         later one, with only their weights back, and wake up when the actor leaves.
         """
         engines = self.vllm_engines
@@ -183,31 +184,42 @@ class PolicyTrainer:
         else:
             batch_vllm_engine_call(engines, "pause_generation")
         loaded = batch_vllm_engine_call(engines, "weight_checksums")
-        batch_vllm_engine_call(engines, "zero_weights")
+        self._actor_weights.shift = 1.0
+        self.broadcast_to_vllm()
+        self._actor_weights.shift = 0.0
+        shifted = batch_vllm_engine_call(engines, "weight_checksums")
         self.broadcast_to_vllm()
         synced = batch_vllm_engine_call(engines, "weight_checksums")
         if not colocated:
             batch_vllm_engine_call(engines, "resume_generation")
         if synced is None:  # not rank 0
             return
-        wrong = [
-            f"engine {i} {key}"
-            for i, (was, now) in enumerate(zip(loaded, synced))
-            for key in was
-            if now.get(key) != was[key]
-        ]
+
+        def changed(after):
+            return [
+                f"engine {i} {key}"
+                for i, (was, now) in enumerate(zip(loaded, after))
+                for key in was
+                if now.get(key) != was[key]
+            ]
+
+        written, wrong = changed(shifted), changed(synced)
         total = sum(map(len, loaded))
         if not total:
             raise RuntimeError("[check_weight_update] vLLM returned no weight checksums, so nothing was verified")
         if wrong:
-            # The engines now hold these weights zeroed or altered: do not train on them.
+            # The engines now hold these weights altered: do not train on them.
             raise RuntimeError(
                 f"[check_weight_update] {len(wrong)} of {total} vLLM weight tensors differ from the "
-                f"checkpoint after a weight sync (zero = never written): {wrong[:10]}"
+                f"checkpoint after a weight sync: {wrong[:10]}"
+            )
+        if len(written) < total and not self.args.actor.freeze_ngram_embedding:
+            raise RuntimeError(
+                f"[check_weight_update] a weight sync writes {len(written)} of {total} vLLM weight tensors"
             )
         logger.info(
-            f"[check_weight_update] a weight sync reproduced all {total} vLLM weight tensors bit for bit "
-            f"({len(engines)} engines)"
+            f"[check_weight_update] a weight sync reproduced all {len(written)} vLLM weight tensors bit for bit "
+            f"({len(engines)} engines); {total - len(written)} of a frozen n-gram table stay as loaded"
         )
 
     def _record_status(self, status, status_list, pbar):
@@ -703,6 +715,7 @@ class PolicyModelActor(BaseModelActor):
             temperature=strategy.args.rollout.temperature,
             freeze_visual_encoder=getattr(strategy.args.actor, "freeze_visual_encoder", False),
             freeze_moe_router=getattr(strategy.args.actor, "freeze_moe_router", False),
+            freeze_ngram_embedding=args.actor.freeze_ngram_embedding,
             moe_aux_loss_coef=args.actor.aux_loss_coef,
             routing_replay=getattr(args.train, "routing_replay", False),
             lora_dim=args.actor.lora_dim,

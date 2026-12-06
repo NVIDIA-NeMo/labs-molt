@@ -258,6 +258,7 @@ class BaseModel(nn.Module):
         temperature: float = 1.0,
         freeze_visual_encoder: bool = False,
         freeze_moe_router: bool = False,
+        freeze_ngram_embedding: bool = False,
         use_fp32_master_weights: bool = True,
         moe_aux_loss_coef: float = 0.0,
         routing_replay: bool = False,
@@ -540,6 +541,24 @@ class BaseModel(nn.Module):
                             n_frozen += 1
             if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
                 print(f"[MoE] freeze_moe_router=True: froze {n_frozen} router param tensors")
+
+        # Optionally freeze the n-gram embedding table (20.5B of Qwen4's 56B parameters): lookup memory
+        # of which a step reads a fraction of a percent. Matched by module type, like the router above.
+        # AutoModel builds the table of every model that has one (Qwen4, DeepSeek V4.1, HY V4 Flash)
+        # with this class, under a different parameter name in each.
+        if freeze_ngram_embedding:
+            from nemo_automodel.components.models.qwen3_8_flash_next.engram import (
+                Qwen3_8_FlashNextOwnerShardedEmbedding as NGramTable,
+            )
+
+            n_frozen = 0
+            for module in self.model.modules():
+                if isinstance(module, NGramTable):
+                    for param in module.parameters(recurse=False):
+                        param.requires_grad = False
+                        n_frozen += 1
+            if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+                print(f"[NGram] freeze_ngram_embedding=True: froze {n_frozen} n-gram table param tensors")
 
         # https://github.com/huggingface/transformers/issues/26877
         # Use `model.generate(use_cache=True)` instead.

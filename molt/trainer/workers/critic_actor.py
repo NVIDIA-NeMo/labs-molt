@@ -273,6 +273,7 @@ class CriticModelActor(BaseModelActor):
             packing_samples=args.fsdp.packing_samples,
             temperature=args.rollout.temperature,
             freeze_visual_encoder=getattr(args.actor, "freeze_visual_encoder", False),
+            freeze_ngram_embedding=args.actor.freeze_ngram_embedding,
             # Critic router freeze: its own --critic.freeze_moe_router, or inherit the actor's flag.
             freeze_moe_router=getattr(args.critic, "freeze_moe_router", False)
             or getattr(args.actor, "freeze_moe_router", False),

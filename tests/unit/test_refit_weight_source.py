@@ -25,6 +25,7 @@ from types import SimpleNamespace
 import torch
 import torch.nn as nn
 from nemo_automodel.components._peft.lora import LinearLoRA
+from nemo_automodel.components.models.qwen3_8_flash_next.engram import Qwen3_8_FlashNextEngramTableConfig
 
 from molt.trainer.fsdp.refit import ActorWeights
 
@@ -47,6 +48,29 @@ def test_metadata_lists_what_iter_full_yields():
         (name, weight.dtype, tuple(weight.shape)) for name, weight in sent
     ]
     assert dict(sent)["router.weight"].dtype == torch.float64  # each tensor keeps its own dtype
+
+
+def test_only_a_frozen_ngram_table_is_left_out():
+    """A frozen weight is sent like any other: vLLM may pack it into one tensor with trained weights,
+    and reloads that tensor whole. An n-gram table, once frozen, is not: the engines keep theirs. It is
+    known by its module type, as each model names it differently."""
+    model = _model(tied=False)
+    model.engram = Qwen3_8_FlashNextEngramTableConfig(num_embeddings=16, embedding_dim=4).build(process_group=None)
+    model.router.weight.requires_grad_(False)
+    weights = ["embed_tokens.weight", "router.weight", "lm_head.weight", "engram.weight"]
+    assert [m.name for m in ActorWeights(model, ep_size=1).metadata] == weights
+
+    model.engram.weight.requires_grad_(False)  # --actor.freeze_ngram_embedding
+    assert [m.name for m in ActorWeights(model, ep_size=1).metadata] == weights[:3]
+
+
+def test_shift_moves_every_weight_sent():
+    """The weight check syncs shifted weights first, to see which engine tensors a sync writes."""
+    model = _model(tied=False)
+    source = ActorWeights(model, ep_size=1)
+    source.shift = 1.0
+    sent = dict(source.iter_full())
+    torch.testing.assert_close(sent["lm_head.weight"], model.lm_head.weight + 1)
 
 
 def test_tied_lm_head_travels_as_embed_tokens():

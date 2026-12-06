@@ -273,9 +273,6 @@ class RolloutRayActor:
         """SHA-256 of every parameter on every worker of this engine, keyed by worker and name."""
         return {key: digest for worker in await self.llm.compute_weight_checksums() for key, digest in worker.items()}
 
-    async def zero_weights(self):
-        await self.llm.collective_rpc("reset_weights")
-
     async def pause_generation(self):
         await self.llm.pause_generation(mode="keep")
 

@@ -83,7 +83,8 @@ What else the flag changes:
   `--vllm.data_parallel_size` are rejected.
 - The engines keep no copy of their weights through a training step, since its weight sync
   rewrites all of them. `--train.check_weight_update_equal` is turned on to prove that before
-  the first step.
+  the first step. With `--actor.freeze_ngram_embedding`, which leaves the table out of the sync,
+  the engines keep a CPU copy instead.
 - Without `--train.partial_rollout_enable` the run is synchronous: `--train.force_sync_mode` is
   turned on, and every batch is generated with the weights of the update before it.
 - With `--train.partial_rollout_enable`, the requests in flight when a step begins sleep with the

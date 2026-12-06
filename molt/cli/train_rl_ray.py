@@ -379,6 +379,14 @@ if __name__ == "__main__":
         help="Freeze the MoE router/gate weights so routing is held fixed during training, which "
         "stabilizes MoE training and keeps the vLLM-vs-actor routing identical.",
     )
+    parser.add_argument(
+        "--actor.freeze_ngram_embedding",
+        action="store_true",
+        default=False,
+        help="Freeze the n-gram embedding table of a model that has one (Qwen4-35B-A3B: 20.5B of its 56B "
+        "parameters), in the actor and the critic. It is not trained and not synced to vLLM, which keeps "
+        "the checkpoint's table.",
+    )
 
     # LoRA (0 = off, full fine-tune)
     parser.add_argument("--actor.lora_dim", type=int, default=0, help="LoRA rank; 0 disables LoRA.")

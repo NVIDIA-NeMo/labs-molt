@@ -41,6 +41,7 @@
 | `--actor.freezing_steps` | `0` | Critic warmup: freeze the actor's policy update for the first N optimizer steps so the value model fits the initial rollouts before its early, high-variance advantages move the policy. The critic keeps training while frozen. 0 disables; only applies with --algo.advantage.estimator gae. |
 | `--actor.freeze_visual_encoder` | `False` | Freeze vision encoder weights (only train language model). Reduces memory and weight sync overhead. |
 | `--actor.freeze_moe_router` | `False` | Freeze the MoE router/gate weights so routing is held fixed during training, which stabilizes MoE training and keeps the vLLM-vs-actor routing identical. |
+| `--actor.freeze_ngram_embedding` | `False` | Freeze the n-gram embedding table of a model that has one (Qwen4-35B-A3B: 20.5B of its 56B parameters), in the actor and the critic. It is not trained and not synced to vLLM, which keeps the checkpoint's table. |
 | `--actor.lora_dim` | `0` | LoRA rank; 0 disables LoRA. |
 | `--actor.lora_alpha` | `32` | LoRA alpha; scale = alpha / dim. |
 | `--actor.lora_target_modules` |  | Wildcard patterns matched against FULL module names (AutoModel ModuleMatcher), e.g. '\*.q_proj' '\*.v_proj' — bare leaf names like 'q_proj' match nothing. Default: all linear layers (match_all_linear). On MoE models, name targets explicitly to keep the router gate out of the patch set. |
