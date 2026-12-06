@@ -974,6 +974,9 @@ class TrainingActor(BaseRLTrainer):
         self._rollout_pause_held = True
         try:
             if self._colocated:
+                # Asleep, engines may drop their weights if a sync rewrites all of them: a frozen
+                # n-gram table is not sent.
+                resync = resync and not self.args.actor.freeze_ngram_embedding
                 offload_vllm_reload_fsdp(self.vllm_engines, self._fsdp_groups, resync)
                 yield
                 offload_fsdp_reload_vllm(self.vllm_engines, self._fsdp_groups)

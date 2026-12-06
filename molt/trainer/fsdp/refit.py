@@ -25,6 +25,9 @@ from functools import cached_property
 from typing import Iterator, List, Tuple
 
 import torch
+from nemo_automodel.components.models.qwen3_8_flash_next.engram import (
+    Qwen3_8_FlashNextOwnerShardedEmbedding as NGramTable,  # the n-gram table of every AutoModel model that has one
+)
 from torch.distributed.tensor import DTensor
 from vllm.distributed.weight_transfer import ParamMeta, WeightSource
 
@@ -87,15 +90,21 @@ _NOT_WEIGHTS = ("_extra_state", ".lora_A.weight", ".lora_B.weight")
 class ActorWeights(WeightSource):
     """The actor's weights as a weight sync sends them: full tensors under checkpoint names.
 
-    Every state-dict entry is sent. A ``requires_grad`` filter is deliberately absent: its names differ
-    from the state dict's (AutoModel / FSDP naming), and such a filter once skipped nearly every trained
-    weight and left the engines on the base checkpoint. Every tensor travels in its own dtype: vLLM
-    casts on load, so a weight kept in fp32 (an MoE router) is not rounded to bf16 on the way.
+    Every state-dict entry is sent, frozen or not: vLLM packs several weights into one tensor (q, k, v
+    and, in Qwen4, an indexer projection that AutoModel freezes) and reloads it whole, so a frozen
+    weight left out would be lost on the engine. The one exception is the n-gram table frozen by
+    ``--actor.freeze_ngram_embedding``, a tensor of its own that does not fit on one rank: the engines
+    keep the checkpoint's. Every tensor travels in its own dtype: vLLM casts on load, so a weight kept
+    in fp32 (an MoE router) is not rounded to bf16 on the way.
+
+    ``shift`` is added to every weight sent. The weight check syncs with it set, to see which engine
+    tensors a sync writes.
     """
 
     def __init__(self, model: torch.nn.Module, ep_size: int = 1):
         self.model = model
         self.ep_size = ep_size
+        self.shift = 0.0
 
     @cached_property
     def metadata(self) -> List[ParamMeta]:
@@ -107,11 +116,19 @@ class ActorWeights(WeightSource):
         """Yield ``(checkpoint name, full tensor)``. Gathering a sharded weight is a collective, so every
         trainer rank iterates this in step."""
         state = self.model.state_dict()
+        params = self.model.state_dict(keep_vars=True)  # the parameters, under the state dict's own names
+        frozen_tables = {  # --actor.freeze_ngram_embedding
+            id(module.weight)
+            for module in self.model.modules()
+            if isinstance(module, NGramTable) and not module.weight.requires_grad
+        }
         lora = _lora_merge_map(self.model, state)
         adapter = getattr(self.model, "state_dict_adapter", None)
         config = getattr(self.model, "config", None)
         for name, tensor in state.items():
             if not torch.is_tensor(tensor) or name.endswith(_NOT_WEIGHTS):
+                continue
+            if id(params[name]) in frozen_tables:
                 continue
             # An expert that is not a DTensor holds this rank's experts only (BackendConfig
             # experts="te"): gathering it would silently send rank 0's slice.
@@ -138,4 +155,4 @@ class ActorWeights(WeightSource):
             for hf_name, hf_weight in named:
                 # A tied lm_head reaches vLLM through embed_tokens.
                 if hf_weight.is_floating_point() and not _skip_tied_lm_head(config, hf_name):
-                    yield hf_name, hf_weight
+                    yield hf_name, hf_weight + self.shift if self.shift else hf_weight

@@ -57,15 +57,16 @@ generating.
 
 ## Check weight sync
 
-`--train.check_weight_update_equal` proves the weight sync before the first update: it zeroes the
-vLLM weights, syncs them from the actor, and compares the SHA-256 of every parameter on every vLLM
-worker with the loaded checkpoint. The run stops if any tensor was not written or differs. Use it
-when rollout and trainer log-probs drift apart for no clear reason, or for a new model. It is
+`--train.check_weight_update_equal` proves the weight sync before the first update. It syncs the
+actor's weights shifted by 1, which shows the vLLM tensors a sync writes, then the weights
+themselves, and compares the SHA-256 of every parameter on every vLLM worker with the loaded
+checkpoint. The run stops if any tensor differs, or if a sync leaves a vLLM tensor unwritten. Use
+it when rollout and trainer log-probs drift apart for no clear reason, or for a new model. It is
 skipped on a resumed run, where the actor no longer holds the checkpoint the engines loaded.
 
-The check reports a false difference when vLLM pads MoE weights beyond the checkpoint shape (DeepEP
-hidden size, MXFP4): the padding is not rewritten after the zeroing. See the limitations in vLLM's
-[weight checker](https://docs.vllm.ai/en/latest/training/weight_checker/).
+A sync sends every weight, frozen or not, with one exception: the n-gram table that
+`--actor.freeze_ngram_embedding` freezes (Qwen4-35B-A3B). The engines keep the table they loaded,
+and the check reports its tensors as left as loaded.
 
 `--vllm.reload_mode` selects how vLLM applies a sync. The default, `layerwise`, leaves a weight the
 trainer does not send (a module it never builds) at its checkpoint value. `auto` reloads directly,

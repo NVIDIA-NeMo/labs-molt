@@ -38,7 +38,7 @@ TO_FSDP_KEEPING_WEIGHTS = [("engines sleep", 1), ("fsdp to", "cuda")]
 TO_VLLM = [("fsdp to", "cpu"), ("engines wake up",)]
 
 
-def _trainer(monkeypatch, colocated, prefix_caching=False, freezing_actor_steps=0):
+def _trainer(monkeypatch, colocated, prefix_caching=False, freezing_actor_steps=0, freeze_ngram_embedding=False):
     """A TrainingActor over fakes, and the list its lock, engine and FSDP-group calls are recorded in."""
     calls = []
     monkeypatch.setattr("ray.get", lambda refs: refs)
@@ -55,6 +55,7 @@ def _trainer(monkeypatch, colocated, prefix_caching=False, freezing_actor_steps=
         return []
 
     trainer = TrainingActor.__new__(TrainingActor)
+    trainer.args = SimpleNamespace(actor=SimpleNamespace(freeze_ngram_embedding=freeze_ngram_embedding))
     trainer.vllm_engines = [engine]
     trainer.vllm_lock = SimpleNamespace(
         acquire=SimpleNamespace(remote=lambda: calls.append(("lock",))),
@@ -119,6 +120,14 @@ def test_colocated_engines_keep_their_weights_through_a_step_without_a_sync(monk
     _base_step(monkeypatch, calls)
     trainer.train_step([], 2)
     assert calls == [("lock",), *TO_FSDP_KEEPING_WEIGHTS, ("train",), *TO_VLLM, ("unlock",)]
+
+
+def test_colocated_engines_keep_their_weights_when_the_ngram_table_is_not_synced(monkeypatch):
+    """An engine that dropped its weights would not get the table back."""
+    trainer, calls = _trainer(monkeypatch, colocated=True, freeze_ngram_embedding=True)
+    _base_step(monkeypatch, calls)
+    trainer.train_step([], 4)
+    assert calls[:3] == [("lock",), *TO_FSDP_KEEPING_WEIGHTS]
 
 
 def test_colocated_sync_outside_a_step_is_a_turn_of_its_own(monkeypatch):
