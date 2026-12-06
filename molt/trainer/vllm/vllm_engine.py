@@ -253,15 +253,15 @@ class RolloutRayActor:
     async def resume_generation(self):
         await self.llm.resume_generation()
 
-    # --train.colocate_vllm: the engine shares its GPUs with the trainer and sleeps while that runs.
-    async def sleep(self):
-        """Pause like ``pause_generation`` and give up the GPU memory: the KV cache is dropped and the
-        weights move to CPU. Requests in flight are kept and recomputed after the wake-up.
+    # --train.colocate_all_models: the engine shares its GPUs with the FSDP models and sleeps in their turn.
+    async def sleep(self, level: int = 1):
+        """Pause like ``pause_generation`` and give up the GPU memory. Requests in flight are kept and
+        recomputed after the wake-up.
 
-        Level 1, not 2: a weight sync rewrites only what the trainer holds, so what it does not
-        (an MTP draft head) has to come back from the CPU copy.
+        Level 1 keeps a CPU copy of the weights. Level 2 keeps none, a few MiB of other model state
+        aside: for a sleep that ends with a weight sync, which rewrites the weights anyway.
         """
-        await self.llm.sleep(level=1, mode="keep")
+        await self.llm.sleep(level=level, mode="keep")
 
     async def wake_up(self, tags=None):
         """Bring ``tags`` ("weights", "kv_cache") back to the GPU, or with None whatever is still
@@ -341,8 +341,8 @@ def create_vllm_engines(
     """Spin up a set of vLLM Ray actors on a placement group.
 
     By default the engines get GPUs of their own, on a fresh placement group. Under
-    --train.colocate_vllm ``shared_pg`` is the FSDP actor's group of one-GPU bundles: each
-    engine worker takes a slice of one of its GPUs, sleeps while the trainer runs (sleep mode),
+    --train.colocate_all_models ``shared_pg`` is the FSDP actor's group of one-GPU bundles: each
+    engine worker takes a slice of one of its GPUs, sleeps in the FSDP models' turn (sleep mode),
     and receives the weights over CUDA IPC, vLLM's transfer backend for a trainer on the same GPU.
 
     A single engine can span nodes via TP+EP or pipeline parallelism: with the
@@ -408,7 +408,7 @@ def create_vllm_engines(
     if colocated and distributed_executor_backend == "mp":
         # An mp engine is one Ray actor holding all its GPUs, and no one-GPU bundle can place it.
         raise ValueError(
-            "--train.colocate_vllm needs the 'uni' or 'ray' vLLM executor: one worker per actor GPU. "
+            "--train.colocate_all_models needs the 'uni' or 'ray' vLLM executor: one worker per actor GPU. "
             "The 'mp' executor (and with it --vllm.data_parallel_size > 1) is not supported."
         )
     engine_world = tensor_parallel_size * pipeline_parallel_size * data_parallel_size
@@ -454,7 +454,11 @@ def create_vllm_engines(
             "model": pretrain,
             "enforce_eager": enforce_eager,
             "weight_transfer_config": {"backend": "ipc" if colocated else "nccl"},
+            # Colocated engines sleep through every training step, and what a sleeping engine keeps on
+            # the GPU is taken from the trainer: its CUDA graphs and NCCL buffers leave as well.
             "enable_sleep_mode": colocated,
+            "sleep_mode_offload_cudagraph": colocated,
+            "enable_nccl_comm_suspend": colocated,
             "transfer_rank_offset": i * engine_world,
             "tensor_parallel_size": tensor_parallel_size,
             "pipeline_parallel_size": pipeline_parallel_size,
@@ -581,6 +585,10 @@ def create_vllm_engines(
                 "method": "mtp",
                 "num_speculative_tokens": mtp_num_speculative_tokens,
             }
+            if colocated:
+                # The engines discard their weights when they sleep through a training step, and the
+                # sync that rewrites them carries no MTP head: keep the draft's own weights.
+                actor_kwargs["sleep_preserve_parameter_names"] = ["draft.*"]
 
         vllm_engines.append(
             RolloutRayActor.options(

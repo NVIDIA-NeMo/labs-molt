@@ -152,7 +152,7 @@ def test_engine_takes_the_transfer_ranks_after_the_engines_before_it():
 
 
 def test_engine_leaves_a_rankless_transfer_handshake_alone():
-    """CUDA IPC (--train.colocate_vllm) has no transfer ranks: each worker reads the handle of its GPU."""
+    """CUDA IPC (--train.colocate_all_models) has no transfer ranks: each worker reads the handle of its GPU."""
     actor_cls = getattr(vllm_engine.RolloutRayActor, "__ray_actor_class__", vllm_engine.RolloutRayActor)
     received = []
 
@@ -167,8 +167,8 @@ def test_engine_leaves_a_rankless_transfer_handshake_alone():
 
 
 def test_colocated_engine_sleeps_with_its_requests_kept_and_wakes_by_tag():
-    """The sleep keeps the requests in flight (partial rollout) and a CPU copy of the weights; the
-    wake-up brings back what it is asked for, weights before the KV cache."""
+    """Every sleep keeps the requests in flight (partial rollout). It keeps a CPU copy of the weights
+    unless told that a weight sync follows; the wake-up brings back what it is asked for."""
     actor_cls = getattr(vllm_engine.RolloutRayActor, "__ray_actor_class__", vllm_engine.RolloutRayActor)
     calls = []
 
@@ -182,15 +182,21 @@ def test_colocated_engine_sleeps_with_its_requests_kept_and_wakes_by_tag():
     actor = actor_cls.__new__(actor_cls)
     actor.llm = Llm()
     asyncio.run(actor.sleep())
+    asyncio.run(actor.sleep(2))
     asyncio.run(actor.wake_up(["weights"]))
     asyncio.run(actor.wake_up())
-    assert calls == [("sleep", {"level": 1, "mode": "keep"}), ("wake_up", ["weights"]), ("wake_up", None)]
+    assert calls == [
+        ("sleep", {"level": 1, "mode": "keep"}),
+        ("sleep", {"level": 2, "mode": "keep"}),
+        ("wake_up", ["weights"]),
+        ("wake_up", None),
+    ]
 
 
 def test_colocated_engines_refuse_the_mp_executor(monkeypatch):
     """An mp engine is one Ray actor over several GPUs, which the actor's one-GPU bundles cannot place."""
     monkeypatch.setattr(vllm_engine, "_assert_supported_vllm", lambda: None)
-    with pytest.raises(ValueError, match="colocate_vllm needs the 'uni' or 'ray' vLLM executor"):
+    with pytest.raises(ValueError, match="colocate_all_models needs the 'uni' or 'ray' vLLM executor"):
         vllm_engine.create_vllm_engines(
             1, 4, "model", 0, False, False, 4096, distributed_executor_backend="mp", shared_pg=object()
         )

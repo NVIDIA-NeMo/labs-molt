@@ -48,34 +48,41 @@ distributed, but has shown no consistent win over `adam`.
 ## Colocated rollout
 
 By default the engines and the trainer hold different GPUs, so generation can overlap the update.
-`--train.colocate_vllm` runs the engines on the actor's GPUs instead. A run then needs half the
-GPUs, and rollout and training take turns on them:
+`--train.colocate_all_models` runs every model on the actor's GPUs: the FSDP models, as
+`--train.colocate_fsdp_models` does, and the vLLM engines. A run then needs half the GPUs.
+Rollout and training take turns on them, and whoever is not working leaves:
 
-1. The engines generate a batch.
-2. The engines sleep: generation pauses, the KV cache is freed, and the weights move to CPU memory.
-3. The trainer takes its step with the GPUs to itself.
-4. The engines' weights return to the GPU, and the trainer overwrites them with the new ones
-   through CUDA IPC handles, vLLM's weight transfer for a trainer on the same GPU.
-5. The KV cache returns and generation resumes.
+1. The engines generate a batch. The FSDP models wait in CPU memory.
+2. The engines sleep: generation pauses and their GPU memory is freed. The FSDP models move to
+   the GPUs.
+3. The trainer takes its step.
+4. The engines' weights are overwritten with the new ones through CUDA IPC handles, vLLM's weight
+   transfer for a trainer on the same GPU.
+5. The FSDP models move back to CPU memory. The engines' KV cache returns and generation resumes.
 
-| Memory | Sized by |
-|---|---|
-| Engines' share of each GPU while they generate | `--vllm.gpu_memory_utilization`, for example `0.5` |
-| Trainer's share while the engines generate | The trainer's state stays on the GPU and must fit in the rest: 12 bytes per parameter, divided over the trainer's GPUs (fp32 weights and two Adam moments). `--fsdp.offload optimizer` leaves the 4 bytes of the weights. |
-| CPU memory | One copy of the engines' weights while they sleep |
+Each side has the GPU in its turn, less what the other leaves behind: the CUDA and NCCL state of
+its processes. A sleeping engine keeps 1 to 3 GiB per GPU. The idle FSDP processes keep from
+1.5 GiB (one rank) to 5 GiB (eight expert-parallel ranks), so `--vllm.gpu_memory_utilization`
+defaults to `0.9` here; lower it if they need more. A training step that needs a whole GPU when
+the engines are elsewhere does not fit beside a sleeping one: use `--fsdp.offload optimizer`.
+vLLM's CUDA checkpoint executor, which releases a sleeping engine's CUDA state as well, is not
+used: it supports neither weight transfer nor expert parallelism.
 
-- Every engine worker shares one GPU with one trainer rank, so the engines are single-GPU ones or
-  tensor-parallel ones on vLLM's Ray executor, on at most the actor's GPUs. The `mp` executor and
+- `--vllm.num_engines` defaults to as many engines of `--vllm.tensor_parallel_size` GPUs as the
+  actor's GPUs hold. Every engine worker shares one GPU with one trainer rank, so the engines are
+  single-GPU ones or tensor-parallel ones on vLLM's Ray executor. The `mp` executor and
   `--vllm.data_parallel_size` are rejected.
+- The engines keep no copy of their weights through a training step, since its weight sync
+  rewrites all of them. `--train.check_weight_update_equal` is turned on to prove that before
+  the first step.
 - Without `--train.partial_rollout_enable` the run is synchronous: `--train.force_sync_mode` is
   turned on, and every batch is generated with the weights of the update before it.
 - With `--train.partial_rollout_enable`, the requests in flight when a step begins sleep with the
   engine and continue under the new weights. See [Asynchronous training](async-training.md).
-- The engines also sleep while a checkpoint is saved and during the final export, which gather
-  weights on the same GPUs.
-- `timing/vllm_sleep` and `timing/vllm_wake` are what the two handovers of a step cost.
-- `--train.colocate_fsdp_models` is a separate switch: it puts the reference model and the critic
-  on the actor's GPUs.
+- The model load, a checkpoint save and the final export are turns of the FSDP models as well.
+- `timing/gpus_to_fsdp` and `timing/gpus_to_vllm` are what the two handovers of a step cost. They
+  grow with the model: the FSDP models' weights and optimizer state cross between GPU and CPU
+  memory every step, less the part `--fsdp.offload` already keeps on the CPU.
 
 ## Two recipes, one command
 

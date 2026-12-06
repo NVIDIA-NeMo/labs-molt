@@ -37,7 +37,7 @@ def _verify(monkeypatch, loaded: dict, synced: dict, colocate: bool = False) -> 
 
     monkeypatch.setattr(policy_actor, "batch_vllm_engine_call", engine_call)
     trainer = PolicyTrainer.__new__(PolicyTrainer)
-    trainer.args = SimpleNamespace(train=SimpleNamespace(colocate_vllm=colocate))
+    trainer.args = SimpleNamespace(train=SimpleNamespace(colocate_all_models=colocate))
     trainer.vllm_engines = [object()]
     trainer.broadcast_to_vllm = lambda: calls.append(("sync",))
     trainer.verify_weight_sync()
@@ -57,16 +57,15 @@ def test_passes_when_the_sync_reproduces_every_digest(monkeypatch):
 
 
 def test_colocated_engines_are_checked_asleep_with_only_their_weights_back(monkeypatch):
-    """The sync the check proves must be the one a colocated step makes: no KV cache on the GPU."""
+    """The actor is on the GPUs, so the engines sleep: the check wakes their weights and leaves the rest
+    to the handover that follows it. The sync it proves is the one a colocated step makes."""
     calls = _verify(monkeypatch, LOADED, dict(LOADED), colocate=True)
     assert calls == [
-        ("sleep",),
         ("wake_up", ["weights"]),
         ("weight_checksums",),
         ("zero_weights",),
         ("sync",),
         ("weight_checksums",),
-        ("wake_up",),
     ]
 
 

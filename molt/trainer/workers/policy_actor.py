@@ -137,7 +137,7 @@ class PolicyTrainer:
         only take part in the gathers. One transfer rank per vLLM worker GPU, e.g. 3 engines with TP=4:
             [    0,      1, 2, 3, 4,  5, 6, 7, 8,  9, 10, 11, 12]
             |train rank|  engine-0  |  engine-1  |   engine-2   |
-        IPC (--train.colocate_vllm): every rank gathers the full weights on its own GPU and shares them
+        IPC (--train.colocate_all_models): every rank gathers the full weights on its own GPU and shares them
         with the vLLM worker there through CUDA IPC handles, which rank 0 collects and sends.
         Either way every worker receives the full weights and loads the shards / experts / PP-stage
         layers it owns.
@@ -146,7 +146,7 @@ class PolicyTrainer:
         # 512 MiB chunks, not vLLM's 1 GiB: the engines run at a high gpu_memory_utilization and hold
         # a receive buffer per chunk.
         chunk_bytes = 512 * 1024**2
-        if self.args.train.colocate_vllm:
+        if self.args.train.colocate_all_models:
             init_info = IPCTrainerInitInfo(rank=rank, packed=True, packed_buffer_size_bytes=chunk_bytes)
         else:
             vllm_args = self.args.vllm
@@ -173,18 +173,21 @@ class PolicyTrainer:
         bit for bit: zero the engines' weights, sync, and compare vLLM's SHA-256 of every parameter on
         every worker with the digests taken before (vLLM docs: training/weight_updates/weight_checker).
         Every trainer rank calls this, as the sync is a collective; the engine calls run on rank 0.
-        Colocated engines take this sync like every later one: asleep, with only their weights back.
+        Colocated engines are asleep while the actor is on the GPUs. They take this sync like every
+        later one, with only their weights back, and wake up when the actor leaves.
         """
         engines = self.vllm_engines
-        colocated = self.args.train.colocate_vllm
-        batch_vllm_engine_call(engines, "sleep" if colocated else "pause_generation")
+        colocated = self.args.train.colocate_all_models
         if colocated:
             batch_vllm_engine_call(engines, "wake_up", ["weights"])
+        else:
+            batch_vllm_engine_call(engines, "pause_generation")
         loaded = batch_vllm_engine_call(engines, "weight_checksums")
         batch_vllm_engine_call(engines, "zero_weights")
         self.broadcast_to_vllm()
         synced = batch_vllm_engine_call(engines, "weight_checksums")
-        batch_vllm_engine_call(engines, "wake_up" if colocated else "resume_generation")
+        if not colocated:
+            batch_vllm_engine_call(engines, "resume_generation")
         if synced is None:  # not rank 0
             return
         wrong = [
@@ -755,6 +758,7 @@ class PolicyModelActor(BaseModelActor):
             "scheduler_steps": max_steps,
         }
         self.actor, self.actor_optim, self.actor_scheduler = strategy.prepare((actor, actor_cfg))
+        self.fsdp_state = (self.actor, self.actor_optim)
 
         # load checkpoint
         self.checkpoint_states = {}

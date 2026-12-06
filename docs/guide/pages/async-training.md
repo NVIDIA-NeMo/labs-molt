@@ -29,8 +29,8 @@ where in a request the weights changed. They are corrected like any other stale 
 [IS correction](is-correction.md) on the log-probability each token was sampled with. The CLI
 rejects partial rollout when neither IS correction nor score centering is on.
 
-Under `--train.colocate_vllm` the engines sleep for the whole training step, not only for the
-weight sync. The requests in flight sleep with them and continue in the same way. See
+Under `--train.colocate_all_models` the engines sleep for the whole training step, not only for
+the weight sync. The requests in flight sleep with them and continue in the same way. See
 [Colocated rollout](scaling.md#colocated-rollout).
 
 Partial rollout cannot be combined with `--train.routing_replay`. Every weight sync preempts the

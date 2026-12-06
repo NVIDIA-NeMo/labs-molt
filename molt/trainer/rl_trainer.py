@@ -32,6 +32,7 @@ from molt.datasets.utils import blending_datasets
 from molt.trainer.algorithm.experience import balance_experiences
 from molt.trainer.algorithm.kl_controller import AdaptiveKLController, FixedKLController
 from molt.trainer.fsdp import FsdpStrategy
+from molt.trainer.placement import hand_gpus_to_fsdp, hand_gpus_to_vllm
 from molt.trainer.rollout.experience_maker import RemoteExperienceMaker, rollout_and_group_ids
 from molt.trainer.rollout.samples_generator import SamplesGenerator
 from molt.trainer.vllm.vllm_engine import batch_vllm_engine_call
@@ -856,8 +857,10 @@ class TrainingActor(BaseRLTrainer):
 
         self.vllm_lock = vllm_lock
         self._prefix_caching_enabled = getattr(strategy.args.vllm, "enable_prefix_caching", False)
-        self._colocate_vllm = strategy.args.train.colocate_vllm
-        self._vllm_pause_held = False
+        # --train.colocate_all_models: the engines and these FSDP models take turns on the same GPUs.
+        self._colocated = strategy.args.train.colocate_all_models
+        self._fsdp_groups = [g for g in (actor_model_group, reference_model_group, critic_model_group) if g]
+        self._rollout_pause_held = False
         self.rollout_queue = rollout_queue
         self.rollout_slots = rollout_slots
 
@@ -931,59 +934,66 @@ class TrainingActor(BaseRLTrainer):
             self.tensorboard_logger.close()
 
     def train_step(self, rollout_samples, global_step: int) -> Tuple[Dict, int]:
-        if not self._colocate_vllm:
+        if not self._colocated:
             return super().train_step(rollout_samples, global_step)
-        # Colocated engines hold GPU memory the trainer needs, so they sleep for the whole step and
-        # not only for its weight sync. The sync wakes their weights, the end of the step the KV cache.
+        # Colocated, the whole step is the FSDP models' turn on the GPUs, not only its weight sync.
+        # The sync is skipped while the actor is frozen, and only a sync lets the engines drop their weights.
         _t0 = time.time()
-        with self._vllm_paused():
-            sleep_time = time.time() - _t0
+        with self._rollout_paused(resync=global_step >= self.freezing_actor_steps):
+            to_fsdp_time = time.time() - _t0
             status, global_step = super().train_step(rollout_samples, global_step)
             _t0 = time.time()
-        status["timing/vllm_sleep"], status["timing/vllm_wake"] = sleep_time, time.time() - _t0
+        status["timing/gpus_to_fsdp"], status["timing/gpus_to_vllm"] = to_fsdp_time, time.time() - _t0
         return status, global_step
 
     def _save_checkpoint(self, *args) -> None:
-        # A save works on the trainer's GPUs too (an HF export gathers the full weights there), so
-        # colocated engines sleep through it.
-        with self._vllm_paused() if self._colocate_vllm else nullcontext():
+        # Colocated, a save is a turn of the FSDP models too: it works on the GPUs (an HF export
+        # gathers the full weights there).
+        with self._rollout_paused() if self._colocated else nullcontext():
             super()._save_checkpoint(*args)
 
     @contextmanager
-    def _vllm_paused(self):
+    def _rollout_paused(self, resync: bool = False):
         """Stop generation for the block. New generation calls wait on the lock; requests in flight
-        are kept and recomputed when the engines resume. Colocated engines sleep instead, which
-        leaves their GPU memory to the trainer. A nested use joins the pause already held.
+        are kept and recomputed afterwards. Engines on GPUs of their own only pause. Colocated ones
+        hand the GPUs to the FSDP models for the block; ``resync`` says the block ends with a weight
+        sync, so they need not keep their weights. A nested use joins the pause already held.
 
         The lock release sits in finally so a failure inside (NCCL errors do happen mid-run)
         crashes cleanly instead of leaving vllm_lock held, which would silently hang the generator
         and eval (both acquire it).
         """
-        if self._vllm_pause_held:
+        if self._rollout_pause_held:
             yield
             return
         _t0 = time.time()
         ray.get(self.vllm_lock.acquire.remote())
         self._broadcast_lock_wait_s = time.time() - _t0
-        self._vllm_pause_held = True
+        self._rollout_pause_held = True
         try:
-            batch_vllm_engine_call(self.vllm_engines, "sleep" if self._colocate_vllm else "pause_generation")
-            yield
-            batch_vllm_engine_call(self.vllm_engines, "wake_up" if self._colocate_vllm else "resume_generation")
+            if self._colocated:
+                hand_gpus_to_fsdp(self.vllm_engines, self._fsdp_groups, discard_engine_weights=resync)
+                yield
+                hand_gpus_to_vllm(self.vllm_engines, self._fsdp_groups)
+            else:
+                batch_vllm_engine_call(self.vllm_engines, "pause_generation")
+                yield
+                batch_vllm_engine_call(self.vllm_engines, "resume_generation")
         finally:
-            self._vllm_pause_held = False
+            self._rollout_pause_held = False
             ray.get(self.vllm_lock.release.remote())
 
     def broadcast_to_vllm(self):
         _t0 = time.time()
-        with self._vllm_paused():
-            if self._colocate_vllm:
-                # Weights only: the sync must not compete with the KV cache for GPU memory.
+        with self._rollout_paused(resync=True):
+            if self._colocated:
+                # The engines are asleep. Only their weights come back for the sync, which then does
+                # not compete with the KV cache for GPU memory.
                 batch_vllm_engine_call(self.vllm_engines, "wake_up", ["weights"])
             super().broadcast_to_vllm()
             # A request that straddled the update must not reuse KV from the old weights. A sleep
             # has dropped the caches already.
-            if self._prefix_caching_enabled and not self._colocate_vllm:
+            if self._prefix_caching_enabled and not self._colocated:
                 batch_vllm_engine_call(self.vllm_engines, "reset_prefix_cache")
         # Report the lock wait separately from the weight transfer.
         self._broadcast_transfer_s = time.time() - _t0 - self._broadcast_lock_wait_s
