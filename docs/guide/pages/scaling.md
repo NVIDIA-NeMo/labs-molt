@@ -45,6 +45,38 @@ distributed, but has shown no consistent win over `adam`.
 | Speculative decoding | `--vllm.mtp_num_speculative_tokens 1` | See [MTP rollout](mtp-rollout.md) |
 | MoE kernel backend | `--vllm.moe_backend triton` | The default lets vLLM choose |
 
+## Colocated rollout
+
+By default the engines and the trainer hold different GPUs, so generation can overlap the update.
+`--train.colocate_vllm` runs the engines on the actor's GPUs instead. A run then needs half the
+GPUs, and rollout and training take turns on them:
+
+1. The engines generate a batch.
+2. The engines sleep: generation pauses, the KV cache is freed, and the weights move to CPU memory.
+3. The trainer takes its step with the GPUs to itself.
+4. The engines' weights return to the GPU, and the trainer overwrites them with the new ones
+   through CUDA IPC handles, vLLM's weight transfer for a trainer on the same GPU.
+5. The KV cache returns and generation resumes.
+
+| Memory | Sized by |
+|---|---|
+| Engines' share of each GPU while they generate | `--vllm.gpu_memory_utilization`, for example `0.5` |
+| Trainer's share while the engines generate | The trainer's state stays on the GPU and must fit in the rest: 12 bytes per parameter, divided over the trainer's GPUs (fp32 weights and two Adam moments). `--fsdp.offload optimizer` leaves the 4 bytes of the weights. |
+| CPU memory | One copy of the engines' weights while they sleep |
+
+- Every engine worker shares one GPU with one trainer rank, so the engines are single-GPU ones or
+  tensor-parallel ones on vLLM's Ray executor, on at most the actor's GPUs. The `mp` executor and
+  `--vllm.data_parallel_size` are rejected.
+- Without `--train.partial_rollout_enable` the run is synchronous: `--train.force_sync_mode` is
+  turned on, and every batch is generated with the weights of the update before it.
+- With `--train.partial_rollout_enable`, the requests in flight when a step begins sleep with the
+  engine and continue under the new weights. See [Asynchronous training](async-training.md).
+- The engines also sleep while a checkpoint is saved and during the final export, which gather
+  weights on the same GPUs.
+- `timing/vllm_sleep` and `timing/vllm_wake` are what the two handovers of a step cost.
+- `--train.colocate_fsdp_models` is a separate switch: it puts the reference model and the critic
+  on the actor's GPUs.
+
 ## Two recipes, one command
 
 | | Qwen3-4B | GLM-5.2 (753B) |

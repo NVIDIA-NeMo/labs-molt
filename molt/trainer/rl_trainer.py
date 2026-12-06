@@ -18,6 +18,7 @@ import copy
 import os
 import statistics
 import time
+from contextlib import contextmanager, nullcontext
 from typing import Dict, Tuple
 
 import ray
@@ -520,18 +521,7 @@ class BaseRLTrainer:
             client_states["checkpoint_metric_key"] = metric_key
 
             tag = f"best_global_step{global_step}"
-            refs = self.actor_model_group.async_run_method(
-                method_name="save_checkpoint",
-                tag=tag,
-                client_states=client_states,
-                metric_value=current_value,
-                metric_key=metric_key,
-            )
-            if self.critic_model_group is not None:
-                refs += self.critic_model_group.async_run_method(
-                    method_name="save_checkpoint", tag=tag, metric_value=current_value, metric_key=metric_key
-                )
-            ray.get(refs)
+            self._save_checkpoint(tag, client_states, current_value, metric_key)
             logger.info(f"Saved best checkpoint: {tag} ({metric_key}={current_value:.4f})")
 
     def save_logs_and_checkpoints(self, global_step: int, logs_dict=None, client_states=None) -> None:
@@ -554,18 +544,22 @@ class BaseRLTrainer:
             client_states["best_eval_metric_value"] = self.best_eval_metric_value
             metric_value = self._latest_eval_metric_value
             metric_key = client_states.get("checkpoint_metric_key") or self.best_eval_metric_key or None
-            refs = self.actor_model_group.async_run_method(
-                method_name="save_checkpoint",
-                tag=tag,
-                client_states=client_states,
-                metric_value=metric_value,
-                metric_key=metric_key,
+            self._save_checkpoint(tag, client_states, metric_value, metric_key)
+
+    def _save_checkpoint(self, tag, client_states, metric_value, metric_key) -> None:
+        """Save a resumable checkpoint of the actor, and of the critic, under ``tag``."""
+        refs = self.actor_model_group.async_run_method(
+            method_name="save_checkpoint",
+            tag=tag,
+            client_states=client_states,
+            metric_value=metric_value,
+            metric_key=metric_key,
+        )
+        if self.critic_model_group is not None:
+            refs += self.critic_model_group.async_run_method(
+                method_name="save_checkpoint", tag=tag, metric_value=metric_value, metric_key=metric_key
             )
-            if self.critic_model_group is not None:
-                refs += self.critic_model_group.async_run_method(
-                    method_name="save_checkpoint", tag=tag, metric_value=metric_value, metric_key=metric_key
-                )
-            ray.get(refs)
+        ray.get(refs)
 
     def load_checkpoint_states_or_default(self) -> Dict:
         ckpt_path = os.path.join(self.args.ckpt.path, "_actor")
@@ -862,6 +856,8 @@ class TrainingActor(BaseRLTrainer):
 
         self.vllm_lock = vllm_lock
         self._prefix_caching_enabled = getattr(strategy.args.vllm, "enable_prefix_caching", False)
+        self._colocate_vllm = strategy.args.train.colocate_vllm
+        self._vllm_pause_held = False
         self.rollout_queue = rollout_queue
         self.rollout_slots = rollout_slots
 
@@ -934,25 +930,63 @@ class TrainingActor(BaseRLTrainer):
         if self.tensorboard_logger:
             self.tensorboard_logger.close()
 
-    def broadcast_to_vllm(self):
-        # Keep new generation calls out while existing requests are paused and
-        # refitted. Report lock wait separately from the weight transfer. The lock
-        # release sits in finally so a failed refit (NCCL errors do happen mid-run)
-        # crashes cleanly instead of leaving vllm_lock held, which would silently
-        # hang the trainer and eval (both acquire it).
+    def train_step(self, rollout_samples, global_step: int) -> Tuple[Dict, int]:
+        if not self._colocate_vllm:
+            return super().train_step(rollout_samples, global_step)
+        # Colocated engines hold GPU memory the trainer needs, so they sleep for the whole step and
+        # not only for its weight sync. The sync wakes their weights, the end of the step the KV cache.
+        _t0 = time.time()
+        with self._vllm_paused():
+            sleep_time = time.time() - _t0
+            status, global_step = super().train_step(rollout_samples, global_step)
+            _t0 = time.time()
+        status["timing/vllm_sleep"], status["timing/vllm_wake"] = sleep_time, time.time() - _t0
+        return status, global_step
+
+    def _save_checkpoint(self, *args) -> None:
+        # A save works on the trainer's GPUs too (an HF export gathers the full weights there), so
+        # colocated engines sleep through it.
+        with self._vllm_paused() if self._colocate_vllm else nullcontext():
+            super()._save_checkpoint(*args)
+
+    @contextmanager
+    def _vllm_paused(self):
+        """Stop generation for the block. New generation calls wait on the lock; requests in flight
+        are kept and recomputed when the engines resume. Colocated engines sleep instead, which
+        leaves their GPU memory to the trainer. A nested use joins the pause already held.
+
+        The lock release sits in finally so a failure inside (NCCL errors do happen mid-run)
+        crashes cleanly instead of leaving vllm_lock held, which would silently hang the generator
+        and eval (both acquire it).
+        """
+        if self._vllm_pause_held:
+            yield
+            return
         _t0 = time.time()
         ray.get(self.vllm_lock.acquire.remote())
         self._broadcast_lock_wait_s = time.time() - _t0
-        _t0 = time.time()
+        self._vllm_pause_held = True
         try:
-            batch_vllm_engine_call(self.vllm_engines, "pause_generation")
-            super().broadcast_to_vllm()
-            if self._prefix_caching_enabled:
-                batch_vllm_engine_call(self.vllm_engines, "reset_prefix_cache")
-            batch_vllm_engine_call(self.vllm_engines, "resume_generation")
+            batch_vllm_engine_call(self.vllm_engines, "sleep" if self._colocate_vllm else "pause_generation")
+            yield
+            batch_vllm_engine_call(self.vllm_engines, "wake_up" if self._colocate_vllm else "resume_generation")
         finally:
+            self._vllm_pause_held = False
             ray.get(self.vllm_lock.release.remote())
-            self._broadcast_transfer_s = time.time() - _t0
+
+    def broadcast_to_vllm(self):
+        _t0 = time.time()
+        with self._vllm_paused():
+            if self._colocate_vllm:
+                # Weights only: the sync must not compete with the KV cache for GPU memory.
+                batch_vllm_engine_call(self.vllm_engines, "wake_up", ["weights"])
+            super().broadcast_to_vllm()
+            # A request that straddled the update must not reuse KV from the old weights. A sleep
+            # has dropped the caches already.
+            if self._prefix_caching_enabled and not self._colocate_vllm:
+                batch_vllm_engine_call(self.vllm_engines, "reset_prefix_cache")
+        # Report the lock wait separately from the weight transfer.
+        self._broadcast_transfer_s = time.time() - _t0 - self._broadcast_lock_wait_s
 
 
 @ray.remote

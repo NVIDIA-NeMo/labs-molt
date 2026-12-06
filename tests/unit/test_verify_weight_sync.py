@@ -15,6 +15,8 @@
 
 """`--train.check_weight_update_equal`: the digests vLLM reports before and after a sync must agree."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from molt.trainer.workers import policy_actor
@@ -23,22 +25,49 @@ from molt.trainer.workers.policy_actor import PolicyTrainer
 LOADED = {"dp0:pp0:pcp0:tp0:model.w": "aa", "dp0:pp0:pcp0:tp0:model.b": "bb"}
 
 
-def _verify(monkeypatch, loaded: dict, synced: dict):
-    """Run the check on one engine that reports `loaded` before the sync and `synced` after it."""
+def _verify(monkeypatch, loaded: dict, synced: dict, colocate: bool = False) -> list:
+    """Run the check on one engine that reports `loaded` before the sync and `synced` after it.
+    Returns what the check asked of the engine, in order."""
     checksums = iter([[loaded], [synced]])
-    monkeypatch.setattr(
-        policy_actor,
-        "batch_vllm_engine_call",
-        lambda engines, method: next(checksums) if method == "weight_checksums" else None,
-    )
+    calls = []
+
+    def engine_call(engines, method, *args):
+        calls.append((method, *args))
+        return next(checksums) if method == "weight_checksums" else None
+
+    monkeypatch.setattr(policy_actor, "batch_vllm_engine_call", engine_call)
     trainer = PolicyTrainer.__new__(PolicyTrainer)
+    trainer.args = SimpleNamespace(train=SimpleNamespace(colocate_vllm=colocate))
     trainer.vllm_engines = [object()]
-    trainer.broadcast_to_vllm = lambda: None
+    trainer.broadcast_to_vllm = lambda: calls.append(("sync",))
     trainer.verify_weight_sync()
+    return calls
 
 
 def test_passes_when_the_sync_reproduces_every_digest(monkeypatch):
-    _verify(monkeypatch, LOADED, dict(LOADED))
+    calls = _verify(monkeypatch, LOADED, dict(LOADED))
+    assert [c[0] for c in calls] == [
+        "pause_generation",
+        "weight_checksums",
+        "zero_weights",
+        "sync",
+        "weight_checksums",
+        "resume_generation",
+    ]
+
+
+def test_colocated_engines_are_checked_asleep_with_only_their_weights_back(monkeypatch):
+    """The sync the check proves must be the one a colocated step makes: no KV cache on the GPU."""
+    calls = _verify(monkeypatch, LOADED, dict(LOADED), colocate=True)
+    assert calls == [
+        ("sleep",),
+        ("wake_up", ["weights"]),
+        ("weight_checksums",),
+        ("zero_weights",),
+        ("sync",),
+        ("weight_checksums",),
+        ("wake_up",),
+    ]
 
 
 def test_fails_on_a_tensor_with_another_digest(monkeypatch):

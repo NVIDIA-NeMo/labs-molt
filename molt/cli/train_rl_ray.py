@@ -83,6 +83,14 @@ def train(args):
     # prompts) or multi-turn agents, set --data.max_len high enough to fit
     # the longest expanded prompt plus rollout.max_new_tokens.
     max_len = args.data.max_len
+    # Models that share the actor's GPUs take slices of one placement group sized to the actor. Under
+    # --train.colocate_vllm the engines are among them, so the group has to exist before they do.
+    # Eval-only builds no actor, and the engines keep GPUs of their own.
+    actor_bundles = [{"GPU": 1, "CPU": 1} for _ in range(args.actor.num_nodes * args.actor.num_gpus_per_node)]
+    pg = None
+    if args.train.colocate_vllm and not args.eval.eval_only:
+        pg = placement_group(actor_bundles, strategy=model_placement_strategy())
+        ray.get(pg.ready())
     if args.vllm.num_engines is not None and args.vllm.num_engines > 0:
         vllm_engines = create_vllm_engines(
             args.vllm.num_engines,
@@ -120,6 +128,7 @@ def train(args):
             data_parallel_size=getattr(args.vllm, "data_parallel_size", 1),
             max_logprobs=args.algo.advantage.score_centering_top_k,
             reload_mode=args.vllm.reload_mode,
+            shared_pg=pg,
         )
 
     # Rollout gateway: serve each engine's OpenAI API + the real vllm-router in front of them.
@@ -163,15 +172,14 @@ def train(args):
         return
 
     # init actor / reference / critic models
-    # Colocating only affects FSDP models (actor + reference + critic); they
-    # time-slice one shared placement group sized to the actor. vLLM rollout
-    # engines keep their own placement group.
-    pg = None
+    # --train.colocate_fsdp_models puts the reference and the critic on the actor's GPUs, where
+    # they time-slice the actor's placement group.
     has_ref = args.algo.kl.init_coef > 0 and args.algo.kl.ref == "model"
     has_critic = args.algo.advantage.estimator == "gae"
     colocate_fsdp_models = args.train.colocate_fsdp_models and (has_ref or has_critic)
 
-    # Fail-fast on GPU over-subscription (covers BOTH paths). vLLM holds num_engines*TP GPUs.
+    # Fail-fast on GPU over-subscription (covers BOTH paths). vLLM holds num_engines*TP GPUs,
+    # unless it is colocated with the actor.
     # Colocated FSDP models time-slice ONE actor-sized group; otherwise the actor, ref and critic
     # each claim their own GPUs. If the total exceeds the cluster, placement deadlocks FOREVER
     # (ray.get(pg.ready()) when colocating, else the actor-group creation) — e.g. a 6-node run left
@@ -188,7 +196,7 @@ def train(args):
     )
     vllm_pp = getattr(args.vllm, "pipeline_parallel_size", 1)
     vllm_dp = getattr(args.vllm, "data_parallel_size", 1)
-    vllm_gpus = args.vllm.num_engines * args.vllm.tensor_parallel_size * vllm_pp * vllm_dp
+    vllm_gpus = 0 if pg else args.vllm.num_engines * args.vllm.tensor_parallel_size * vllm_pp * vllm_dp
     total_gpus = int(ray.cluster_resources().get("GPU", 0))
     if total_gpus and model_gpus + vllm_gpus > total_gpus:
         raise RuntimeError(
@@ -205,9 +213,11 @@ def train(args):
                 and args.actor.num_gpus_per_node == args.ref.num_gpus_per_node
             ), "num_nodes and num_gpus_per_node must match when colocating the actor and ref model."
 
-        bundles = [{"GPU": 1, "CPU": 1} for _ in range(args.actor.num_nodes * args.actor.num_gpus_per_node)]
-        pg = placement_group(bundles, strategy=model_placement_strategy())
-        ray.get(pg.ready())
+        if pg is None:
+            pg = placement_group(actor_bundles, strategy=model_placement_strategy())
+            ray.get(pg.ready())
+    # The reference and the critic join the actor's group only when they are colocated with it.
+    fsdp_pg = pg if colocate_fsdp_models else None
 
     fsdp_mp_size = get_model_parallel_size(args)
 
@@ -225,8 +235,8 @@ def train(args):
             args.ref.num_nodes,
             args.ref.num_gpus_per_node,
             ReferenceModelActor,
-            pg=pg,
-            num_gpus_per_actor=0.2 if pg else 1,
+            pg=fsdp_pg,
+            num_gpus_per_actor=0.2 if fsdp_pg else 1,
             duplicate_actors=fsdp_mp_size,
         )
     else:
@@ -241,8 +251,8 @@ def train(args):
             args.actor.num_nodes,
             args.actor.num_gpus_per_node,
             CriticModelActor,
-            pg=pg,
-            num_gpus_per_actor=0.2 if pg else 1,
+            pg=fsdp_pg,
+            num_gpus_per_actor=0.2 if fsdp_pg else 1,
             duplicate_actors=fsdp_mp_size,
         )
     else:
@@ -288,6 +298,9 @@ def train(args):
 
     # save model
     if not args.ckpt.disable_final_save:
+        if args.train.colocate_vllm:
+            # The export gathers the full weights on the GPUs the engines share. Rollout is over.
+            ray.get([engine.sleep.remote() for engine in vllm_engines])
         ray.get(actor_model.async_export_hf_model())
 
 
@@ -930,6 +943,19 @@ if __name__ == "__main__":
         default=False,
         help="Colocate the FSDP models (actor, reference, critic) on the actor's GPUs (they time-slice the same GPUs).",
     )
+    parser.add_argument(
+        "--train.colocate_vllm",
+        action="store_true",
+        default=False,
+        help="Run the vLLM engines on the actor's GPUs instead of GPUs of their own. The engines sleep "
+        "during each training step (KV cache freed, weights moved to CPU) and wake up for the weight sync "
+        "and the next rollout, so a run needs half the GPUs and gives up the generate/train overlap. "
+        "--vllm.gpu_memory_utilization is the engines' share of each GPU while they generate; the "
+        "trainer's resident weights and optimizer state must fit in the rest (--fsdp.offload optimizer "
+        "shrinks them). Requests in flight are kept across a step under --train.partial_rollout_enable; "
+        "without it --train.force_sync_mode is turned on. Needs one vLLM worker per GPU (the 'uni' or "
+        "'ray' executor, no --vllm.data_parallel_size) on at most the actor's GPUs.",
+    )
     parser.add_argument("--train.async_queue_size", type=int, default=1, help="Queue size for async sampler<->trainer")
     parser.add_argument(
         "--train.partial_rollout_enable",
@@ -1211,6 +1237,20 @@ if __name__ == "__main__":
     # --- Parallelism / FSDP ---
     if args.fsdp.pp_size > 1:
         raise NotImplementedError("Molt trainers are not pipeline-parallel aware yet; set --fsdp.pp_size 1")
+
+    if args.train.colocate_vllm:
+        engine_gpus = args.vllm.num_engines * args.vllm.tensor_parallel_size * args.vllm.pipeline_parallel_size
+        actor_gpus = args.actor.num_nodes * args.actor.num_gpus_per_node
+        if engine_gpus > actor_gpus:
+            raise ValueError(
+                f"--train.colocate_vllm runs the engines on the actor's {actor_gpus} GPUs, but "
+                f"--vllm.num_engines x tensor_parallel_size x pipeline_parallel_size asks for {engine_gpus}."
+            )
+        if not args.train.partial_rollout_enable and not args.train.force_sync_mode:
+            # Generation cannot overlap a training step on shared GPUs: a slot freed before the step
+            # would only queue the next batch behind it and deliver it one update stale.
+            print("[colocate_vllm] enabling --train.force_sync_mode: rollout and training take turns on the GPUs.")
+            args.train.force_sync_mode = True
 
     if args.train.routing_replay and args.train.partial_rollout_enable:
         # vLLM frees a request's captured routing on preemption, and partial

@@ -222,8 +222,10 @@ class RolloutRayActor:
     # signatures: the trainer's transfer engine drives these four through a RayVLLMWeightSyncClient.
     async def init_weight_transfer_engine(self, request):
         # molt's engines are separate vLLM instances, each numbering its workers from zero: this
-        # one's workers take the transfer ranks after those of the engines before it.
-        request.init_info["rank_offset"] += self._transfer_rank_offset
+        # one's workers take the transfer ranks after those of the engines before it. The IPC
+        # backend has no ranks: each worker reads the handle of its own GPU.
+        if "rank_offset" in request.init_info:
+            request.init_info["rank_offset"] += self._transfer_rank_offset
         await self.llm.init_weight_transfer_engine(request)
 
     async def start_weight_update(self):
@@ -250,6 +252,21 @@ class RolloutRayActor:
 
     async def resume_generation(self):
         await self.llm.resume_generation()
+
+    # --train.colocate_vllm: the engine shares its GPUs with the trainer and sleeps while that runs.
+    async def sleep(self):
+        """Pause like ``pause_generation`` and give up the GPU memory: the KV cache is dropped and the
+        weights move to CPU. Requests in flight are kept and recomputed after the wake-up.
+
+        Level 1, not 2: a weight sync rewrites only what the trainer holds, so what it does not
+        (an MTP draft head) has to come back from the CPU copy.
+        """
+        await self.llm.sleep(level=1, mode="keep")
+
+    async def wake_up(self, tags=None):
+        """Bring ``tags`` ("weights", "kv_cache") back to the GPU, or with None whatever is still
+        asleep. Generation resumes once nothing is."""
+        await self.llm.wake_up(tags)
 
     async def reset_prefix_cache(self):
         """Invalidate the prefix KV cache.
@@ -319,11 +336,14 @@ def create_vllm_engines(
     data_parallel_size: int = 1,
     max_logprobs: int = 0,
     reload_mode: str = "layerwise",
+    shared_pg=None,
 ):
-    """Spin up a set of vLLM Ray actors on a dedicated placement group.
+    """Spin up a set of vLLM Ray actors on a placement group.
 
-    Async-split topology: vLLM engines run on different GPUs from the FSDP2
-    actor (no GPU sharing), so we always allocate a fresh placement group.
+    By default the engines get GPUs of their own, on a fresh placement group. Under
+    --train.colocate_vllm ``shared_pg`` is the FSDP actor's group of one-GPU bundles: each
+    engine worker takes a slice of one of its GPUs, sleeps while the trainer runs (sleep mode),
+    and receives the weights over CUDA IPC, vLLM's transfer backend for a trainer on the same GPU.
 
     A single engine can span nodes via TP+EP or pipeline parallelism: with the
     ``ray`` executor, a ``tensor_parallel_size`` (or TP*``pipeline_parallel_size``)
@@ -384,11 +404,21 @@ def create_vllm_engines(
         raise ValueError(
             "vLLM data_parallel_size > 1 (single-node mp) cannot combine with pipeline_parallel_size > 1."
         )
+    colocated = shared_pg is not None
+    if colocated and distributed_executor_backend == "mp":
+        # An mp engine is one Ray actor holding all its GPUs, and no one-GPU bundle can place it.
+        raise ValueError(
+            "--train.colocate_vllm needs the 'uni' or 'ray' vLLM executor: one worker per actor GPU. "
+            "The 'mp' executor (and with it --vllm.data_parallel_size > 1) is not supported."
+        )
     engine_world = tensor_parallel_size * pipeline_parallel_size * data_parallel_size
     num_gpus = (
         tensor_parallel_size * data_parallel_size if distributed_executor_backend == "mp" else int(engine_world == 1)
     )
     worker_num_gpus = _vllm_worker_num_gpus(distributed_executor_backend, num_gpus)
+    if colocated:
+        # A slice of each GPU, like the FSDP actors that share it.
+        num_gpus, worker_num_gpus = 0.2 * num_gpus, 0.2
 
     # mp executor: one Ray actor owns `tensor_parallel_size * data_parallel_size`
     # GPUs (vLLM spawns the worker/DP-replica processes itself, single node only).
@@ -397,13 +427,14 @@ def create_vllm_engines(
     # GPU is the only exclusive resource to reserve; CPU is shared, so pinning CPU in the engine
     # bundles (and on the actor below) only over-constrains PACK — with many small TP-per-node
     # bundles it can leave the placement group infeasible even when GPUs are free. Reserve GPU only.
-    if distributed_executor_backend == "mp":
-        gpus_per_engine = tensor_parallel_size * data_parallel_size
-        bundles = [{"GPU": gpus_per_engine} for _ in range(num_engines)]
-    else:
-        bundles = [{"GPU": 1} for _ in range(num_engines * engine_world)]
-    shared_pg = placement_group(bundles, strategy="PACK")
-    ray.get(shared_pg.ready())
+    if not colocated:
+        if distributed_executor_backend == "mp":
+            gpus_per_engine = tensor_parallel_size * data_parallel_size
+            bundles = [{"GPU": gpus_per_engine} for _ in range(num_engines)]
+        else:
+            bundles = [{"GPU": 1} for _ in range(num_engines * engine_world)]
+        shared_pg = placement_group(bundles, strategy="PACK")
+        ray.get(shared_pg.ready())
 
     for i in range(num_engines):
         bundle_indices = None
@@ -422,7 +453,8 @@ def create_vllm_engines(
         actor_kwargs = {
             "model": pretrain,
             "enforce_eager": enforce_eager,
-            "weight_transfer_config": {"backend": "nccl"},
+            "weight_transfer_config": {"backend": "ipc" if colocated else "nccl"},
+            "enable_sleep_mode": colocated,
             "transfer_rank_offset": i * engine_world,
             "tensor_parallel_size": tensor_parallel_size,
             "pipeline_parallel_size": pipeline_parallel_size,
