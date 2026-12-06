@@ -117,7 +117,7 @@ validated against (`setup.py`, `AUTOMODEL`), so R3 routing replay and Muon work 
 
 ```bash
 # the vLLM pin is a main-branch commit: its wheels come from vLLM's per-commit index, not PyPI
-pip install -e ".[vllm]" --extra-index-url https://wheels.vllm.ai/fa751295eef1d9c7c399dd3c1e4c0c47dfc3f795
+pip install -e ".[vllm]" --extra-index-url https://wheels.vllm.ai/8a2b2f0de14ca4c3f4c8d1ce71ef0493c8d4a3a1
 ```
 
 CUDA 13 is required (`torch==2.14.0+cu130`). A CUDA 12 environment will not work. With a host driver

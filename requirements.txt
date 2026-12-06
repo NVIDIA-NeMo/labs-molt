@@ -19,7 +19,7 @@ torch
 torchdata
 torchmetrics
 tqdm
-transformers==5.18.0
+transformers==5.22.2
 vllm
 vllm-router>=0.1.15
 wandb

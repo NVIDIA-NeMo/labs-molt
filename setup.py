@@ -24,7 +24,7 @@ _build_mode = os.getenv("MOLT_BUILD_MODE", "")
 # upstream commit trimmed to the backend molt uses, on this repo's automodel-slim branch; same package
 # name and API; the install follows that branch's head.
 AUTOMODEL = {
-    "upstream": "nemo-automodel @ git+https://github.com/NVIDIA-NeMo/Automodel.git@887cbabcb983c60ab82215f865bc6fd6f6679823",
+    "upstream": "nemo-automodel @ git+https://github.com/NVIDIA-NeMo/Automodel.git@6be358e98211a96530883cf2cdc75fee69686683",
     "slim": "nemo-automodel @ git+https://github.com/NVIDIA-NeMo/labs-molt.git@automodel-slim",
 }
 
@@ -89,7 +89,7 @@ setup(
     long_description_content_type="text/markdown",
     install_requires=_fetch_requirements("requirements.txt"),
     extras_require={
-        "vllm": ["vllm==0.34.1rc1.dev414+gfa751295e"],
+        "vllm": ["vllm==0.35.0rc1.dev354+g8a2b2f0de"],
         "vllm_latest": ["vllm>=0.24.0"],
         "flash-attn-2": ["flash-attn==2.8.3"],
     },

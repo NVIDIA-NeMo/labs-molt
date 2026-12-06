@@ -35,7 +35,7 @@ Tags from 0.1.9 are multi-arch, so the same pull works on x86 and on Grace-Black
 ## Local install
 
 ```bash
-pip install -e ".[vllm]" --extra-index-url https://wheels.vllm.ai/fa751295eef1d9c7c399dd3c1e4c0c47dfc3f795
+pip install -e ".[vllm]" --extra-index-url https://wheels.vllm.ai/8a2b2f0de14ca4c3f4c8d1ce71ef0493c8d4a3a1
 ```
 
 - The command installs the git-pinned AutoModel this repository is validated against, so routing
