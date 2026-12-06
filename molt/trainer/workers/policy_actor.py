@@ -176,8 +176,10 @@ class PolicyTrainer:
         training/weight_updates/weight_checker). A sync has to write every engine tensor, except the
         n-gram table that --actor.freeze_ngram_embedding leaves out of it.
         Every trainer rank calls this, as the sync is a collective; the engine calls run on rank 0.
-        Colocated engines are asleep while the actor is on the GPUs. They take these syncs like every
-        later one, with only their weights back, and wake up when the actor leaves.
+        Colocated, this runs in the FSDP models' first turn on the GPUs, the model load, for which the
+        engines went to sleep with a CPU copy of the checkpoint (train() in cli/train_rl_ray.py). They
+        take these syncs like every later one, with only their weights back on the GPU, and wake up
+        fully when that turn ends.
         """
         engines = self.vllm_engines
         colocated = self.args.train.colocate_all_models
@@ -186,7 +188,7 @@ class PolicyTrainer:
         else:
             batch_vllm_engine_call(engines, "pause_generation")
         loaded = batch_vllm_engine_call(engines, "weight_checksums")
-        self._actor_weights.shift = 1.0
+        self._actor_weights.shift = 1.0  # the weight source has this attribute for the check alone
         self.broadcast_to_vllm()
         self._actor_weights.shift = 0.0
         shifted = batch_vllm_engine_call(engines, "weight_checksums")
@@ -197,38 +199,30 @@ class PolicyTrainer:
         if synced is None:  # not rank 0
             return
 
-        def changed(after):
-            return [
-                f"engine {i} {key}"
-                for i, (was, now) in enumerate(zip(loaded, after))
-                for key in was
-                if now.get(key) != was[key]
-            ]
-
-        written, wrong = changed(shifted), changed(synced)
-        total = sum(map(len, loaded))
-        if not total:
+        # One digest per engine tensor, keyed "<worker>:<name>": dp0:pp0:pcp0:tp1:model.embed_tokens.weight
+        tensors = [(i, key) for i, digests in enumerate(loaded) for key in digests]
+        if not tensors:
             raise RuntimeError("[check_weight_update] vLLM returned no weight checksums, so nothing was verified")
+        wrong = [f"engine {i} {key}" for i, key in tensors if synced[i].get(key) != loaded[i][key]]
         if wrong:
             # The engines now hold these weights altered: do not train on them.
             raise RuntimeError(
-                f"[check_weight_update] {len(wrong)} of {total} vLLM weight tensors differ from the "
+                f"[check_weight_update] {len(wrong)} of {len(tensors)} vLLM weight tensors differ from the "
                 f"checkpoint after a weight sync: {wrong[:10]}"
             )
-        # A tensor no sync writes stays on the checkpoint for good. Only the n-gram tables left out of
-        # the sync may: one tensor each, under the same name on every worker.
-        unwritten = {
-            key.rsplit(":", 1)[-1] for was, now in zip(loaded, shifted) for key in was if now.get(key) == was[key]
-        }
+        # The shifted sync changed every tensor a sync writes. A tensor it left as loaded would stay on
+        # the checkpoint for good, which only the n-gram tables left out of the sync are meant to.
+        # vLLM names its tensors its own way, so the tables are counted, not matched: one name each.
+        unwritten = sorted({key.rsplit(":", 1)[-1] for i, key in tensors if shifted[i].get(key) == loaded[i][key]})
         tables = len(self._actor_weights.unsent_tables)
         if len(unwritten) != tables:
             raise RuntimeError(
-                f"[check_weight_update] a weight sync writes {len(written)} of {total} vLLM weight tensors and "
-                f"leaves out {tables} n-gram tables; not written: {sorted(unwritten)[:10]}"
+                f"[check_weight_update] a weight sync must write every vLLM weight tensor but the {tables} n-gram "
+                f"tables it leaves out, and it leaves {len(unwritten)} unwritten: {unwritten[:10]}"
             )
         logger.info(
-            f"[check_weight_update] a weight sync reproduced all {len(written)} vLLM weight tensors bit for bit "
-            f"({len(engines)} engines); {total - len(written)} of a frozen n-gram table stay as loaded"
+            f"[check_weight_update] a weight sync reproduced all {len(tensors)} vLLM weight tensors bit for bit "
+            f"({len(engines)} engines) and writes all of them but the n-gram tables left out of it: {unwritten}"
         )
 
     def _record_status(self, status, status_list, pbar):
@@ -780,7 +774,7 @@ class PolicyModelActor(BaseModelActor):
             "scheduler_steps": max_steps,
         }
         self.actor, self.actor_optim, self.actor_scheduler = strategy.prepare((actor, actor_cfg))
-        self.fsdp_state = (self.actor, self.actor_optim)
+        self.model_and_optimizer = (self.actor, self.actor_optim)
 
         # load checkpoint
         self.checkpoint_states = {}

@@ -120,7 +120,9 @@ class ActorWeights(WeightSource):
         """Yield ``(checkpoint name, full tensor)``. Gathering a sharded weight is a collective, so every
         trainer rank iterates this in step."""
         state = self.model.state_dict()
-        params = self.model.state_dict(keep_vars=True)  # the parameters, under the state dict's own names
+        # The parameters under the state dict's own names, to find the tables by identity: a module
+        # path need not be a state-dict key (see _lora_merge_map).
+        params = self.model.state_dict(keep_vars=True)
         unsent = {id(table.weight) for table in self.unsent_tables}
         lora = _lora_merge_map(self.model, state)
         adapter = getattr(self.model, "state_dict_adapter", None)
@@ -155,4 +157,4 @@ class ActorWeights(WeightSource):
             for hf_name, hf_weight in named:
                 # A tied lm_head reaches vLLM through embed_tokens.
                 if hf_weight.is_floating_point() and not _skip_tied_lm_head(config, hf_name):
-                    yield hf_name, hf_weight + self.shift if self.shift else hf_weight
+                    yield hf_name, (hf_weight + self.shift if self.shift else hf_weight)

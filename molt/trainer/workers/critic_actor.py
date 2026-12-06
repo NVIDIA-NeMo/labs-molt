@@ -301,7 +301,7 @@ class CriticModelActor(BaseModelActor):
             "scheduler_steps": max_steps,
         }
         self.critic, self.critic_optim, self.critic_scheduler = strategy.prepare((critic, critic_cfg))
-        self.fsdp_state = (self.critic, self.critic_optim)
+        self.model_and_optimizer = (self.critic, self.critic_optim)
 
         self.checkpoint_states = {}
         ckpt_path = os.path.join(args.ckpt.path, "_critic")

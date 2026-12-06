@@ -526,7 +526,8 @@ class BaseModel(nn.Module):
         # Optionally freeze the MoE router/gate (keeps vLLM-vs-actor routing identical,
         # stabilizes training). Match by isinstance(Gate), NOT by name: the path varies by
         # arch and a `gate` name match would also catch the gated-MLP `gate_proj.weight`,
-        # which is not a router. requires_grad=False drops it from the optimizer and refit.
+        # which is not a router. requires_grad=False drops it from the optimizer; the weight sync
+        # still sends it.
         if freeze_moe_router:
             try:
                 from nemo_automodel.components.moe.layers import Gate
@@ -542,10 +543,10 @@ class BaseModel(nn.Module):
             if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
                 print(f"[MoE] freeze_moe_router=True: froze {n_frozen} router param tensors")
 
-        # Optionally freeze the n-gram embedding table (20.5B of Qwen4's 56B parameters): lookup memory
-        # of which a step reads a fraction of a percent. Matched by module type, like the router above.
-        # AutoModel builds the table of every model that has one (Qwen4, DeepSeek V4.1, HY V4 Flash)
-        # with this class, under a different parameter name in each.
+        # Optionally freeze the n-gram embedding table (20.5B of Qwen4's 56B parameters), which the
+        # switch also leaves out of the weight sync (ActorWeights, trainer/fsdp/refit.py). Matched by
+        # module type: AutoModel builds the table of every model that has one (Qwen4, DeepSeek V4.1,
+        # HY V4 Flash) with this class, under a different parameter name in each.
         if freeze_ngram_embedding:
             from nemo_automodel.components.models.qwen3_8_flash_next.engram import (
                 Qwen3_8_FlashNextOwnerShardedEmbedding as NGramTable,

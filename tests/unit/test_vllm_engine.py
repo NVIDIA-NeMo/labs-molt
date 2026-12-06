@@ -182,7 +182,7 @@ def test_colocated_engine_sleeps_with_its_requests_kept_and_wakes_by_tag():
     actor = actor_cls.__new__(actor_cls)
     actor.llm, actor._cuda_checkpoint = Llm(), None
     asyncio.run(actor.sleep())
-    asyncio.run(actor.sleep(2))
+    asyncio.run(actor.sleep(drop_weights=True))
     asyncio.run(actor.wake_up(["weights"]))
     asyncio.run(actor.wake_up())
     assert calls == [
@@ -194,7 +194,7 @@ def test_colocated_engine_sleeps_with_its_requests_kept_and_wakes_by_tag():
 
 
 def test_sleeping_engine_workers_are_checkpointed_and_restored_before_any_wake_up():
-    """Once asleep, the worker processes leave the GPU through the driver's process checkpoint. They
+    """Once asleep, the worker processes leave the GPU through the NVIDIA driver's process checkpoint. They
     return before anything is woken, since a checkpointed process cannot run a CUDA call."""
     actor_cls = getattr(vllm_engine.RolloutRayActor, "__ray_actor_class__", vllm_engine.RolloutRayActor)
     calls = []
@@ -218,13 +218,13 @@ def test_sleeping_engine_workers_are_checkpointed_and_restored_before_any_wake_u
 
     actor = actor_cls.__new__(actor_cls)
     actor.llm, actor._cuda_checkpoint = Llm(), Checkpoint()
-    asyncio.run(actor.sleep(2))
+    asyncio.run(actor.sleep(drop_weights=True))
     asyncio.run(actor.wake_up(["weights"]))
     assert calls == ["sleep", ("checkpoint", [os.getpid(), 4242]), "restore", ("wake_up", ["weights"])]
 
 
 def test_only_colocated_engines_on_one_node_checkpoint_their_workers(monkeypatch):
-    """The driver's checkpoint call reaches the processes of its own node, so an engine whose workers
+    """The NVIDIA driver's checkpoint call reaches the processes of its own node, so an engine whose workers
     span nodes sleeps without it. Engines on GPUs of their own never sleep."""
     created = []
 

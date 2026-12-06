@@ -54,7 +54,12 @@ def train(args):
     import ray
     from ray.util.placement_group import placement_group
 
-    from molt.trainer.placement import model_placement_strategy, offload_fsdp_reload_vllm, offload_vllm_reload_fsdp
+    from molt.trainer.placement import (
+        COLOCATED_GPU_SHARE,
+        model_placement_strategy,
+        offload_fsdp_reload_vllm,
+        offload_vllm_reload_fsdp,
+    )
     from molt.trainer.vllm import create_vllm_engines
     from molt.trainer.workers.actor_group import RayActorGroup, ReferenceModelActor
     from molt.trainer.workers.policy_actor import PolicyModelActor
@@ -225,7 +230,7 @@ def train(args):
         args.actor.num_gpus_per_node,
         PolicyModelActor,
         pg=pg,
-        num_gpus_per_actor=0.2 if pg else 1,
+        num_gpus_per_actor=COLOCATED_GPU_SHARE if pg else 1,
         duplicate_actors=fsdp_mp_size,
     )
 
@@ -235,7 +240,7 @@ def train(args):
             args.ref.num_gpus_per_node,
             ReferenceModelActor,
             pg=pg,
-            num_gpus_per_actor=0.2 if pg else 1,
+            num_gpus_per_actor=COLOCATED_GPU_SHARE if pg else 1,
             duplicate_actors=fsdp_mp_size,
         )
     else:
@@ -251,7 +256,7 @@ def train(args):
             args.actor.num_gpus_per_node,
             CriticModelActor,
             pg=pg,
-            num_gpus_per_actor=0.2 if pg else 1,
+            num_gpus_per_actor=COLOCATED_GPU_SHARE if pg else 1,
             duplicate_actors=fsdp_mp_size,
         )
     else:
@@ -279,7 +284,8 @@ def train(args):
     actor_max_steps = max(1, max_steps - (args.actor.freezing_steps if has_critic else 0))
 
     # Colocated, the engines are offloaded for everything the FSDP models do on the GPUs: their load
-    # and the final export here, the training steps and checkpoint saves in the trainer.
+    # and the final export here, the training steps and checkpoint saves in the trainer. For the load
+    # they keep a CPU copy of the checkpoint, which the weight check at the end of it compares against.
     fsdp_groups = [group for group in (actor_model, ref_model, critic_model) if group]
     if colocated:
         offload_vllm_reload_fsdp(vllm_engines, fsdp_groups)
@@ -370,7 +376,8 @@ if __name__ == "__main__":
         "--actor.freeze_visual_encoder",
         action="store_true",
         default=False,
-        help="Freeze vision encoder weights (only train language model). Reduces memory and weight sync overhead.",
+        help="Freeze vision encoder weights (only train language model). Reduces the trainer's memory; "
+        "the weight sync still sends them.",
     )
     parser.add_argument(
         "--actor.freeze_moe_router",
@@ -1095,13 +1102,15 @@ if __name__ == "__main__":
                 f"{args.vllm.num_engines} engines of {engine_gpus} GPUs ask for more."
             )
         if not args.train.partial_rollout_enable and not args.train.force_sync_mode:
-            # Generation cannot overlap a training step on shared GPUs: a slot freed before the step
-            # would only queue the next batch behind it and deliver it one update stale.
+            # On shared GPUs generation cannot overlap a training step. A batch started before the
+            # step (async mode) would run first while the step waits for the lock: nothing gained,
+            # and its samples are one update stale. So the next batch starts after the step.
             print("[colocate_all_models] enabling --train.force_sync_mode: rollout and training take turns.")
             args.train.force_sync_mode = True
         if not args.train.check_weight_update_equal:
-            # The engines drop their weights for a training step and get them back from the weight
-            # sync. The check proves, before the first step, that a sync rewrites every one of them.
+            # The engines drop their weights for a training step and get them back from its weight
+            # sync (unless --actor.freeze_ngram_embedding leaves the table out of it: then they keep a
+            # CPU copy). The check proves, before the first step, which engine weights a sync rewrites.
             print("[colocate_all_models] enabling --train.check_weight_update_equal: the engines rely on the sync.")
             args.train.check_weight_update_equal = True
         if args.vllm.gpu_memory_utilization is None:

@@ -41,22 +41,29 @@ def model_placement_strategy() -> str:
     return "PACK"
 
 
+# Ray's GPU request of every actor in a GPU bundle that several share (--train.colocate_fsdp_models,
+# --train.colocate_all_models): the policy, reference and critic models and an engine worker fit in
+# one bundle. It is bookkeeping for Ray's scheduler, not a memory limit.
+COLOCATED_GPU_SHARE = 0.2
+
+
 # --train.colocate_all_models: the vLLM engines and the FSDP models share GPUs and take turns on them.
 # These two calls hand the GPUs from one side to the other: for the model load, a training step, a
-# checkpoint save and the export.
-def offload_vllm_reload_fsdp(vllm_engines, fsdp_groups, resync: bool = False):
+# checkpoint save and the export. docs/guide/pages/scaling.md ("Colocated rollout") lists the steps
+# of one turn in order.
+def offload_vllm_reload_fsdp(vllm_engines, fsdp_groups, drop_engine_weights: bool = False):
     """Take the vLLM engines off the GPUs (they sleep), then bring the FSDP models back onto them from
     CPU memory.
 
     Asleep, an engine has stopped generating and freed its GPU memory. The requests it had in flight
     are kept and continue after ``offload_fsdp_reload_vllm``.
 
-    ``resync`` says a weight sync follows before the engines return. It rewrites every engine weight,
-    so the engines then keep no CPU copy of them.
+    ``drop_engine_weights``: the engines keep no CPU copy of their weights while asleep. Only for a
+    turn that ends with a weight sync that rewrites all of them.
     """
     import ray
 
-    ray.get([engine.sleep.remote(2 if resync else 1) for engine in vllm_engines])
+    ray.get([engine.sleep.remote(drop_engine_weights) for engine in vllm_engines])
     ray.get([ref for group in fsdp_groups for ref in group.async_run_method("to_device", "cuda")])
 
 

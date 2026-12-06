@@ -70,13 +70,14 @@ class BaseDistributedActor:
 
 class BaseModelActor(BaseDistributedActor):
     # (model, optimizer or None) once init_model_from_pretrained has built them.
-    fsdp_state = None
+    model_and_optimizer = None
 
     def to_device(self, device: str) -> None:
         """--train.colocate_all_models: leave the GPU to the vLLM engines ("cpu") or take it back
-        ("cuda"). Nothing to move before the model is built, which is when the engines first leave."""
-        if self.fsdp_state is not None:
-            self.strategy.to_device(*self.fsdp_state, device)
+        ("cuda"). Nothing to move before the model is built: the engines first leave for the model
+        load itself (train() in cli/train_rl_ray.py)."""
+        if self.model_and_optimizer is not None:
+            self.strategy.to_device(*self.model_and_optimizer, device)
 
     def _setup_distributed(self, strategy: FsdpStrategy):
         # configure strategy
@@ -154,7 +155,7 @@ class ReferenceModelActor(BaseModelActor):
 
         self.model = self.strategy.prepare(model)
         self.model.eval()
-        self.fsdp_state = (self.model, None)
+        self.model_and_optimizer = (self.model, None)
 
     def forward(self, experience) -> torch.Tensor:
         """Reference log-probs for one rollout Experience. reload() first fetches the sample's heavy

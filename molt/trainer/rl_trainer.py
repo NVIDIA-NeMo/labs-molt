@@ -18,7 +18,7 @@ import copy
 import os
 import statistics
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from typing import Dict, Tuple
 
 import ray
@@ -793,7 +793,8 @@ class GenerateSamplesActor:
     @contextmanager
     def _generation_lock(self):
         """Hold vllm_lock while generating (a rollout batch, an eval pass), so that the trainer's
-        pause for a weight sync waits until the batch is done.
+        pause (TrainingActor._rollout_paused: a weight sync or, colocated, a whole training step or
+        a checkpoint save) waits until the batch is done.
 
         Partial rollout does not take the lock. The trainer's pause then lands on the requests in
         flight, which the engines keep and continue afterwards. That goes for eval too: holding the
@@ -938,59 +939,71 @@ class TrainingActor(BaseRLTrainer):
     def train_step(self, rollout_samples, global_step: int) -> Tuple[Dict, int]:
         if not self._colocated:
             return super().train_step(rollout_samples, global_step)
-        # Colocated, the whole step is the FSDP models' turn on the GPUs, not only its weight sync.
-        # The sync is skipped while the actor is frozen, and only a sync lets the engines drop their weights.
-        _t0 = time.time()
-        with self._rollout_paused(resync=global_step >= self.freezing_actor_steps):
-            to_fsdp_time = time.time() - _t0
+        # Colocated, the whole step is one turn of the FSDP models on the GPUs. The step's weight sync
+        # (broadcast_to_vllm below, which the base step calls unless the actor is frozen) joins this
+        # pause instead of taking one of its own.
+        start = time.time()
+        with self._rollout_paused(sync_follows=global_step >= self.freezing_actor_steps) as lock_wait:
+            gpus_to_fsdp = time.time() - start - lock_wait
             status, global_step = super().train_step(rollout_samples, global_step)
-            _t0 = time.time()
-        status["timing/gpus_to_fsdp"], status["timing/gpus_to_vllm"] = to_fsdp_time, time.time() - _t0
+            step_end = time.time()
+        # Leaving the pause handed the GPUs back to the engines.
+        status["timing/gpus_to_fsdp"] = gpus_to_fsdp
+        status["timing/gpus_to_vllm"] = time.time() - step_end
+        status["timing/broadcast_lock_wait"] = lock_wait  # the step's one wait for the lock
         return status, global_step
 
     def _save_checkpoint(self, *args) -> None:
+        if not self._colocated:
+            return super()._save_checkpoint(*args)
         # Colocated, a save is a turn of the FSDP models too: it works on the GPUs (an HF export
-        # gathers the full weights there).
-        with self._rollout_paused() if self._colocated else nullcontext():
+        # gathers the full weights there). It runs after the step, which has handed them back.
+        with self._rollout_paused():
             super()._save_checkpoint(*args)
 
     @contextmanager
-    def _rollout_paused(self, resync: bool = False):
-        """Stop generation for the block. New generation calls wait on the lock; requests in flight
-        are kept and recomputed afterwards. Engines on GPUs of their own only pause. Colocated ones
-        hand the GPUs to the FSDP models for the block; ``resync`` says the block ends with a weight
-        sync, so they need not keep their weights. A nested use joins the pause already held.
+    def _rollout_paused(self, sync_follows: bool = False):
+        """Stop generation for the block. Yields the seconds spent waiting for vllm_lock.
+
+        A batch in generation holds the lock (GenerateSamplesActor._generation_lock), so the pause
+        begins once it is done. Under partial rollout generation takes no lock, and the pause lands
+        on requests in flight: the engines keep them and continue them afterwards.
+
+        Engines on GPUs of their own only pause. Colocated ones hand the GPUs to the FSDP models for
+        the block; ``sync_follows`` says the block ends with a weight sync. A nested use joins the
+        pause already held and yields 0.
 
         The lock release sits in finally so a failure inside (NCCL errors do happen mid-run)
         crashes cleanly instead of leaving vllm_lock held, which would silently hang the generator
         and eval (both acquire it).
         """
         if self._rollout_pause_held:
-            yield
+            yield 0.0
             return
-        _t0 = time.time()
+        start = time.time()
         ray.get(self.vllm_lock.acquire.remote())
-        self._broadcast_lock_wait_s = time.time() - _t0
+        lock_wait = time.time() - start
         self._rollout_pause_held = True
         try:
             if self._colocated:
-                # Asleep, engines may drop their weights if a sync rewrites all of them: a frozen
-                # n-gram table is not sent.
-                resync = resync and not self.args.actor.freeze_ngram_embedding
-                offload_vllm_reload_fsdp(self.vllm_engines, self._fsdp_groups, resync)
-                yield
+                # Asleep, the engines can drop their weights when a sync follows that rewrites all of
+                # them. It does not rewrite a frozen n-gram table, and the table cannot be kept by
+                # name like the MTP draft head (create_vllm_engines): vLLM names it per model.
+                drop_engine_weights = sync_follows and not self.args.actor.freeze_ngram_embedding
+                offload_vllm_reload_fsdp(self.vllm_engines, self._fsdp_groups, drop_engine_weights)
+                yield lock_wait
                 offload_fsdp_reload_vllm(self.vllm_engines, self._fsdp_groups)
             else:
                 batch_vllm_engine_call(self.vllm_engines, "pause_generation")
-                yield
+                yield lock_wait
                 batch_vllm_engine_call(self.vllm_engines, "resume_generation")
         finally:
             self._rollout_pause_held = False
             ray.get(self.vllm_lock.release.remote())
 
     def broadcast_to_vllm(self):
-        _t0 = time.time()
-        with self._rollout_paused(resync=True):
+        start = time.time()
+        with self._rollout_paused(sync_follows=True) as lock_wait:
             if self._colocated:
                 # The engines are asleep. Only their weights come back for the sync, which then does
                 # not compete with the KV cache for GPU memory.
@@ -1001,7 +1014,8 @@ class TrainingActor(BaseRLTrainer):
             if self._prefix_caching_enabled and not self._colocated:
                 batch_vllm_engine_call(self.vllm_engines, "reset_prefix_cache")
         # Report the lock wait separately from the weight transfer.
-        self._broadcast_transfer_s = time.time() - _t0 - self._broadcast_lock_wait_s
+        self._broadcast_lock_wait_s = lock_wait
+        self._broadcast_transfer_s = time.time() - start - lock_wait
 
 
 @ray.remote

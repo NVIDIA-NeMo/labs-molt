@@ -29,7 +29,7 @@ from packaging import version
 from ray.util.placement_group import placement_group
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
-from molt.trainer.placement import get_bundle_indices, ray_noset_visible_devices
+from molt.trainer.placement import COLOCATED_GPU_SHARE, get_bundle_indices, ray_noset_visible_devices
 
 _MIN_VLLM_VERSION = version.parse("0.21.0")
 
@@ -114,28 +114,33 @@ class RolloutRayActor:
         # This engine's first weight-transfer rank, counted from the first vLLM worker of all engines.
         self._transfer_rank_offset = kwargs.pop("transfer_rank_offset", 0)
 
-        # Asleep, an engine still holds its CUDA contexts, kernels and communication buffers on the GPU.
-        # Where the driver can checkpoint a process, they wait in host memory as well.
+        # Asleep, an engine has freed its weights and KV cache but still holds CUDA contexts, kernels
+        # and communication buffers on the GPU. Where the NVIDIA driver can checkpoint a process,
+        # sleep() moves those to host memory too.
         self._cuda_checkpoint = None
         if kwargs.pop("cuda_checkpoint", False):
             if hasattr(ctypes.CDLL("libcuda.so.1"), "cuCheckpointProcessLock"):
                 from vllm.utils.cuda_process_checkpoint import CudaProcessCheckpoint
 
-                self._cuda_checkpoint = CudaProcessCheckpoint(lambda **event: None)
+                self._cuda_checkpoint = CudaProcessCheckpoint(lambda **event: None)  # its progress events: unused
             else:
                 print(
                     "This NVIDIA driver cannot checkpoint a process: asleep, the engine keeps its CUDA state.",
                     flush=True,
                 )
-        if self._cuda_checkpoint and bundle_indices:
-            # The driver cannot checkpoint memory that workers share with each other, so all-reduce
-            # goes through the FlashInfer and NCCL buffers that sleep releases (vLLM docs: sleep mode).
+        if self._cuda_checkpoint and bundle_indices:  # an engine of several workers (tensor parallel)
+            # The NVIDIA driver cannot checkpoint GPU memory that processes share, and that is how the
+            # workers all-reduce by default. These are the settings of vLLM's sleep-mode docs for a
+            # checkpointed tensor-parallel engine; vLLM's Ray executor copies them to the workers.
+            if not kwargs.get("disable_custom_all_reduce"):
+                print("Colocated tensor-parallel engine: turning vLLM's custom all-reduce off.", flush=True)
             kwargs["disable_custom_all_reduce"] = True
+            # NCCL on one node, with GPU buffers that the engine's sleep suspends.
             os.environ.update(
-                NCCL_IB_DISABLE="1",
-                NCCL_CUMEM_ENABLE="1",
-                NCCL_CUMEM_HOST_ENABLE="0",
-                NCCL_NVLS_ENABLE="0",
+                NCCL_IB_DISABLE="1", NCCL_CUMEM_ENABLE="1", NCCL_CUMEM_HOST_ENABLE="0", NCCL_NVLS_ENABLE="0"
+            )
+            # All-reduce through FlashInfer's trtllm backend, without symmetric memory or PCIe IPC.
+            os.environ.update(
                 VLLM_ALLREDUCE_USE_SYMM_MEM="0",
                 VLLM_USE_NCCL_SYMM_MEM="0",
                 VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC="0",
@@ -280,15 +285,16 @@ class RolloutRayActor:
         await self.llm.resume_generation()
 
     # --train.colocate_all_models: the engine shares its GPUs with the FSDP models and sleeps in their turn.
-    async def sleep(self, level: int = 1):
+    async def sleep(self, drop_weights: bool = False):
         """Pause like ``pause_generation`` and give up the GPU memory. Requests in flight are kept and
-        recomputed after the wake-up.
+        continue after the wake-up, from a KV cache that is computed again.
 
-        Level 1 keeps a CPU copy of the weights. Level 2 keeps none, a few MiB of other model state
-        aside: for a sleep that ends with a weight sync, which rewrites the weights anyway. Then the
-        driver checkpoints the workers, where it can, and what was left of them leaves the GPU too.
+        The weights wait in CPU memory (vLLM's sleep level 1). With ``drop_weights`` they are
+        discarded (level 2): for a sleep that ends with a weight sync that rewrites all of them.
+        After either, where it can, the NVIDIA driver checkpoints the worker processes, which takes
+        their CUDA contexts, kernels and communication buffers off the GPU as well.
         """
-        await self.llm.sleep(level=level, mode="keep")
+        await self.llm.sleep(level=2 if drop_weights else 1, mode="keep")
         if self._cuda_checkpoint:
             pids = await self.llm.collective_rpc(lambda worker: os.getpid())
             await asyncio.to_thread(self._cuda_checkpoint.suspend, pids)
@@ -376,7 +382,7 @@ def create_vllm_engines(
     --train.colocate_all_models ``shared_pg`` is the FSDP actor's group of one-GPU bundles: each
     engine worker takes a slice of one of its GPUs, sleeps in the FSDP models' turn (sleep mode),
     and receives the weights over CUDA IPC, vLLM's transfer backend for a trainer on the same GPU.
-    Where the driver can, it checkpoints the sleeping workers, and they hold no GPU memory at all.
+    Where the NVIDIA driver can checkpoint a process, the sleeping workers hold no GPU memory at all.
 
     A single engine can span nodes via TP+EP or pipeline parallelism: with the
     ``ray`` executor, a ``tensor_parallel_size`` (or TP*``pipeline_parallel_size``)
@@ -450,8 +456,10 @@ def create_vllm_engines(
     )
     worker_num_gpus = _vllm_worker_num_gpus(distributed_executor_backend, num_gpus)
     if colocated:
-        # A slice of each GPU, like the FSDP actors that share it.
-        num_gpus, worker_num_gpus = 0.2 * num_gpus, 0.2
+        # What the FSDP actors in the same GPU bundles ask Ray for. A single-GPU engine is its own
+        # worker; a larger one holds no GPU itself, its workers do.
+        num_gpus = COLOCATED_GPU_SHARE if engine_world == 1 else 0
+        worker_num_gpus = COLOCATED_GPU_SHARE
 
     # mp executor: one Ray actor owns `tensor_parallel_size * data_parallel_size`
     # GPUs (vLLM spawns the worker/DP-replica processes itself, single node only).
@@ -460,27 +468,30 @@ def create_vllm_engines(
     # GPU is the only exclusive resource to reserve; CPU is shared, so pinning CPU in the engine
     # bundles (and on the actor below) only over-constrains PACK — with many small TP-per-node
     # bundles it can leave the placement group infeasible even when GPUs are free. Reserve GPU only.
+    engine_pg = shared_pg
     if not colocated:
         if distributed_executor_backend == "mp":
             gpus_per_engine = tensor_parallel_size * data_parallel_size
             bundles = [{"GPU": gpus_per_engine} for _ in range(num_engines)]
         else:
             bundles = [{"GPU": 1} for _ in range(num_engines * engine_world)]
-        shared_pg = placement_group(bundles, strategy="PACK")
-        ray.get(shared_pg.ready())
+        engine_pg = placement_group(bundles, strategy="PACK")
+        ray.get(engine_pg.ready())
 
-    # The driver checkpoints the processes of its own node: for engines whose workers are on one node.
-    bundle_nodes = ray.util.placement_group_table(shared_pg)["bundles_to_node_id"] if colocated else {}
+    bundle_nodes = ray.util.placement_group_table(engine_pg)["bundles_to_node_id"] if colocated else {}
     for i in range(num_engines):
         bundle_indices = None
         if engine_world > 1 and distributed_executor_backend == "ray":
             # Node-grouped slice for engine i (TP*PP GPUs). PACK fills node-by-node,
             # so vLLM keeps each PP stage's TP group on one node (intra-node NVLink
             # all-reduce) and pipelines stages across nodes.
-            bundle_indices = get_bundle_indices(shared_pg, i, engine_world)
+            bundle_indices = get_bundle_indices(engine_pg, i, engine_world)
+        # The NVIDIA driver checkpoints processes of its own node only, so an engine's workers are
+        # checkpointed in their sleep when they are all on one node.
+        cuda_checkpoint = colocated and len({bundle_nodes[bundle] for bundle in bundle_indices or [i]}) == 1
 
         scheduling_strategy = PlacementGroupSchedulingStrategy(
-            placement_group=shared_pg,
+            placement_group=engine_pg,
             placement_group_capture_child_tasks=True,
             placement_group_bundle_index=bundle_indices[0] if bundle_indices else i,
         )
@@ -494,7 +505,7 @@ def create_vllm_engines(
             "enable_sleep_mode": colocated,
             "sleep_mode_offload_cudagraph": colocated,
             "enable_nccl_comm_suspend": colocated,
-            "cuda_checkpoint": colocated and len({bundle_nodes[bundle] for bundle in bundle_indices or [i]}) == 1,
+            "cuda_checkpoint": cuda_checkpoint,
             "transfer_rank_offset": i * engine_world,
             "tensor_parallel_size": tensor_parallel_size,
             "pipeline_parallel_size": pipeline_parallel_size,
