@@ -20,6 +20,21 @@ updates a sample trails the trainer by: under `--train.partial_rollout_enable` t
 `--rollout.vllm_generate_batch_size` prompts in flight, and an unfinished one stays there across
 weight syncs until it completes.
 
+## How the modes combine
+
+The sampler and the trainer meet at three points, and each mode is a setting of one of them, so
+any combination works:
+
+| Where they meet | Set by | Default | With the flag |
+|---|---|---|---|
+| Rollout slots: when the trainer lets the sampler start its next batch | `--train.force_sync_mode` | Before its step, so generation overlaps the update | After the step and its weight sync |
+| Engine lock: whether a batch in generation makes the trainer wait | `--train.partial_rollout_enable` | The sampler holds the lock for a batch, and the trainer's pause waits for it | The sampler does not hold it, and the pause lands on the requests in flight |
+| The trainer's pause of the engines | `--train.colocate_all_models` | Covers the weight sync; the engines only pause | Covers the whole step and a checkpoint save; the engines leave the GPUs to the FSDP models |
+
+A synchronous run with the engines on GPUs of their own keeps one side idle at every moment. When
+rollout and training need about as many GPUs, `--train.colocate_all_models` runs it on half of
+them. Keep the engines apart when they need a different number of GPUs, or the `mp` executor.
+
 ## Partial rollout
 
 With `--train.partial_rollout_enable`, a request that is in progress during a weight sync keeps

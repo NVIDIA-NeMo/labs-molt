@@ -15,7 +15,7 @@
 
 """--train.colocate_all_models: the vLLM engines and the FSDP models take turns on the same GPUs. What the
 trainer asks of both around a training step, a weight sync and a checkpoint save, next to what it asks
-of engines on GPUs of their own."""
+of engines on GPUs of their own, and what the sampler does with the lock they meet at."""
 
 from types import SimpleNamespace
 
@@ -30,6 +30,7 @@ from molt.trainer.workers import policy_actor
 from molt.trainer.workers.actor_group import BaseModelActor
 
 TrainingActor = getattr(rl_trainer.TrainingActor, "__ray_actor_class__", rl_trainer.TrainingActor)
+GenerateSamplesActor = getattr(rl_trainer.GenerateSamplesActor, "__ray_actor_class__", rl_trainer.GenerateSamplesActor)
 
 # The two handovers, as the fakes below record them.
 TO_FSDP = [("engines sleep", 2), ("fsdp to", "cuda")]
@@ -148,6 +149,26 @@ def test_a_failure_while_paused_releases_the_lock(monkeypatch, colocated):
     with trainer._rollout_paused():  # and the next pause is a fresh one, not a nested one
         pass
     assert calls[0] == ("lock",) and calls[-1] == ("unlock",)
+
+
+@pytest.mark.parametrize(
+    "partial_rollout, expected", [(False, [("lock",), ("generate",), ("unlock",)]), (True, [("generate",)])]
+)
+def test_the_sampler_holds_the_lock_for_a_batch_unless_rollout_is_partial(monkeypatch, partial_rollout, expected):
+    """The other side of the trainer's pause: a batch in generation makes it wait, or under partial
+    rollout does not. A failed generation gives the lock back."""
+    calls = []
+    monkeypatch.setattr("ray.get", lambda refs: refs)
+    sampler = GenerateSamplesActor.__new__(GenerateSamplesActor)
+    sampler._partial_rollout = partial_rollout
+    sampler.vllm_lock = SimpleNamespace(
+        acquire=SimpleNamespace(remote=lambda: calls.append(("lock",))),
+        release=SimpleNamespace(remote=lambda: calls.append(("unlock",))),
+    )
+    with pytest.raises(RuntimeError, match="boom"), sampler._engines_held():
+        calls.append(("generate",))
+        raise RuntimeError("boom")
+    assert calls == expected
 
 
 def test_an_actor_has_nothing_to_move_before_its_model_is_built():

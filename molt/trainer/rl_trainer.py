@@ -32,7 +32,7 @@ from molt.datasets.utils import blending_datasets
 from molt.trainer.algorithm.experience import balance_experiences
 from molt.trainer.algorithm.kl_controller import AdaptiveKLController, FixedKLController
 from molt.trainer.fsdp import FsdpStrategy
-from molt.trainer.placement import hand_gpus_to_fsdp, hand_gpus_to_vllm
+from molt.trainer.placement import fsdp_turn
 from molt.trainer.rollout.experience_maker import RemoteExperienceMaker, rollout_and_group_ids
 from molt.trainer.rollout.samples_generator import SamplesGenerator
 from molt.trainer.vllm.vllm_engine import batch_vllm_engine_call
@@ -727,19 +727,8 @@ class GenerateSamplesActor:
                     self._last_eval_step = global_step
                     self._next_eval_step = (global_step // eval_steps + 1) * eval_steps
                     logger.info(f"Starting async evaluation at step {global_step}...")
-                    # Under partial rollout the rollout path (below) deliberately
-                    # skips vllm_lock so the trainer's broadcast_to_vllm refit can
-                    # interleave via pause/resume. Eval must follow the same
-                    # contract: holding the lock across the whole eval generation
-                    # (~1hr at 32K) blocks the refit's acquire and wedges training
-                    # (train_step never returns → no global_step advance).
-                    if not self._partial_rollout:
-                        ray.get(self.vllm_lock.acquire.remote())
-                    try:
+                    with self._engines_held():
                         eval_metrics = self._run_eval()
-                    finally:
-                        if not self._partial_rollout:
-                            ray.get(self.vllm_lock.release.remote())
                     logger.info(f"Async evaluation completed: {eval_metrics}")
                     self.rollout_queue.put(("eval", global_step, eval_metrics), block=True)
                     continue
@@ -758,18 +747,13 @@ class GenerateSamplesActor:
                         else f"[rollout_replay] loaded {len(rollout_samples)} samples from {replay_path}"
                     )
                 else:
-                    if not self._partial_rollout:
-                        ray.get(self.vllm_lock.acquire.remote())
-                    try:
+                    with self._engines_held():
                         t0 = time.time()
                         rollout_samples, rollout_metrics, prompts_consumed, is_exhausted = (
                             self.samples_generator.generate_samples(**self.generate_kwargs)
                         )
                         generation_time = time.time() - t0
                         total_consumed_prompts += prompts_consumed
-                    finally:
-                        if not self._partial_rollout:
-                            ray.get(self.vllm_lock.release.remote())
                     if self.args.train.rollout_dump_dir and rollout_samples:
                         os.makedirs(self.args.train.rollout_dump_dir, exist_ok=True)
                         dump_path = os.path.join(self.args.train.rollout_dump_dir, f"rollout_step{global_step}.pt")
@@ -805,6 +789,24 @@ class GenerateSamplesActor:
             pbar.close()
 
         self.rollout_queue.put("done", block=True)
+
+    @contextmanager
+    def _engines_held(self):
+        """Generate (a rollout batch, an eval pass) with the trainer kept away from the engines: its
+        pause for a weight sync waits for vllm_lock.
+
+        Partial rollout does not hold the lock. The trainer's pause then lands on the requests in
+        flight, which the engines keep and continue afterwards. That goes for eval too: holding the
+        lock across a long eval pass would block the sync and with it every training step.
+        """
+        if self._partial_rollout:
+            yield
+            return
+        ray.get(self.vllm_lock.acquire.remote())
+        try:
+            yield
+        finally:
+            ray.get(self.vllm_lock.release.remote())
 
     def _run_eval(self) -> dict:
         # Independent eval sampling: each knob left unset (None) falls back to the rollout value in
@@ -972,9 +974,8 @@ class TrainingActor(BaseRLTrainer):
         self._rollout_pause_held = True
         try:
             if self._colocated:
-                hand_gpus_to_fsdp(self.vllm_engines, self._fsdp_groups, discard_engine_weights=resync)
-                yield
-                hand_gpus_to_vllm(self.vllm_engines, self._fsdp_groups)
+                with fsdp_turn(self.vllm_engines, self._fsdp_groups, resync):
+                    yield
             else:
                 batch_vllm_engine_call(self.vllm_engines, "pause_generation")
                 yield

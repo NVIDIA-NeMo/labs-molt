@@ -20,6 +20,8 @@ import argparse
 import copy
 import math
 import os
+from contextlib import nullcontext
+from functools import partial
 
 from molt.trainer.algorithm.experience import get_model_parallel_size
 
@@ -54,7 +56,7 @@ def train(args):
     import ray
     from ray.util.placement_group import placement_group
 
-    from molt.trainer.placement import hand_gpus_to_fsdp, hand_gpus_to_vllm, model_placement_strategy
+    from molt.trainer.placement import fsdp_turn, model_placement_strategy
     from molt.trainer.vllm import create_vllm_engines
     from molt.trainer.workers.actor_group import RayActorGroup, ReferenceModelActor
     from molt.trainer.workers.policy_actor import PolicyModelActor
@@ -278,36 +280,35 @@ def train(args):
     # trains every step, so it keeps the full `max_steps`.
     actor_max_steps = max(1, max_steps - (args.actor.freezing_steps if has_critic else 0))
 
-    # Colocated, the GPUs change hands for everything the FSDP models do on them, their load included:
-    # the engines sleep and wake up when the models have moved to CPU memory.
+    # Colocated, the GPUs change hands for everything the FSDP models do on them: their load and the
+    # final export here, the training steps and checkpoint saves in the trainer.
     fsdp_groups = [group for group in (actor_model, ref_model, critic_model) if group]
-    if colocated:
-        hand_gpus_to_fsdp(vllm_engines, fsdp_groups)
+    gpus_for_fsdp = partial(fsdp_turn, vllm_engines, fsdp_groups) if colocated else nullcontext
 
     # init actor/reference models
-    refs = []
-    refs.extend(
-        actor_model.async_init_model_from_pretrained(
-            strategy, args.actor.model_name_or_path, actor_max_steps, vllm_engines
+    with gpus_for_fsdp():
+        refs = []
+        refs.extend(
+            actor_model.async_init_model_from_pretrained(
+                strategy, args.actor.model_name_or_path, actor_max_steps, vllm_engines
+            )
         )
-    )
-    if ref_model is not None:
-        ref_path = args.ref.model_name_or_path or args.actor.model_name_or_path
-        refs.extend(ref_model.async_init_model_from_pretrained(strategy, ref_path))
-    if critic_model is not None:
-        refs.extend(critic_model.async_init_model_from_pretrained(strategy, args.actor.model_name_or_path, max_steps))
-    ray.get(refs)
-    if colocated:
-        hand_gpus_to_vllm(vllm_engines, fsdp_groups)
+        if ref_model is not None:
+            ref_path = args.ref.model_name_or_path or args.actor.model_name_or_path
+            refs.extend(ref_model.async_init_model_from_pretrained(strategy, ref_path))
+        if critic_model is not None:
+            refs.extend(
+                critic_model.async_init_model_from_pretrained(strategy, args.actor.model_name_or_path, max_steps)
+            )
+        ray.get(refs)
 
     # train actor model
     ray.get(policy_trainer.fit.remote())
 
     # save model
     if not args.ckpt.disable_final_save:
-        if colocated:
-            hand_gpus_to_fsdp(vllm_engines, fsdp_groups)  # the export gathers the full weights; rollout is over
-        ray.get(actor_model.async_export_hf_model())
+        with gpus_for_fsdp():
+            ray.get(actor_model.async_export_hf_model())
 
 
 if __name__ == "__main__":
