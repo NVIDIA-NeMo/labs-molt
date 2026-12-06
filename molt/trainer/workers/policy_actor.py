@@ -29,6 +29,7 @@ from torch.optim import Optimizer
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 from vllm.distributed.weight_transfer import RayVLLMWeightSyncClient, WeightTransferTrainerFactory
+from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
 from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
 from vllm.utils.network_utils import get_open_port
 
@@ -113,8 +114,7 @@ class PolicyTrainer:
             dynamic_batch=self.args.train.dynamic_batch_enable,
         )
 
-        # Weight sync to vLLM (NCCL only — async-split topology has actor and vLLM on
-        # different nodes, so CUDA IPC is not applicable).
+        # Weight sync to vLLM: NCCL to engines on GPUs of their own, CUDA IPC to colocated ones.
         if self.vllm_engines is not None:
             self._init_vllm_weight_transfer()
 
@@ -131,28 +131,37 @@ class PolicyTrainer:
         torch_dist_barrier_and_cuda_sync()
 
     def _init_vllm_weight_transfer(self):
-        """Join vLLM's NCCL weight transfer (vLLM docs: training/weight_updates); every trainer rank calls this.
+        """Join vLLM's weight transfer (vLLM docs: training/weight_updates); every trainer rank calls this.
 
-        Rank 0 forms an NCCL group with every vLLM worker and is the only sender; the other ranks only
-        take part in the gathers. One transfer rank per vLLM worker GPU, e.g. 3 engines with TP=4:
+        NCCL: rank 0 forms an NCCL group with every vLLM worker and is the only sender; the other ranks
+        only take part in the gathers. One transfer rank per vLLM worker GPU, e.g. 3 engines with TP=4:
             [    0,      1, 2, 3, 4,  5, 6, 7, 8,  9, 10, 11, 12]
             |train rank|  engine-0  |  engine-1  |   engine-2   |
-        Every worker receives the full weights and loads the shards / experts / PP-stage layers it owns.
+        IPC (--train.colocate_all_models): every rank gathers the full weights on its own GPU and shares them
+        with the vLLM worker there through CUDA IPC handles, which rank 0 collects and sends.
+        Either way every worker receives the full weights and loads the shards / experts / PP-stage
+        layers it owns.
         """
-        vllm_args = self.args.vllm
-        workers_per_engine = (
-            vllm_args.tensor_parallel_size * vllm_args.pipeline_parallel_size * vllm_args.data_parallel_size
-        )
-        self._weight_transfer = WeightTransferTrainerFactory.trainer_init(
-            init_info=NCCLTrainerInitInfo(
+        rank = torch.distributed.get_rank()
+        # 512 MiB chunks, not vLLM's 1 GiB: the engines run at a high gpu_memory_utilization and hold
+        # a receive buffer per chunk.
+        chunk_bytes = 512 * 1024**2
+        if self.args.train.colocate_all_models:
+            init_info = IPCTrainerInitInfo(rank=rank, packed=True, packed_buffer_size_bytes=chunk_bytes)
+        else:
+            vllm_args = self.args.vllm
+            workers_per_engine = (
+                vllm_args.tensor_parallel_size * vllm_args.pipeline_parallel_size * vllm_args.data_parallel_size
+            )
+            init_info = NCCLTrainerInitInfo(
                 master_address=ray.util.get_node_ip_address(),
                 master_port=get_open_port(),
                 world_size=1 + len(self.vllm_engines) * workers_per_engine,
-                rank=torch.distributed.get_rank(),
-                # 512 MiB chunks, not vLLM's 1 GiB: the engines run at a high gpu_memory_utilization
-                # and hold a receive buffer per chunk.
-                packed_buffer_size_bytes=512 * 1024**2,
-            ),
+                rank=rank,
+                packed_buffer_size_bytes=chunk_bytes,
+            )
+        self._weight_transfer = WeightTransferTrainerFactory.trainer_init(
+            init_info=init_info,
             client=RayVLLMWeightSyncClient(self.vllm_engines),
             source=ActorWeights(self.actor.model, self.strategy.ep_size),
         )
@@ -164,14 +173,21 @@ class PolicyTrainer:
         bit for bit: zero the engines' weights, sync, and compare vLLM's SHA-256 of every parameter on
         every worker with the digests taken before (vLLM docs: training/weight_updates/weight_checker).
         Every trainer rank calls this, as the sync is a collective; the engine calls run on rank 0.
+        Colocated engines are asleep while the actor is on the GPUs. They take this sync like every
+        later one, with only their weights back, and wake up when the actor leaves.
         """
         engines = self.vllm_engines
-        batch_vllm_engine_call(engines, "pause_generation")
+        colocated = self.args.train.colocate_all_models
+        if colocated:
+            batch_vllm_engine_call(engines, "wake_up", ["weights"])
+        else:
+            batch_vllm_engine_call(engines, "pause_generation")
         loaded = batch_vllm_engine_call(engines, "weight_checksums")
         batch_vllm_engine_call(engines, "zero_weights")
         self.broadcast_to_vllm()
         synced = batch_vllm_engine_call(engines, "weight_checksums")
-        batch_vllm_engine_call(engines, "resume_generation")
+        if not colocated:
+            batch_vllm_engine_call(engines, "resume_generation")
         if synced is None:  # not rank 0
             return
         wrong = [
@@ -742,6 +758,7 @@ class PolicyModelActor(BaseModelActor):
             "scheduler_steps": max_steps,
         }
         self.actor, self.actor_optim, self.actor_scheduler = strategy.prepare((actor, actor_cfg))
+        self.fsdp_state = (self.actor, self.actor_optim)
 
         # load checkpoint
         self.checkpoint_states = {}

@@ -69,6 +69,7 @@ torchrun --standalone --nproc_per_node=8 -m molt.cli.train_sft \
 | Add KL regularization | `--algo.kl.init_coef 0.3 --algo.kl.use_loss --algo.kl.estimator k3` | [Algorithms](algorithms.md) |
 | Score a checkpoint without training | `--eval.eval_only --eval.dataset /path/to/eval.jsonl` | [Evaluate and debug](evaluate-debug.md) |
 | Scale to a larger model | `--fsdp.ep_size`, `--fsdp.cp_size`, `--fsdp.tp_size` | [Scaling](scaling.md) |
+| Train and roll out on the same GPUs | `--train.colocate_all_models` | [Scaling](scaling.md#colocated-rollout) |
 
 ## Next
 

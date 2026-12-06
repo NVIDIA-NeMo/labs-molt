@@ -20,6 +20,8 @@ import sys
 from dataclasses import dataclass
 from types import ModuleType, SimpleNamespace
 
+import pytest
+
 
 def _install_vllm_test_stub():
     vllm = ModuleType("vllm")
@@ -147,6 +149,118 @@ def test_engine_takes_the_transfer_ranks_after_the_engines_before_it():
     actor.llm, actor._transfer_rank_offset = Llm(), 8  # the third engine of TP=4 engines
     asyncio.run(actor.init_weight_transfer_engine(SimpleNamespace(init_info={"rank_offset": 1, "world_size": 13})))
     assert received == [{"rank_offset": 9, "world_size": 13}]
+
+
+def test_engine_leaves_a_rankless_transfer_handshake_alone():
+    """CUDA IPC (--train.colocate_all_models) has no transfer ranks: each worker reads the handle of its GPU."""
+    actor_cls = getattr(vllm_engine.RolloutRayActor, "__ray_actor_class__", vllm_engine.RolloutRayActor)
+    received = []
+
+    class Llm:
+        async def init_weight_transfer_engine(self, request):
+            received.append(request.init_info)
+
+    actor = actor_cls.__new__(actor_cls)
+    actor.llm, actor._transfer_rank_offset = Llm(), 8
+    asyncio.run(actor.init_weight_transfer_engine(SimpleNamespace(init_info={"packed": True})))
+    assert received == [{"packed": True}]
+
+
+def test_colocated_engine_sleeps_with_its_requests_kept_and_wakes_by_tag():
+    """Every sleep keeps the requests in flight (partial rollout). It keeps a CPU copy of the weights
+    unless told that a weight sync follows; the wake-up brings back what it is asked for."""
+    actor_cls = getattr(vllm_engine.RolloutRayActor, "__ray_actor_class__", vllm_engine.RolloutRayActor)
+    calls = []
+
+    class Llm:
+        async def sleep(self, **kwargs):
+            calls.append(("sleep", kwargs))
+
+        async def wake_up(self, tags):
+            calls.append(("wake_up", tags))
+
+    actor = actor_cls.__new__(actor_cls)
+    actor.llm, actor._cuda_checkpoint = Llm(), None
+    asyncio.run(actor.sleep())
+    asyncio.run(actor.sleep(2))
+    asyncio.run(actor.wake_up(["weights"]))
+    asyncio.run(actor.wake_up())
+    assert calls == [
+        ("sleep", {"level": 1, "mode": "keep"}),
+        ("sleep", {"level": 2, "mode": "keep"}),
+        ("wake_up", ["weights"]),
+        ("wake_up", None),
+    ]
+
+
+def test_sleeping_engine_workers_are_checkpointed_and_restored_before_any_wake_up():
+    """Once asleep, the worker processes leave the GPU through the driver's process checkpoint. They
+    return before anything is woken, since a checkpointed process cannot run a CUDA call."""
+    actor_cls = getattr(vllm_engine.RolloutRayActor, "__ray_actor_class__", vllm_engine.RolloutRayActor)
+    calls = []
+
+    class Llm:
+        async def sleep(self, **kwargs):
+            calls.append("sleep")
+
+        async def wake_up(self, tags):
+            calls.append(("wake_up", tags))
+
+        async def collective_rpc(self, method):
+            return [method(None), 4242]  # one pid per worker
+
+    class Checkpoint:
+        def suspend(self, pids):
+            calls.append(("checkpoint", pids))
+
+        def resume(self):
+            calls.append("restore")
+
+    actor = actor_cls.__new__(actor_cls)
+    actor.llm, actor._cuda_checkpoint = Llm(), Checkpoint()
+    asyncio.run(actor.sleep(2))
+    asyncio.run(actor.wake_up(["weights"]))
+    assert calls == ["sleep", ("checkpoint", [os.getpid(), 4242]), "restore", ("wake_up", ["weights"])]
+
+
+def test_only_colocated_engines_on_one_node_checkpoint_their_workers(monkeypatch):
+    """The driver's checkpoint call reaches the processes of its own node, so an engine whose workers
+    span nodes sleeps without it. Engines on GPUs of their own never sleep."""
+    created = []
+
+    class Actor:
+        @staticmethod
+        def options(**_):
+            ready = SimpleNamespace(remote=lambda: None)
+            return SimpleNamespace(remote=lambda **kwargs: created.append(kwargs) or SimpleNamespace(ready=ready))
+
+    monkeypatch.setattr(vllm_engine, "_assert_supported_vllm", lambda: None)
+    monkeypatch.setattr(vllm_engine, "RolloutRayActor", Actor)
+    monkeypatch.setattr(vllm_engine, "PlacementGroupSchedulingStrategy", lambda **_: None)
+    monkeypatch.setattr(vllm_engine, "placement_group", lambda *_, **__: SimpleNamespace(ready=lambda: None))
+    monkeypatch.setattr(vllm_engine, "get_bundle_indices", lambda pg, i, n: list(range(i * n, (i + 1) * n)))
+    monkeypatch.setattr(vllm_engine.ray, "get", lambda refs: refs)
+    nodes = {"bundles_to_node_id": {0: "a", 1: "a", 2: "a", 3: "b"}}
+    monkeypatch.setattr(vllm_engine.ray.util, "placement_group_table", lambda pg: nodes)
+
+    def engines(**kwargs):
+        created.clear()
+        vllm_engine.create_vllm_engines(
+            2, 2, "model", 0, False, False, 4096, distributed_executor_backend="ray", **kwargs
+        )
+        return [actor_kwargs["cuda_checkpoint"] for actor_kwargs in created]
+
+    assert engines(shared_pg=object()) == [True, False]
+    assert engines() == [False, False]
+
+
+def test_colocated_engines_refuse_the_mp_executor(monkeypatch):
+    """An mp engine is one Ray actor over several GPUs, which the actor's one-GPU bundles cannot place."""
+    monkeypatch.setattr(vllm_engine, "_assert_supported_vllm", lambda: None)
+    with pytest.raises(ValueError, match="colocate_all_models needs the 'uni' or 'ray' vLLM executor"):
+        vllm_engine.create_vllm_engines(
+            1, 4, "model", 0, False, False, 4096, distributed_executor_backend="mp", shared_pg=object()
+        )
 
 
 def test_reload_mode_reaches_vllm_through_its_environment_variable(monkeypatch):

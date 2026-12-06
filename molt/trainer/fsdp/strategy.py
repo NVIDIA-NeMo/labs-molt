@@ -30,7 +30,7 @@ from transformers.optimization import get_scheduler
 
 from molt.models.utils import resolve_ac_mode
 from molt.trainer.fsdp.checkpoint import CheckpointManager
-from molt.trainer.fsdp.optimizer_offload import CpuOptimizerOffloader, local_shard
+from molt.trainer.fsdp.optimizer_offload import CpuOptimizerOffloader, local_shard, set_local_shard
 from molt.utils.distributed_sampler import DistributedSampler
 
 try:
@@ -494,6 +494,23 @@ class FsdpStrategy:
         if scheduler is not None:
             scheduler.step()
         optimizer.zero_grad(set_to_none=True)
+
+    @torch.no_grad()
+    def to_device(self, model: nn.Module, optimizer: optim.Optimizer | None, device: str) -> None:
+        """Move a prepared model and the moments of its optimizer to ``device`` and release the GPU
+        memory they leave behind (--train.colocate_all_models, between a training step and a rollout).
+
+        What --fsdp.offload already keeps on the CPU stays there: the moments under ``optimizer``,
+        the parameters as well under ``full``.
+        """
+        if not self.cpu_offload:
+            model.to(device)
+        if optimizer is not None and not (self.cpu_offload or self.offload_optimizer):
+            for state in optimizer.state.values():
+                for name, value in state.items():
+                    if isinstance(value, torch.Tensor) and name != "step":  # the step count is a CPU scalar
+                        set_local_shard(value, local_shard(value).to(device))
+        torch.cuda.empty_cache()
 
     def offload_moments_to_cpu(self, optimizer: optim.Optimizer) -> None:
         """Page the Adam moments back to CPU after a checkpoint resume (DCP restores

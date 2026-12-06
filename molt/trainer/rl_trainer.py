@@ -18,6 +18,7 @@ import copy
 import os
 import statistics
 import time
+from contextlib import contextmanager, nullcontext
 from typing import Dict, Tuple
 
 import ray
@@ -31,6 +32,7 @@ from molt.datasets.utils import blending_datasets
 from molt.trainer.algorithm.experience import balance_experiences
 from molt.trainer.algorithm.kl_controller import AdaptiveKLController, FixedKLController
 from molt.trainer.fsdp import FsdpStrategy
+from molt.trainer.placement import offload_fsdp_reload_vllm, offload_vllm_reload_fsdp
 from molt.trainer.rollout.experience_maker import RemoteExperienceMaker, rollout_and_group_ids
 from molt.trainer.rollout.samples_generator import SamplesGenerator
 from molt.trainer.vllm.vllm_engine import batch_vllm_engine_call
@@ -520,18 +522,7 @@ class BaseRLTrainer:
             client_states["checkpoint_metric_key"] = metric_key
 
             tag = f"best_global_step{global_step}"
-            refs = self.actor_model_group.async_run_method(
-                method_name="save_checkpoint",
-                tag=tag,
-                client_states=client_states,
-                metric_value=current_value,
-                metric_key=metric_key,
-            )
-            if self.critic_model_group is not None:
-                refs += self.critic_model_group.async_run_method(
-                    method_name="save_checkpoint", tag=tag, metric_value=current_value, metric_key=metric_key
-                )
-            ray.get(refs)
+            self._save_checkpoint(tag, client_states, current_value, metric_key)
             logger.info(f"Saved best checkpoint: {tag} ({metric_key}={current_value:.4f})")
 
     def save_logs_and_checkpoints(self, global_step: int, logs_dict=None, client_states=None) -> None:
@@ -554,18 +545,22 @@ class BaseRLTrainer:
             client_states["best_eval_metric_value"] = self.best_eval_metric_value
             metric_value = self._latest_eval_metric_value
             metric_key = client_states.get("checkpoint_metric_key") or self.best_eval_metric_key or None
-            refs = self.actor_model_group.async_run_method(
-                method_name="save_checkpoint",
-                tag=tag,
-                client_states=client_states,
-                metric_value=metric_value,
-                metric_key=metric_key,
+            self._save_checkpoint(tag, client_states, metric_value, metric_key)
+
+    def _save_checkpoint(self, tag, client_states, metric_value, metric_key) -> None:
+        """Save a resumable checkpoint of the actor, and of the critic, under ``tag``."""
+        refs = self.actor_model_group.async_run_method(
+            method_name="save_checkpoint",
+            tag=tag,
+            client_states=client_states,
+            metric_value=metric_value,
+            metric_key=metric_key,
+        )
+        if self.critic_model_group is not None:
+            refs += self.critic_model_group.async_run_method(
+                method_name="save_checkpoint", tag=tag, metric_value=metric_value, metric_key=metric_key
             )
-            if self.critic_model_group is not None:
-                refs += self.critic_model_group.async_run_method(
-                    method_name="save_checkpoint", tag=tag, metric_value=metric_value, metric_key=metric_key
-                )
-            ray.get(refs)
+        ray.get(refs)
 
     def load_checkpoint_states_or_default(self) -> Dict:
         ckpt_path = os.path.join(self.args.ckpt.path, "_actor")
@@ -732,19 +727,8 @@ class GenerateSamplesActor:
                     self._last_eval_step = global_step
                     self._next_eval_step = (global_step // eval_steps + 1) * eval_steps
                     logger.info(f"Starting async evaluation at step {global_step}...")
-                    # Under partial rollout the rollout path (below) deliberately
-                    # skips vllm_lock so the trainer's broadcast_to_vllm refit can
-                    # interleave via pause/resume. Eval must follow the same
-                    # contract: holding the lock across the whole eval generation
-                    # (~1hr at 32K) blocks the refit's acquire and wedges training
-                    # (train_step never returns → no global_step advance).
-                    if not self._partial_rollout:
-                        ray.get(self.vllm_lock.acquire.remote())
-                    try:
+                    with self._generation_lock():
                         eval_metrics = self._run_eval()
-                    finally:
-                        if not self._partial_rollout:
-                            ray.get(self.vllm_lock.release.remote())
                     logger.info(f"Async evaluation completed: {eval_metrics}")
                     self.rollout_queue.put(("eval", global_step, eval_metrics), block=True)
                     continue
@@ -763,18 +747,13 @@ class GenerateSamplesActor:
                         else f"[rollout_replay] loaded {len(rollout_samples)} samples from {replay_path}"
                     )
                 else:
-                    if not self._partial_rollout:
-                        ray.get(self.vllm_lock.acquire.remote())
-                    try:
+                    with self._generation_lock():
                         t0 = time.time()
                         rollout_samples, rollout_metrics, prompts_consumed, is_exhausted = (
                             self.samples_generator.generate_samples(**self.generate_kwargs)
                         )
                         generation_time = time.time() - t0
                         total_consumed_prompts += prompts_consumed
-                    finally:
-                        if not self._partial_rollout:
-                            ray.get(self.vllm_lock.release.remote())
                     if self.args.train.rollout_dump_dir and rollout_samples:
                         os.makedirs(self.args.train.rollout_dump_dir, exist_ok=True)
                         dump_path = os.path.join(self.args.train.rollout_dump_dir, f"rollout_step{global_step}.pt")
@@ -810,6 +789,24 @@ class GenerateSamplesActor:
             pbar.close()
 
         self.rollout_queue.put("done", block=True)
+
+    @contextmanager
+    def _generation_lock(self):
+        """Hold vllm_lock while generating (a rollout batch, an eval pass), so that the trainer's
+        pause for a weight sync waits until the batch is done.
+
+        Partial rollout does not take the lock. The trainer's pause then lands on the requests in
+        flight, which the engines keep and continue afterwards. That goes for eval too: holding the
+        lock across a long eval pass would block the sync and with it every training step.
+        """
+        if self._partial_rollout:
+            yield
+            return
+        ray.get(self.vllm_lock.acquire.remote())
+        try:
+            yield
+        finally:
+            ray.get(self.vllm_lock.release.remote())
 
     def _run_eval(self) -> dict:
         # Independent eval sampling: each knob left unset (None) falls back to the rollout value in
@@ -862,6 +859,10 @@ class TrainingActor(BaseRLTrainer):
 
         self.vllm_lock = vllm_lock
         self._prefix_caching_enabled = getattr(strategy.args.vllm, "enable_prefix_caching", False)
+        # --train.colocate_all_models: the engines and these FSDP models take turns on the same GPUs.
+        self._colocated = strategy.args.train.colocate_all_models
+        self._fsdp_groups = [g for g in (actor_model_group, reference_model_group, critic_model_group) if g]
+        self._rollout_pause_held = False
         self.rollout_queue = rollout_queue
         self.rollout_slots = rollout_slots
 
@@ -934,25 +935,70 @@ class TrainingActor(BaseRLTrainer):
         if self.tensorboard_logger:
             self.tensorboard_logger.close()
 
-    def broadcast_to_vllm(self):
-        # Keep new generation calls out while existing requests are paused and
-        # refitted. Report lock wait separately from the weight transfer. The lock
-        # release sits in finally so a failed refit (NCCL errors do happen mid-run)
-        # crashes cleanly instead of leaving vllm_lock held, which would silently
-        # hang the trainer and eval (both acquire it).
+    def train_step(self, rollout_samples, global_step: int) -> Tuple[Dict, int]:
+        if not self._colocated:
+            return super().train_step(rollout_samples, global_step)
+        # Colocated, the whole step is the FSDP models' turn on the GPUs, not only its weight sync.
+        # The sync is skipped while the actor is frozen, and only a sync lets the engines drop their weights.
+        _t0 = time.time()
+        with self._rollout_paused(resync=global_step >= self.freezing_actor_steps):
+            to_fsdp_time = time.time() - _t0
+            status, global_step = super().train_step(rollout_samples, global_step)
+            _t0 = time.time()
+        status["timing/gpus_to_fsdp"], status["timing/gpus_to_vllm"] = to_fsdp_time, time.time() - _t0
+        return status, global_step
+
+    def _save_checkpoint(self, *args) -> None:
+        # Colocated, a save is a turn of the FSDP models too: it works on the GPUs (an HF export
+        # gathers the full weights there).
+        with self._rollout_paused() if self._colocated else nullcontext():
+            super()._save_checkpoint(*args)
+
+    @contextmanager
+    def _rollout_paused(self, resync: bool = False):
+        """Stop generation for the block. New generation calls wait on the lock; requests in flight
+        are kept and recomputed afterwards. Engines on GPUs of their own only pause. Colocated ones
+        hand the GPUs to the FSDP models for the block; ``resync`` says the block ends with a weight
+        sync, so they need not keep their weights. A nested use joins the pause already held.
+
+        The lock release sits in finally so a failure inside (NCCL errors do happen mid-run)
+        crashes cleanly instead of leaving vllm_lock held, which would silently hang the generator
+        and eval (both acquire it).
+        """
+        if self._rollout_pause_held:
+            yield
+            return
         _t0 = time.time()
         ray.get(self.vllm_lock.acquire.remote())
         self._broadcast_lock_wait_s = time.time() - _t0
-        _t0 = time.time()
+        self._rollout_pause_held = True
         try:
-            batch_vllm_engine_call(self.vllm_engines, "pause_generation")
-            super().broadcast_to_vllm()
-            if self._prefix_caching_enabled:
-                batch_vllm_engine_call(self.vllm_engines, "reset_prefix_cache")
-            batch_vllm_engine_call(self.vllm_engines, "resume_generation")
+            if self._colocated:
+                offload_vllm_reload_fsdp(self.vllm_engines, self._fsdp_groups, resync)
+                yield
+                offload_fsdp_reload_vllm(self.vllm_engines, self._fsdp_groups)
+            else:
+                batch_vllm_engine_call(self.vllm_engines, "pause_generation")
+                yield
+                batch_vllm_engine_call(self.vllm_engines, "resume_generation")
         finally:
+            self._rollout_pause_held = False
             ray.get(self.vllm_lock.release.remote())
-            self._broadcast_transfer_s = time.time() - _t0
+
+    def broadcast_to_vllm(self):
+        _t0 = time.time()
+        with self._rollout_paused(resync=True):
+            if self._colocated:
+                # The engines are asleep. Only their weights come back for the sync, which then does
+                # not compete with the KV cache for GPU memory.
+                batch_vllm_engine_call(self.vllm_engines, "wake_up", ["weights"])
+            super().broadcast_to_vllm()
+            # A request that straddled the update must not reuse KV from the old weights. A sleep
+            # has dropped the caches already.
+            if self._prefix_caching_enabled and not self._colocated:
+                batch_vllm_engine_call(self.vllm_engines, "reset_prefix_cache")
+        # Report the lock wait separately from the weight transfer.
+        self._broadcast_transfer_s = time.time() - _t0 - self._broadcast_lock_wait_s
 
 
 @ray.remote

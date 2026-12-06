@@ -41,6 +41,34 @@ def model_placement_strategy() -> str:
     return "PACK"
 
 
+# --train.colocate_all_models: the vLLM engines and the FSDP models share GPUs and take turns on them.
+# These two calls hand the GPUs from one side to the other: for the model load, a training step, a
+# checkpoint save and the export.
+def offload_vllm_reload_fsdp(vllm_engines, fsdp_groups, resync: bool = False):
+    """Take the vLLM engines off the GPUs (they sleep), then bring the FSDP models back onto them from
+    CPU memory.
+
+    Asleep, an engine has stopped generating and freed its GPU memory. The requests it had in flight
+    are kept and continue after ``offload_fsdp_reload_vllm``.
+
+    ``resync`` says a weight sync follows before the engines return. It rewrites every engine weight,
+    so the engines then keep no CPU copy of them.
+    """
+    import ray
+
+    ray.get([engine.sleep.remote(2 if resync else 1) for engine in vllm_engines])
+    ray.get([ref for group in fsdp_groups for ref in group.async_run_method("to_device", "cuda")])
+
+
+def offload_fsdp_reload_vllm(vllm_engines, fsdp_groups):
+    """Take the FSDP models off the GPUs (to CPU memory), then bring the vLLM engines back onto them
+    (they wake up and generate)."""
+    import ray
+
+    ray.get([ref for group in fsdp_groups for ref in group.async_run_method("to_device", "cpu")])
+    ray.get([engine.wake_up.remote() for engine in vllm_engines])
+
+
 def ray_noset_visible_devices(env_vars=os.environ):
     # CUDA-only: refer to
     # https://github.com/ray-project/ray/blob/161849364a784442cc659fb9780f1a6adee85fce/python/ray/_private/accelerators/nvidia_gpu.py#L95-L96

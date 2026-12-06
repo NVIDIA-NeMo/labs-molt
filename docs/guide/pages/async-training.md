@@ -20,6 +20,21 @@ updates a sample trails the trainer by: under `--train.partial_rollout_enable` t
 `--rollout.vllm_generate_batch_size` prompts in flight, and an unfinished one stays there across
 weight syncs until it completes.
 
+## How the modes combine
+
+The sampler and the trainer meet at three points, and each mode is a setting of one of them, so
+any combination works:
+
+| Where they meet | Set by | Default | With the flag |
+|---|---|---|---|
+| Rollout slots: when the trainer lets the sampler start its next batch | `--train.force_sync_mode` | Before its step, so generation overlaps the update | After the step and its weight sync |
+| Engine lock: whether a batch in generation makes the trainer wait | `--train.partial_rollout_enable` | The sampler holds the lock for a batch, and the trainer's pause waits for it | The sampler does not hold it, and the pause lands on the requests in flight |
+| The trainer's pause of the engines | `--train.colocate_all_models` | Covers the weight sync; the engines only pause | Covers the whole step and a checkpoint save; the engines leave the GPUs to the FSDP models |
+
+A synchronous run with the engines on GPUs of their own keeps one side idle at every moment. When
+rollout and training need about as many GPUs, `--train.colocate_all_models` runs it on half of
+them. Keep the engines apart when they need a different number of GPUs, or the `mp` executor.
+
 ## Partial rollout
 
 With `--train.partial_rollout_enable`, a request that is in progress during a weight sync keeps
@@ -28,6 +43,10 @@ versions. The tokens generated under the old weights are not masked: the rollout
 where in a request the weights changed. They are corrected like any other stale token, by
 [IS correction](is-correction.md) on the log-probability each token was sampled with. The CLI
 rejects partial rollout when neither IS correction nor score centering is on.
+
+Under `--train.colocate_all_models` the engines sleep for the whole training step, not only for
+the weight sync. The requests in flight sleep with them and continue in the same way. See
+[Colocated rollout](scaling.md#colocated-rollout).
 
 Partial rollout cannot be combined with `--train.routing_replay`. Every weight sync preempts the
 requests still in flight, and vLLM frees the routing it captured for a preempted request.
