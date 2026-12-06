@@ -988,6 +988,18 @@ if __name__ == "__main__":
         "MoE models only; turns on --vllm.enable_prefix_caching (the capture requires it); incompatible "
         "with --train.partial_rollout_enable (preemption drops routing).",
     )
+    parser.add_argument(
+        "--train.routing_replay_per_turn",
+        action="store_true",
+        default=False,
+        help="With --train.routing_replay, train every turn of a multi-turn rollout as its own sample "
+        "(shared reward and rollout id) under the routing of its own request. Without it a token keeps "
+        "the routing of the turn that first produced it, which is not the routing a later turn ran on "
+        "when the engine re-processed earlier tokens (a prefix cache that resumes only at coarse "
+        "boundaries, as for recurrent-state layers). Costs one extra training forward over the earlier "
+        "turns per later turn. Env (step-runner) agents only; needs --train.force_on_policy because the "
+        "sample count per step becomes variable.",
+    )
     # Debug / repro: dump a rollout batch and replay it train-only (skip generation) to
     # iterate on the training+refit path in isolation; check_weight_update_equal proves the weight sync.
     parser.add_argument(
@@ -1276,6 +1288,11 @@ if __name__ == "__main__":
         # rollout preempts in-flight requests at every weight sync -> the routing
         # for those tokens would be lost. Keep partial rollout off under R3.
         raise ValueError("--train.routing_replay is incompatible with --train.partial_rollout_enable.")
+
+    if args.train.routing_replay_per_turn and not (args.train.routing_replay and args.train.force_on_policy):
+        # A fixed train.batch_size would cut the variable per-turn sample count into several optimizer
+        # steps and drop the samples that do not fill the last one.
+        raise ValueError("--train.routing_replay_per_turn needs --train.routing_replay and --train.force_on_policy.")
 
     if args.train.routing_replay and not args.vllm.enable_prefix_caching:
         # vLLM's routed-experts capture (the AuxOutput connector) refuses to start without prefix
