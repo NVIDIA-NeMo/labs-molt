@@ -124,7 +124,7 @@ if [ "$CHAIN_DEPTH" -lt "$CHAIN_MAX" ]; then
     ${SLURM_JOB_RESERVATION:+--reservation="$SLURM_JOB_RESERVATION"} \
     --nodes="$SLURM_JOB_NUM_NODES" \
     --comment='{"IdleGpuReaper":{"exemptIdleTimeMins":"120","reason":"other","description":"Async on-policy distillation; GPUs idle as train/rollout alternate"}}' \
-    "$REPO_ROOT/examples/scripts/slurm/rl_distill_omni3_30b.sh")
+    "$REPO_ROOT/examples/scripts/slurm/rl_distill_omni3_30b.sh" "$@")
   echo "[chain] depth=$NEXT_DEPTH/$CHAIN_MAX next_jobid=$next_jobid"
 fi
 

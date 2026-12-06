@@ -160,7 +160,9 @@ class PolicyTrainer:
                 rank=rank,
                 packed_buffer_size_bytes=chunk_bytes,
             )
-        self._actor_weights = ActorWeights(self.actor.model, self.strategy.ep_size)
+        self._actor_weights = ActorWeights(
+            self.actor.model, self.strategy.ep_size, self.args.actor.freeze_ngram_embedding
+        )
         self._weight_transfer = WeightTransferTrainerFactory.trainer_init(
             init_info=init_info, client=RayVLLMWeightSyncClient(self.vllm_engines), source=self._actor_weights
         )
@@ -213,9 +215,16 @@ class PolicyTrainer:
                 f"[check_weight_update] {len(wrong)} of {total} vLLM weight tensors differ from the "
                 f"checkpoint after a weight sync: {wrong[:10]}"
             )
-        if len(written) < total and not self.args.actor.freeze_ngram_embedding:
+        # A tensor no sync writes stays on the checkpoint for good. Only the n-gram tables left out of
+        # the sync may: one tensor each, under the same name on every worker.
+        unwritten = {
+            key.rsplit(":", 1)[-1] for was, now in zip(loaded, shifted) for key in was if now.get(key) == was[key]
+        }
+        tables = len(self._actor_weights.unsent_tables)
+        if len(unwritten) != tables:
             raise RuntimeError(
-                f"[check_weight_update] a weight sync writes {len(written)} of {total} vLLM weight tensors"
+                f"[check_weight_update] a weight sync writes {len(written)} of {total} vLLM weight tensors and "
+                f"leaves out {tables} n-gram tables; not written: {sorted(unwritten)[:10]}"
             )
         logger.info(
             f"[check_weight_update] a weight sync reproduced all {len(written)} vLLM weight tensors bit for bit "

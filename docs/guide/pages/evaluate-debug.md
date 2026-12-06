@@ -66,7 +66,7 @@ skipped on a resumed run, where the actor no longer holds the checkpoint the eng
 
 A sync sends every weight, frozen or not, with one exception: the n-gram table that
 `--actor.freeze_ngram_embedding` freezes (Qwen4-35B-A3B). The engines keep the table they loaded,
-and the check reports its tensors as left as loaded.
+and the check accepts that tensor, and no other, as left unwritten.
 
 `--vllm.reload_mode` selects how vLLM applies a sync. The default, `layerwise`, leaves a weight the
 trainer does not send (a module it never builds) at its checkpoint value. `auto` reloads directly,

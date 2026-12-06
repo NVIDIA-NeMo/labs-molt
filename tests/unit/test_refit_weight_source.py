@@ -50,18 +50,20 @@ def test_metadata_lists_what_iter_full_yields():
     assert dict(sent)["router.weight"].dtype == torch.float64  # each tensor keeps its own dtype
 
 
-def test_only_a_frozen_ngram_table_is_left_out():
+def test_only_the_ngram_table_is_left_out_and_only_by_its_switch():
     """A frozen weight is sent like any other: vLLM may pack it into one tensor with trained weights,
-    and reloads that tensor whole. An n-gram table, once frozen, is not: the engines keep theirs. It is
-    known by its module type, as each model names it differently."""
+    and reloads that tensor whole. So is an n-gram table frozen some other way (LoRA freezes the whole
+    base model). --actor.freeze_ngram_embedding alone leaves the table out, and the engines keep
+    theirs. The table is known by its module type, as each model names it differently."""
     model = _model(tied=False)
     model.engram = Qwen3_8_FlashNextEngramTableConfig(num_embeddings=16, embedding_dim=4).build(process_group=None)
-    model.router.weight.requires_grad_(False)
+    model.requires_grad_(False)
     weights = ["embed_tokens.weight", "router.weight", "lm_head.weight", "engram.weight"]
     assert [m.name for m in ActorWeights(model, ep_size=1).metadata] == weights
 
-    model.engram.weight.requires_grad_(False)  # --actor.freeze_ngram_embedding
-    assert [m.name for m in ActorWeights(model, ep_size=1).metadata] == weights[:3]
+    source = ActorWeights(model, ep_size=1, freeze_ngram_embedding=True)
+    assert [m.name for m in source.metadata] == weights[:3]
+    assert source.unsent_tables == [model.engram]
 
 
 def test_shift_moves_every_weight_sent():
