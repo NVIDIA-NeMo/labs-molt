@@ -28,6 +28,7 @@ LOADED = {"dp0:pp0:pcp0:tp0:model.w": "aa", "dp0:pp0:pcp0:tp0:model.b": "bb"}
 def _verify(monkeypatch, loaded: dict, synced: dict, colocate: bool = False, shifted=None, ngram=False) -> list:
     """Run the check on one engine that reports `loaded` before the syncs, `shifted` after the sync of the
     shifted weights (by default every tensor written) and `synced` after the sync of the weights.
+    `ngram`: the sync leaves one n-gram table out (--actor.freeze_ngram_embedding).
     Returns what the check asked of the engine, in order."""
     shifted = {key: "shifted" for key in loaded} if shifted is None else shifted
     checksums = iter([[loaded], [shifted], [synced]])
@@ -39,11 +40,9 @@ def _verify(monkeypatch, loaded: dict, synced: dict, colocate: bool = False, shi
 
     monkeypatch.setattr(policy_actor, "batch_vllm_engine_call", engine_call)
     trainer = PolicyTrainer.__new__(PolicyTrainer)
-    trainer.args = SimpleNamespace(
-        train=SimpleNamespace(colocate_all_models=colocate), actor=SimpleNamespace(freeze_ngram_embedding=ngram)
-    )
+    trainer.args = SimpleNamespace(train=SimpleNamespace(colocate_all_models=colocate))
     trainer.vllm_engines = [object()]
-    trainer._actor_weights = SimpleNamespace(shift=0.0)
+    trainer._actor_weights = SimpleNamespace(shift=0.0, unsent_tables=["table"] if ngram else [])
     trainer.broadcast_to_vllm = lambda: calls.append(("sync", trainer._actor_weights.shift))
     trainer.verify_weight_sync()
     return calls
@@ -87,10 +86,18 @@ def test_fails_when_vllm_reports_no_digests(monkeypatch):
         _verify(monkeypatch, {}, {})
 
 
-def test_a_tensor_no_sync_writes_fails_unless_a_frozen_ngram_table_is_left_out(monkeypatch):
+def test_only_the_ngram_table_left_out_of_the_sync_may_stay_unwritten(monkeypatch):
     """An engine tensor that no sync writes would stay on the checkpoint for good. The n-gram table
-    that --actor.freeze_ngram_embedding freezes is meant to: it is not sent."""
-    unwritten = {**{key: "shifted" for key in LOADED}, "dp0:pp0:pcp0:tp0:model.b": "bb"}
-    with pytest.raises(RuntimeError, match="writes 1 of 2 "):
-        _verify(monkeypatch, LOADED, dict(LOADED), shifted=unwritten)
-    _verify(monkeypatch, LOADED, dict(LOADED), shifted=unwritten, ngram=True)
+    that --actor.freeze_ngram_embedding leaves out of the sync is meant to, and nothing with it."""
+    one_unwritten = {**{key: "shifted" for key in LOADED}, "dp0:pp0:pcp0:tp0:model.b": "bb"}
+    with pytest.raises(RuntimeError, match="writes 1 of 2 .*leaves out 0 n-gram tables; not written: .'model.b'"):
+        _verify(monkeypatch, LOADED, dict(LOADED), shifted=one_unwritten)
+    _verify(monkeypatch, LOADED, dict(LOADED), shifted=one_unwritten, ngram=True)
+    with pytest.raises(RuntimeError, match="writes 0 of 2 .*leaves out 1 n-gram tables"):
+        _verify(monkeypatch, LOADED, dict(LOADED), shifted=dict(LOADED), ngram=True)
+
+
+def test_a_table_left_out_is_one_tensor_under_the_same_name_on_every_worker(monkeypatch):
+    loaded = {f"dp0:pp0:pcp0:tp{rank}:model.{name}": name for rank in range(2) for name in "wb"}
+    shifted = {key: digest if key.endswith("model.b") else "shifted" for key, digest in loaded.items()}
+    _verify(monkeypatch, loaded, dict(loaded), shifted=shifted, ngram=True)

@@ -45,6 +45,8 @@ export CP_SIZE=1
 export FSDP_ATTN_IMPLEMENTATION="${FSDP_ATTN_IMPLEMENTATION:-flex}"
 export MAX_LENGTH="${MAX_LENGTH:-4096}"
 export MAX_AGENT_TURNS="${MAX_AGENT_TURNS:-1}"
+# The engines run with CUDA graphs. Capturing them, a tensor-parallel worker fails in vLLM's custom
+# all-reduce ("custom_all_reduce.cuh: invalid argument"), so that is off below.
 export VLLM_ENFORCE_EAGER="${VLLM_ENFORCE_EAGER:-0}"
 
 # FlashREINFORCE: one rollout per prompt with the reward minus the batch mean as its advantage, the
@@ -62,6 +64,7 @@ export WANDB_RUN_NAME="${WANDB_RUN_NAME:-qwen4_visual_$SLURM_JOB_ID}"
 # Slurm executes a spool copy of this wrapper, so resolve the shared launcher from the repository.
 exec bash "$REPO_ROOT/examples/scripts/slurm/rl_qwen3_6_35b.sh" \
   --actor.freeze_ngram_embedding \
+  --vllm.disable_custom_all_reduce \
   --algo.advantage.is_correction_level seq \
   --algo.advantage.is_correction_gating binary_kl \
   --algo.advantage.is_correction_threshold "${IS_GATE:-0.05}" \

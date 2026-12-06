@@ -101,10 +101,14 @@ class ActorWeights(WeightSource):
     tensors a sync writes.
     """
 
-    def __init__(self, model: torch.nn.Module, ep_size: int = 1):
+    def __init__(self, model: torch.nn.Module, ep_size: int = 1, freeze_ngram_embedding: bool = False):
         self.model = model
         self.ep_size = ep_size
         self.shift = 0.0
+        # The only weights not sent. The weight check expects exactly these to stay unwritten.
+        self.unsent_tables = (
+            [module for module in model.modules() if isinstance(module, NGramTable)] if freeze_ngram_embedding else []
+        )
 
     @cached_property
     def metadata(self) -> List[ParamMeta]:
@@ -117,18 +121,14 @@ class ActorWeights(WeightSource):
         trainer rank iterates this in step."""
         state = self.model.state_dict()
         params = self.model.state_dict(keep_vars=True)  # the parameters, under the state dict's own names
-        frozen_tables = {  # --actor.freeze_ngram_embedding
-            id(module.weight)
-            for module in self.model.modules()
-            if isinstance(module, NGramTable) and not module.weight.requires_grad
-        }
+        unsent = {id(table.weight) for table in self.unsent_tables}
         lora = _lora_merge_map(self.model, state)
         adapter = getattr(self.model, "state_dict_adapter", None)
         config = getattr(self.model, "config", None)
         for name, tensor in state.items():
             if not torch.is_tensor(tensor) or name.endswith(_NOT_WEIGHTS):
                 continue
-            if id(params[name]) in frozen_tables:
+            if id(params[name]) in unsent:
                 continue
             # An expert that is not a DTensor holds this rank's experts only (BackendConfig
             # experts="te"): gathering it would silently send rank 0's slice.

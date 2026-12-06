@@ -217,6 +217,7 @@ def test_colocated_engines_receive_the_weights_over_cuda_ipc(monkeypatch, coloca
     trainer = policy_actor.PolicyTrainer.__new__(policy_actor.PolicyTrainer)
     trainer.args = SimpleNamespace(
         train=SimpleNamespace(colocate_all_models=colocated),
+        actor=SimpleNamespace(freeze_ngram_embedding=False),
         vllm=SimpleNamespace(tensor_parallel_size=2, pipeline_parallel_size=1, data_parallel_size=1),
     )
     trainer.vllm_engines = [object()]
