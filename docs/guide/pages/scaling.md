@@ -73,7 +73,7 @@ Each side has the whole GPU in its turn, or nearly:
   module for it, once, which takes minutes.
 - **The idle FSDP processes keep their CUDA and NCCL state**: from 1.5 GiB (one rank) to 5 GiB
   (eight expert-parallel ranks) per GPU. `--vllm.gpu_memory_utilization` therefore defaults to
-  `0.9` here; lower it if they need more.
+  `0.85` here; lower it if they need more.
 
 What else the flag changes:
 
@@ -92,7 +92,8 @@ What else the flag changes:
 - The model load, a checkpoint save and the final export are turns of the FSDP models as well.
 - `timing/gpus_to_fsdp` and `timing/gpus_to_vllm` are what the two handovers of a step cost. They
   grow with the model: the FSDP models' weights and optimizer state cross between GPU and CPU
-  memory every step, less the part `--fsdp.offload` already keeps on the CPU.
+  memory every step, less the part `--fsdp.offload` already keeps on the CPU. The step's wait for
+  a batch still in generation is `timing/step_lock_wait`.
 
 ## Two recipes, one command
 

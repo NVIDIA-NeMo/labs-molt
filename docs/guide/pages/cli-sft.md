@@ -7,14 +7,14 @@
 | Flag | Default | Description |
 |---|---|---|
 | `--fsdp.tp_size` | `1` | Tensor parallel size |
-| `--fsdp.cp_size` | `1` | Context parallel size (replaces ring-attn) |
+| `--fsdp.cp_size` | `1` | Context parallel size |
 | `--fsdp.ep_size` | `1` | Expert parallel size (MoE) |
 | `--fsdp.pp_size` | `1` | Pipeline parallel size |
 | `--fsdp.sequence_parallel` | `False` | Opt into sequence parallelism within the TP region. Off by default (matches AutoModel's omni / Qwen3.5-MoE recipes). |
 | `--fsdp.offload` | `"none"` | CPU-offload level — a nested progression, not orthogonal toggles (FSDP param offload inherently offloads the optimizer too). 'none': everything on GPU. 'optimizer': run the AdamW step on CPU so the fp32 master + Adam moments never occupy GPU during the step (shrinks the optimizer-step peak, the binding one at long context); params stay on GPU for the forward, so it's safe on Qwen3.6 MoE; AdamW only; numerically equivalent to a GPU step. 'full': FSDP2 CPUOffloadPolicy also streams the \*params\* to CPU (maximal saving, but breaks Qwen3.6 MoE and slows the forward). |
 | `--fsdp.param_dtype` | `"bf16"` | Model data type Choices: `bf16`, `fp16`. |
 | `--fsdp.attn_implementation` | `"flash_attention_2"` | Attention implementation (e.g., sdpa, eager, flex, te, flash_attention_2) |
-| `--fsdp.packing_samples` | `False` |  |
+| `--fsdp.packing_samples` | `False` | Pack the samples of a micro-batch into one sequence of real tokens instead of padding them (text-only; needs --fsdp.attn_implementation te, flash_attention_2 or tilelang). |
 
 ## Other flags
 
@@ -25,7 +25,7 @@
 | `--lr_warmup_ratio` | `0.03` |  |
 | `--min_lr_ratio` | `0.1` |  |
 | `--max_norm` | `1.0` | Gradient clipping |
-| `--local_rank` | `-1` | local_rank from torchrun |
+| `--local_rank` | `-1` | CUDA device of this process. -1 (default) reads the LOCAL_RANK environment variable, which torchrun sets. |
 | `--use_ms` | `False` | Resolve models from ModelScope hub. |
 
 ## `--muon.*`
@@ -81,7 +81,7 @@
 | `--model.model_name_or_path` |  |  |
 | `--model.gradient_checkpoint` | `"full"` | Activation-checkpointing mode (string): 'full' = full-block AC (AutoModel recipe default), 'selective' = TorchTitan per-op AC, 'none'/'off'/'' = disable. |
 | `--model.aux_loss_coef` | `0` | MoE balancing loss |
-| `--model.freeze_visual_encoder` | `False` | VLM only: freeze the vision encoder + projector and train the language backbone only (AutoModel's finetune recipe defaults to freezing the vision tower). cp_size\>1 forces this on. |
+| `--model.freeze_visual_encoder` | `False` | VLM only: freeze the vision encoder + projector and train the language backbone only (AutoModel's finetune recipe defaults to freezing the vision tower). |
 | `--model.lora_dim` | `0` | LoRA rank; 0 disables LoRA. |
 | `--model.lora_alpha` | `32` | LoRA alpha; scale = alpha / dim. |
 | `--model.lora_target_modules` |  | Wildcard patterns matched against FULL module names (AutoModel ModuleMatcher), e.g. '\*.q_proj' '\*.v_proj' — bare leaf names like 'q_proj' match nothing. Default: all linear layers (match_all_linear). On MoE models, name targets explicitly to keep the router gate out of the patch set. |

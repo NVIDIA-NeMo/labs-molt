@@ -15,9 +15,8 @@
 
 """Shared argparse blocks used by ``train_sft`` and ``train_rl_ray``.
 
-Keeping these knobs in one place avoids two-CLI drift where the RL launcher
-adds a flag and the SFT launcher silently keeps a stale default — exactly the
-``--adam.lr`` vs ``--actor.adam.lr`` default skew this module now pins down.
+Keeping these knobs in one place avoids two-CLI drift, where the RL launcher
+adds a flag and the SFT launcher silently keeps a stale default.
 """
 
 from datetime import datetime
@@ -26,7 +25,7 @@ from datetime import datetime
 def add_fsdp_args(parser) -> None:
     """FSDP2 / AutoModel backend args. Identical surface for SFT + RL."""
     parser.add_argument("--fsdp.tp_size", type=int, default=1, help="Tensor parallel size")
-    parser.add_argument("--fsdp.cp_size", type=int, default=1, help="Context parallel size (replaces ring-attn)")
+    parser.add_argument("--fsdp.cp_size", type=int, default=1, help="Context parallel size")
     parser.add_argument("--fsdp.ep_size", type=int, default=1, help="Expert parallel size (MoE)")
     parser.add_argument("--fsdp.pp_size", type=int, default=1, help="Pipeline parallel size")
     parser.add_argument(
@@ -60,7 +59,13 @@ def add_fsdp_args(parser) -> None:
         default="flash_attention_2",
         help="Attention implementation (e.g., sdpa, eager, flex, te, flash_attention_2)",
     )
-    parser.add_argument("--fsdp.packing_samples", action="store_true", default=False)
+    parser.add_argument(
+        "--fsdp.packing_samples",
+        action="store_true",
+        default=False,
+        help="Pack the samples of a micro-batch into one sequence of real tokens instead of padding them "
+        "(text-only; needs --fsdp.attn_implementation te, flash_attention_2 or tilelang).",
+    )
 
 
 def add_ckpt_args(parser, default_ckpt_path: str) -> None:

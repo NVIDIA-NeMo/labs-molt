@@ -17,6 +17,7 @@
 # Copyright (c) OpenRLHF contributors, licensed under the Apache License, Version 2.0.
 
 import copy
+import json
 import os
 from contextlib import ExitStack
 
@@ -61,7 +62,6 @@ class SFTTrainer:
         tokenizer=None,
         save_hf_ckpt: bool = False,
     ) -> None:
-        super().__init__()
         self.strategy = strategy
         self.epochs = max_epochs
         self.batch_size = batch_size
@@ -78,13 +78,13 @@ class SFTTrainer:
         self.loss_fn = SFTLoss()
 
         # MoE balancing loss.
-        self.aux_loss = self.args.model.aux_loss_coef > 1e-8
+        self.use_aux_loss = self.args.model.aux_loss_coef > 1e-8
         # Defer the FSDP grad reduce-scatter to the last microbatch of the accum
         # window (AutoModel get_sync_ctx / defer_fsdp_grad_sync default). Default ON
         # to align with AutoModel; set MOLT_DEFER_GRAD_SYNC=0 for memory-bound runs.
         self._defer_grad_sync = os.environ.get("MOLT_DEFER_GRAD_SYNC", "1") == "1"
 
-        self.cp_enabled = getattr(strategy, "cp_size", 1) > 1
+        self.cp_enabled = strategy.cp_size > 1
 
         # wandb/tensorboard setting
         self._wandb = None
@@ -103,7 +103,7 @@ class SFTTrainer:
                 project=strategy.args.logger.wandb.project,
                 group=strategy.args.logger.wandb.group,
                 name=strategy.args.logger.wandb.run_name,
-                config=config.__dict__,
+                config=json.loads(json.dumps(config, default=vars)),  # nested dicts: wandb shows a namespace as text
                 reinit=True,
             )
 
@@ -172,7 +172,7 @@ class SFTTrainer:
         )
         per_token_log_probs = output["log_probs"]
 
-        aux_loss, aux_loss_log = split_moe_aux_loss(output, self.aux_loss)
+        aux_loss, aux_loss_log = split_moe_aux_loss(output, self.use_aux_loss)
         sft_loss = self.loss_fn(
             per_token_log_probs,
             shifted_loss_mask,
@@ -198,6 +198,7 @@ class SFTTrainer:
             if cp_context_stack is not None:
                 cp_context_stack.close()
         if backward:
+            # A no-op until the window's last microbatch: the strategy counts the calls.
             self.strategy.optimizer_step(self.optimizer, self.model, self.scheduler)
 
         # Reported loss is a plain per-token mean, decoupled from the gradient
@@ -208,7 +209,7 @@ class SFTTrainer:
         if backward:
             logs_dict["lr"] = self.scheduler.get_last_lr()[0]
             logs_dict["grad_norm"] = self.strategy.get_grad_norm(self.model)
-        if self.aux_loss:
+        if self.use_aux_loss:
             logs_dict["aux_loss"] = aux_loss_log.item() if torch.is_tensor(aux_loss_log) else float(aux_loss_log)
         return logs_dict, sft_loss.detach().item()
 
@@ -327,7 +328,7 @@ class SFTTrainer:
         if global_step % args.eval.steps == 0 and self.eval_dataloader is not None and len(self.eval_dataloader) > 0:
             self.evaluate(self.eval_dataloader, global_step)
 
-        # save ckpt
+        # save ckpt; with checkpoints off (--ckpt.save_steps -1) save_steps is inf, see fit
         # TODO: save best model on dev, use loss/perplexity on whole dev dataset as metric
         if global_step % args.ckpt.save_steps == 0:
             tag = f"global_step{global_step}"

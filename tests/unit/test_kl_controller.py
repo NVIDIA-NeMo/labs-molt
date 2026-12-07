@@ -22,9 +22,11 @@ https://arxiv.org/pdf/1909.08593.pdf).
 
 The tests cover update direction (rise above target, fall below, unchanged at
 target), the ±0.2 proportional-error clip, the ``n_steps / horizon`` scaling,
-and the fixed controller's no-op. Expected values are derived directly from the
-formula (not captured from the code).
+the fixed controller's no-op, and the adapted coefficient across a resume.
+Expected values are derived directly from the formula (not captured from the code).
 """
+
+from types import SimpleNamespace
 
 from pytest import approx
 
@@ -74,3 +76,38 @@ def test_fixed_controller_update_is_noop():
     ctl = FixedKLController(kl_coef=0.1)
     ctl.update(current=999.0, n_steps=100)  # any input
     assert ctl.value == 0.1
+
+
+def test_adaptive_coef_survives_a_resume():
+    # The trainer checkpoints the adapted coefficient, and a resumed trainer continues from it
+    # instead of the initial one. A fixed coefficient is not checkpointed: the command line sets it.
+    from molt.trainer.rl_trainer import BaseRLTrainer
+
+    saved = []
+
+    def trainer(kl_ctl, target):
+        trainer = BaseRLTrainer.__new__(BaseRLTrainer)
+        trainer.args = SimpleNamespace(
+            algo=SimpleNamespace(kl=SimpleNamespace(target=target)),
+            logger=SimpleNamespace(logging_steps=1),
+            ckpt=SimpleNamespace(save_steps=1),
+        )
+        trainer.kl_ctl = kl_ctl
+        trainer.wandb_logger = trainer.tensorboard_logger = trainer._latest_eval_metric_value = None
+        trainer.best_eval_metric_key, trainer.best_eval_metric_value = "", float("-inf")
+        trainer._save_checkpoint = lambda tag, client_states, *metric: saved.append(client_states)
+        return trainer
+
+    adapted = AdaptiveKLController(init_kl_coef=0.1, target=0.01, horizon=100)
+    adapted.update(current=1.0, n_steps=100)  # 0.12, see above
+    trainer(adapted, target=0.01).save_logs_and_checkpoints(1, {}, {})
+    trainer(FixedKLController(0.5), target=None).save_logs_and_checkpoints(1, {}, {})
+    assert [states.get("kl_coef") for states in saved] == [approx(0.12), None]
+
+    resumed = trainer(AdaptiveKLController(init_kl_coef=0.1, target=0.01, horizon=100), target=0.01)
+    resumed.restore_checkpoint_states(saved[0])
+    assert resumed.kl_ctl.value == approx(0.12)
+
+    fixed = trainer(FixedKLController(0.5), target=None)
+    fixed.restore_checkpoint_states(saved[0])
+    assert fixed.kl_ctl.value == 0.5

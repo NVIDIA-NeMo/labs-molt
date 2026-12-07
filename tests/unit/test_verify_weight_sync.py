@@ -90,10 +90,10 @@ def test_only_the_ngram_table_left_out_of_the_sync_may_stay_unwritten(monkeypatc
     """An engine tensor that no sync writes would stay on the checkpoint for good. The n-gram table
     that --actor.freeze_ngram_embedding leaves out of the sync is meant to, and nothing with it."""
     one_unwritten = {**{key: "shifted" for key in LOADED}, "dp0:pp0:pcp0:tp0:model.b": "bb"}
-    with pytest.raises(RuntimeError, match="writes 1 of 2 .*leaves out 0 n-gram tables; not written: .'model.b'"):
+    with pytest.raises(RuntimeError, match="but the 0 n-gram tables .* leaves 1 unwritten: .'model.b'"):
         _verify(monkeypatch, LOADED, dict(LOADED), shifted=one_unwritten)
     _verify(monkeypatch, LOADED, dict(LOADED), shifted=one_unwritten, ngram=True)
-    with pytest.raises(RuntimeError, match="writes 0 of 2 .*leaves out 1 n-gram tables"):
+    with pytest.raises(RuntimeError, match="but the 1 n-gram tables .* leaves 2 unwritten"):
         _verify(monkeypatch, LOADED, dict(LOADED), shifted=dict(LOADED), ngram=True)
 
 

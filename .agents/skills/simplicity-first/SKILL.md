@@ -42,8 +42,8 @@ preferences. A violation is a bug and must be fixed before the change ships.
 - Could this diff be half the size? If unsure, make it smaller.
 - Any new class or file? Justify each with 3+ call sites, or delete it.
 - Any signature / return-shape change? Verify every caller genuinely needs it.
-- Comments: concise "why" only, 2-4 lines max, written for an external reader —
-  no job ids, commit hashes, single-run metrics, or internal paths; keep
-  upstream issue/PR links.
+- Comments: the "why" only, written cleanly for an external reader — as long as
+  the reason takes, no fixed line count; no job ids, commit hashes, single-run
+  metrics, or internal paths; keep upstream issue/PR links.
 - One problem = one minimal diff. Do not batch unrelated "improvements".
 - A "bug" that cannot trigger under the real recipes is not worth fixing.

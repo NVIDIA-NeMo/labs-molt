@@ -66,21 +66,16 @@ class Actor(BaseModel):
             sequences, attention_mask, position_ids, cp_context_stack, mm_inputs, routed_experts=routed_experts
         )
         logits = output["logits"]
-        full_logits = None
+        fp32_logits = None
 
         if return_entropy:
-            entropy_logits = unshard_dtensor(logits).to(torch.float32)
+            fp32_logits = unshard_dtensor(logits).to(torch.float32)
             if not cp_forward:
-                full_logits = entropy_logits
-                output["logits"] = full_logits
-            # Compute entropy on the same temperature-scaled distribution as the
-            # policy log-probs below (which divide by self.temperature). Without
-            # this the entropy-regularization term operates on a different (T=1)
-            # distribution than the policy whenever rollout.temperature != 1.0.
-            # Standard practice scales logits before both log-probs *and*
-            # entropy. Divide a copy so output["logits"]/full_logits stay raw
-            # (log_probs_from_logits applies its own temperature division).
-            entropy_src = entropy_logits / self.temperature if self.temperature != 1.0 else entropy_logits
+                # Nothing reads this entry, but replacing it lets the raw logits be freed before backward.
+                output["logits"] = fp32_logits
+            # Entropy of the same temperature-scaled distribution as the policy log-probs below.
+            # Divide a copy: log_probs_from_logits applies its own temperature division.
+            entropy_src = fp32_logits / self.temperature if self.temperature != 1.0 else fp32_logits
             entropy = compute_entropy(entropy_src)
             # entropy is seq-local even under TP+CP (unshard_dtensor only
             # collapses the TP vocab dim), so restore the full sequence axis the
@@ -115,10 +110,10 @@ class Actor(BaseModel):
         if isinstance(logits, DTensor):
             all_log_probs = log_probs_from_vocab_parallel_logits(logits, targets, temperature=self.temperature)
         else:
-            # Pass bf16 directly: log_probs_from_logits chunks the fp32 upcast
-            # internally to avoid the [B*S, V] memory spike that OOMs on
-            # large-vocab models (Qwen3.6: 152K vocab × 65K tokens = 37 GiB).
-            log_probs_input = logits if (cp_forward or full_logits is None) else full_logits
+            # Outside CP reuse the entropy's fp32 copy; otherwise pass the raw bf16 logits:
+            # log_probs_from_logits chunks the fp32 upcast internally to avoid the [B*S, V] memory
+            # spike that OOMs on large-vocab models (Qwen3.6: 152K vocab × 65K tokens = 37 GiB).
+            log_probs_input = logits if (cp_forward or fp32_logits is None) else fp32_logits
             all_log_probs = log_probs_from_logits(log_probs_input, targets, temperature=self.temperature)
         top_log_probs = None
         if top_ids is not None:

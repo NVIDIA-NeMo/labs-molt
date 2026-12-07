@@ -55,9 +55,9 @@ MoE** with TP / EP / CP: the entry point that trains a 4B model on one node also
 
 ## 📰 News
 
-- **2026-12** · Molt supports [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) for RL. Its 20.5B-parameter n-gram embedding table stays frozen: the trainer updates the other 35B parameters, and the vLLM engines keep their own copy of the table. Start from the [Slurm script](examples/scripts/slurm/rl_qwen4_35b.sh).
+- **2026-12** · Molt supports RL on [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), keeping its **n-gram embedding table frozen**. Start from the [Slurm script](examples/scripts/slurm/rl_qwen4_35b.sh).
 
-- **2026-12** · Colocated training with near-zero memory overhead: `--train.colocate_all_models` runs rollout and training on the same GPUs, so a run needs half of them. vLLM and the trainer take turns, and a sleeping engine leaves no memory on the GPU. See the [guide](https://nvidia-nemo.github.io/labs-molt/guide/?p=scaling#colocated-rollout).
+- **2026-12** · **Colocated training**: with `--train.colocate_all_models`, vLLM and the trainer take turns on the same GPUs, so a run needs **half as many**. See the [guide](https://nvidia-nemo.github.io/labs-molt/guide/?p=scaling#colocated-rollout).
 
 - **2026-11** · Molt powers [REINFORCE Zero](https://github.com/hijkzzz/REINFORCE-Zero). Trainer–inference invariance (TII) and unclipped token-level importance sampling keep asynchronous RL stable through **20,000 policy updates**. See the [guide](https://nvidia-nemo.github.io/labs-molt/guide/?p=is-correction#reinforce-zero) and the [kernel-alignment agent skill](.agents/skills/train-inference-consistency/SKILL.md).
 
@@ -131,12 +131,13 @@ automatically.
 The `molt-rl` package on PyPI cannot carry the git-pinned AutoModel, so it lags the pin and is not a
 supported install path. Use the container or the local install.
 
-### 🪶 Optional backend: AutoModel-Slim
+### 🪶 Optional backend: AutoModel-Slim (deprecated)
 
 The default is upstream NeMo AutoModel, pinned in `setup.py`.
 [`automodel-slim`](https://github.com/NVIDIA-NeMo/labs-molt/tree/automodel-slim) is Molt's own trimmed copy
 of that pinned commit, with the same package name, import paths, and API. To opt in, see
 [Installation](https://nvidia-nemo.github.io/labs-molt/guide/?p=installation) in the guide.
+It is deprecated for now: Molt is developed and tested against the upstream pin only.
 
 ## 🚀 Quick Start
 

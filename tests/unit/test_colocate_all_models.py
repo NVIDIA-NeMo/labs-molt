@@ -33,8 +33,8 @@ TrainingActor = getattr(rl_trainer.TrainingActor, "__ray_actor_class__", rl_trai
 GenerateSamplesActor = getattr(rl_trainer.GenerateSamplesActor, "__ray_actor_class__", rl_trainer.GenerateSamplesActor)
 
 # The two handovers, as the fakes below record them.
-TO_FSDP = [("engines sleep", 2), ("fsdp to", "cuda")]
-TO_FSDP_KEEPING_WEIGHTS = [("engines sleep", 1), ("fsdp to", "cuda")]
+TO_FSDP = [("engines sleep", "weights dropped"), ("fsdp to", "cuda")]
+TO_FSDP_KEEPING_WEIGHTS = [("engines sleep", "weights kept"), ("fsdp to", "cuda")]
 TO_VLLM = [("fsdp to", "cpu"), ("engines wake up",)]
 
 
@@ -46,7 +46,9 @@ def _trainer(monkeypatch, colocated, prefix_caching=False, freezing_actor_steps=
         rl_trainer, "batch_vllm_engine_call", lambda engines, method, *args: calls.append((method, *args))
     )
     engine = SimpleNamespace(
-        sleep=SimpleNamespace(remote=lambda level: calls.append(("engines sleep", level))),
+        sleep=SimpleNamespace(
+            remote=lambda drop: calls.append(("engines sleep", "weights dropped" if drop else "weights kept"))
+        ),
         wake_up=SimpleNamespace(remote=lambda: calls.append(("engines wake up",))),
     )
 
@@ -111,7 +113,8 @@ def test_colocated_step_is_one_turn_of_the_fsdp_models_ending_with_the_sync(monk
         *TO_VLLM,
         ("unlock",),
     ]
-    assert global_step == 5 and {"timing/gpus_to_fsdp", "timing/gpus_to_vllm"} <= set(status)
+    assert global_step == 5
+    assert {"timing/gpus_to_fsdp", "timing/gpus_to_vllm", "timing/step_lock_wait"} <= set(status)
 
 
 def test_colocated_engines_keep_their_weights_through_a_step_without_a_sync(monkeypatch):
@@ -186,7 +189,7 @@ def test_an_actor_has_nothing_to_move_before_its_model_is_built():
     actor = BaseModelActor.__new__(BaseModelActor)
     actor.to_device("cuda")
     actor.strategy = SimpleNamespace(to_device=lambda *args: moved.append(args))
-    actor.fsdp_state = ("model", "optimizer")
+    actor.model_and_optimizer = ("model", "optimizer")
     actor.to_device("cpu")
     assert moved == [("model", "optimizer", "cpu")]
 

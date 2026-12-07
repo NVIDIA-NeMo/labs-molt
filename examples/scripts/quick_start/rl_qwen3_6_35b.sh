@@ -16,8 +16,8 @@
 
 # Single-node quick-start: Qwen3.6-35B-A3B (Qwen3.5-MoE) VLM RL on geo3k.
 #
-# 8 GPUs on one machine, split 4 actor + 4 vLLM rollout. No slurm. Same recipe
-# as slurm/rl_qwen3_6_35b.sh — only the topology differs (1 node here, 2+ there).
+# 8 GPUs on one machine, split 4 actor + 4 vLLM rollout. No slurm. A smaller version of
+# slurm/rl_qwen3_6_35b.sh: 16K context, 8 prompts x 4 samples, EP4 / CP2, up to 4 agent turns.
 # Multi-turn rollout uses the `<tool_call>` geo3k math grader (with a boxed
 # fallback that gives partial credit for raw `\boxed{}` answers).
 #

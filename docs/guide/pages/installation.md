@@ -47,9 +47,12 @@ pip install -e ".[vllm]" --extra-index-url https://wheels.vllm.ai/8a2b2f0de14ca4
 - The `molt-rl` package on PyPI is not a supported install path, because it cannot carry the
   git-pinned AutoModel.
 
-## Optional backend: AutoModel-Slim
+## Optional backend: AutoModel-Slim (deprecated)
 
 The default trainer is upstream NeMo AutoModel, pinned in `setup.py`. Everything above installs it.
+
+> AutoModel-Slim is deprecated for now. Molt is developed and tested against the upstream pin only,
+> and the slim branch can lag behind what Molt imports.
 
 [`automodel-slim`](https://github.com/NVIDIA-NeMo/labs-molt/tree/automodel-slim) is Molt's own copy of that pinned commit, trimmed to
 the model families and training stack Molt uses. The package name (`nemo_automodel`), import paths,

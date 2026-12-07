@@ -37,7 +37,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${MOLT_PATH:-${SLURM_SUBMIT_DIR:-$(cd "$SCRIPT_DIR/../../.." && pwd)}}"
 CONTAINER_IMAGE="${CONTAINER_IMAGE:-$REPO_ROOT/images/molt-cu13.sqsh}"
 
-MODEL_PATH="${MODEL_PATH:-/path/to/models/Qwen3.6-35B-A3B}"
+MODEL_PATH="${MODEL_PATH:?Set MODEL_PATH to the Qwen3.6-35B-A3B checkpoint.}"
 
 # geo3k VLM dataset (same format as the RL recipe). Auto-prep if missing.
 SFT_DATASET="${SFT_DATASET:-$REPO_ROOT/.tmp/geo3k/train}"
@@ -109,6 +109,8 @@ TRAIN_ARGS=(
   --train.batch_size "$TRAIN_BATCH_SIZE"
   --train.micro_batch_size "$MICRO_BATCH_SIZE"
   --fsdp.param_dtype bf16
+  # A model on AutoModel's native path, as Qwen3.5-MoE is, runs flash_attention_2 as sdpa (the
+  # trainer prints the fallback); FSDP_ATTN_IMPLEMENTATION=te selects the kernels the RL recipe uses.
   --fsdp.attn_implementation "${FSDP_ATTN_IMPLEMENTATION:-flash_attention_2}"
   --fsdp.tp_size "$TP_SIZE"
   --fsdp.ep_size "$EP_SIZE"

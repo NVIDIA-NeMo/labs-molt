@@ -73,14 +73,14 @@ def train(args):
     train_dataloader = strategy.setup_dataloader(
         train_dataset,
         args.train.micro_batch_size,
-        True,
-        True,
-        train_dataset.collate_fn,
+        pin_memory=True,
+        shuffle=True,
+        collate_fn=train_dataset.collate_fn,
         num_workers=args.data.dataloader_num_workers,
     )
 
     eval_dataloader = None
-    if getattr(args.eval, "dataset", None):
+    if args.eval.dataset:
         eval_data = blending_datasets(
             args.eval.dataset,
             None,
@@ -99,9 +99,9 @@ def train(args):
         eval_dataloader = strategy.setup_dataloader(
             eval_dataset,
             args.train.micro_batch_size,
-            True,
-            False,
-            eval_dataset.collate_fn,
+            pin_memory=True,
+            shuffle=False,
+            collate_fn=eval_dataset.collate_fn,
             # Score every row: dropping the remainder (the training default) trims the set to a
             # multiple of ranks x micro-batch, which can leave a small eval set half-scored or empty.
             drop_last=False,
@@ -162,13 +162,9 @@ if __name__ == "__main__":
     )
 
     # ====================== Shared blocks (same surface as train_rl_ray) ======================
-    # FSDP2 / AutoModel backend.
     add_fsdp_args(parser)
-    # Optimizer + scheduler + grad clip (unprefixed flags + lr default 5e-6).
     add_optimizer_args(parser, prefix="", default_adam_lr=5e-6)
-    # Checkpoints; SFT evaluates once per epoch when --eval.steps is -1.
     add_ckpt_args(parser, default_ckpt_path="./ckpt/checkpoints_sft")
-    # wandb + TensorBoard + logging cadence.
     add_logger_args(parser, default_wandb_project="molt_train_sft", run_name_prefix="sft")
 
     # ====================== SFT-specific arguments ======================
@@ -188,7 +184,7 @@ if __name__ == "__main__":
         action="store_true",
         default=False,
         help="VLM only: freeze the vision encoder + projector and train the language backbone only "
-        "(AutoModel's finetune recipe defaults to freezing the vision tower). cp_size>1 forces this on.",
+        "(AutoModel's finetune recipe defaults to freezing the vision tower).",
     )
 
     # LoRA (0 = off, full fine-tune)
@@ -261,7 +257,13 @@ if __name__ == "__main__":
     )
 
     # Runtime / misc
-    parser.add_argument("--local_rank", type=int, default=-1, help="local_rank from torchrun")
+    parser.add_argument(
+        "--local_rank",
+        type=int,
+        default=-1,
+        help="CUDA device of this process. -1 (default) reads the LOCAL_RANK environment variable, which "
+        "torchrun sets.",
+    )
     parser.add_argument("--use_ms", action="store_true", default=False, help="Resolve models from ModelScope hub.")
 
     args = parser.parse_args()
@@ -279,9 +281,6 @@ if __name__ == "__main__":
         raise ValueError("--data.dataset is required")
 
     # --- Parallelism / FSDP ---
-    if args.fsdp.pp_size > 1:
-        raise NotImplementedError("Molt trainers are not pipeline-parallel aware yet; set --fsdp.pp_size 1")
-
     if args.data.image_key and args.fsdp.packing_samples:
         raise ValueError(
             "VLM SFT does not support --fsdp.packing_samples (packing is text-only here); "

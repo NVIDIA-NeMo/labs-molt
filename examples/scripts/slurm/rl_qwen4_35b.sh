@@ -31,11 +31,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${MOLT_PATH:-${SLURM_SUBMIT_DIR:-$(cd "$SCRIPT_DIR/../../.." && pwd)}}"
 export MOLT_PATH="$REPO_ROOT"
 
-# Qwen4-35B-A3B VLM RL on geo3k, on two nodes of eight 80 GB GPUs: one actor node (EP8) and one node
-# of four TP2 vLLM engines. The model's 20.5B-parameter n-gram table is frozen
-# (--actor.freeze_ngram_embedding below), so the actor trains the other 35B parameters and the
-# engines keep their copy of the table.
-export MODEL_PATH="${MODEL_PATH:-/path/to/models/Qwen4-35B-A3B}"
+# Qwen4-35B-A3B VLM RL on two nodes of eight 80 GB GPUs. This wraps the Qwen3.6 launcher and keeps
+# its defaults for the rest: geo3k, one actor node, one node of four TP2 vLLM engines. The model's
+# 20.5B-parameter n-gram table is frozen (--actor.freeze_ngram_embedding below), so the actor trains
+# the other 35B parameters and the engines keep their copy of the table.
+export MODEL_PATH="${MODEL_PATH:?Set MODEL_PATH to the Qwen4-35B-A3B checkpoint.}"
 export EP_SIZE="${EP_SIZE:-8}"
 # Adam's step runs on the CPU: the fp32 weights, gradients and Adam moments of 35B parameters do not
 # fit on eight 80 GB GPUs. A second actor node (ACTOR_NODES=2 EP_SIZE=16, three nodes) can set it to 0.
@@ -46,22 +46,22 @@ export FSDP_ATTN_IMPLEMENTATION="${FSDP_ATTN_IMPLEMENTATION:-flex}"
 export MAX_LENGTH="${MAX_LENGTH:-4096}"
 export MAX_AGENT_TURNS="${MAX_AGENT_TURNS:-1}"
 # The engines run with CUDA graphs. Capturing them, a tensor-parallel worker fails in vLLM's custom
-# all-reduce ("custom_all_reduce.cuh: invalid argument"), so that is off below.
+# all-reduce ("custom_all_reduce.cuh: invalid argument"), hence --vllm.disable_custom_all_reduce below.
 export VLLM_ENFORCE_EAGER="${VLLM_ENFORCE_EAGER:-0}"
 
-# FlashREINFORCE: one rollout per prompt with the reward minus the batch mean as its advantage, the
-# exact importance ratio on every token, and a response dropped when its rollout / trainer mismatch
-# (the mean binary KL) exceeds the gate.
-export ESTIMATOR="${ESTIMATOR:-flash_reinforce}"
-export N_SAMPLES_PER_PROMPT="${N_SAMPLES_PER_PROMPT:-1}"
-export ROLLOUT_BATCH_SIZE="${ROLLOUT_BATCH_SIZE:-32}"
-export TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-32}"
+# The FlashREINFORCE loss on group-mean sampling. The batch is the launcher's: 8 prompts with 8
+# rollouts each, and a rollout's advantage is its reward minus the mean of its prompt's group, not
+# whitened (dr_grpo). The loss puts the exact importance ratio on every token and drops a response
+# whose rollout / trainer mismatch (the mean binary KL) exceeds the gate.
+export ESTIMATOR="${ESTIMATOR:-dr_grpo}"
 
 export SAVE_ROOT="${SAVE_ROOT:-$REPO_ROOT/outputs/async-visual-rl-qwen4/run}"
 export WANDB_PROJECT="${WANDB_PROJECT:-molt_visual_rl_qwen4}"
 export WANDB_RUN_NAME="${WANDB_RUN_NAME:-qwen4_visual_$SLURM_JOB_ID}"
 
 # Slurm executes a spool copy of this wrapper, so resolve the shared launcher from the repository.
+# The launcher appends these arguments to its own, and the last value of a flag wins: the gate
+# replaces its band on the importance ratio (a single threshold is an upper bound).
 exec bash "$REPO_ROOT/examples/scripts/slurm/rl_qwen3_6_35b.sh" \
   --actor.freeze_ngram_embedding \
   --vllm.disable_custom_all_reduce \

@@ -7,14 +7,14 @@
 | Flag | Default | Description |
 |---|---|---|
 | `--fsdp.tp_size` | `1` | Tensor parallel size |
-| `--fsdp.cp_size` | `1` | Context parallel size (replaces ring-attn) |
+| `--fsdp.cp_size` | `1` | Context parallel size |
 | `--fsdp.ep_size` | `1` | Expert parallel size (MoE) |
 | `--fsdp.pp_size` | `1` | Pipeline parallel size |
 | `--fsdp.sequence_parallel` | `False` | Opt into sequence parallelism within the TP region. Off by default (matches AutoModel's omni / Qwen3.5-MoE recipes). |
 | `--fsdp.offload` | `"none"` | CPU-offload level — a nested progression, not orthogonal toggles (FSDP param offload inherently offloads the optimizer too). 'none': everything on GPU. 'optimizer': run the AdamW step on CPU so the fp32 master + Adam moments never occupy GPU during the step (shrinks the optimizer-step peak, the binding one at long context); params stay on GPU for the forward, so it's safe on Qwen3.6 MoE; AdamW only; numerically equivalent to a GPU step. 'full': FSDP2 CPUOffloadPolicy also streams the \*params\* to CPU (maximal saving, but breaks Qwen3.6 MoE and slows the forward). |
 | `--fsdp.param_dtype` | `"bf16"` | Model data type Choices: `bf16`, `fp16`. |
 | `--fsdp.attn_implementation` | `"flash_attention_2"` | Attention implementation (e.g., sdpa, eager, flex, te, flash_attention_2) |
-| `--fsdp.packing_samples` | `False` |  |
+| `--fsdp.packing_samples` | `False` | Pack the samples of a micro-batch into one sequence of real tokens instead of padding them (text-only; needs --fsdp.attn_implementation te, flash_attention_2 or tilelang). |
 
 ## `--actor.*`
 
@@ -39,13 +39,13 @@
 | `--actor.gradient_checkpoint` | `"full"` | Activation-checkpointing mode (string): 'full' = full-block AC (AutoModel recipe default), 'selective' = TorchTitan per-op AC, 'none'/'off'/'' = disable. |
 | `--actor.aux_loss_coef` | `0` | MoE balancing loss |
 | `--actor.freezing_steps` | `0` | Critic warmup: freeze the actor's policy update for the first N optimizer steps so the value model fits the initial rollouts before its early, high-variance advantages move the policy. The critic keeps training while frozen. 0 disables; only applies with --algo.advantage.estimator gae. |
-| `--actor.freeze_visual_encoder` | `False` | Freeze vision encoder weights (only train language model). Reduces memory and weight sync overhead. |
+| `--actor.freeze_visual_encoder` | `False` | Freeze vision encoder weights (only train language model). Reduces the trainer's memory; the weight sync still sends them. |
 | `--actor.freeze_moe_router` | `False` | Freeze the MoE router/gate weights so routing is held fixed during training, which stabilizes MoE training and keeps the vLLM-vs-actor routing identical. |
 | `--actor.freeze_ngram_embedding` | `False` | Freeze the n-gram embedding table of a model that has one (Qwen4-35B-A3B: 20.5B of its 56B parameters), in the actor and the critic. It is not trained and not synced to vLLM, which keeps the checkpoint's table. |
 | `--actor.lora_dim` | `0` | LoRA rank; 0 disables LoRA. |
 | `--actor.lora_alpha` | `32` | LoRA alpha; scale = alpha / dim. |
 | `--actor.lora_target_modules` |  | Wildcard patterns matched against FULL module names (AutoModel ModuleMatcher), e.g. '\*.q_proj' '\*.v_proj' — bare leaf names like 'q_proj' match nothing. Default: all linear layers (match_all_linear). On MoE models, name targets explicitly to keep the router gate out of the patch set. |
-| `--actor.eps_clip_low_high` |  | policy clip low and high |
+| `--actor.eps_clip_low_high` | `(0.2, 0.2)` | Policy clip LOW HIGH. ppo and gspo clamp the ratio to [1 - LOW, 1 + HIGH]; cispo ignores LOW and reads HIGH as the absolute ratio ceiling (e.g. 1.2). |
 | `--actor.dual_clip` |  | Dual-clip policy objective |
 | `--actor.loss_mode` | `"ppo"` | Policy-gradient surrogate: ppo (clipped min(surr1,surr2), optionally --actor.dual_clip) or cispo (https://arxiv.org/abs/2506.13585 — clips only the upper side of the IS ratio, stop-gradient through that weight, gradient flows through log-probs only; pass --actor.eps_clip_low_high's high value as the absolute ratio ceiling, e.g. 1.2, not a +offset; --actor.dual_clip is rejected in this mode) or gspo (https://arxiv.org/abs/2507.18071 — clips ONE ratio per sequence, its geometric mean, so a single outlier token cannot clip the whole update; aggregated with molt's global token-mean denominator, not the paper's per-sequence 1/\|y\|; --actor.dual_clip is rejected). |
 | `--actor.entropy_coef` |  | Entropy coefficient. Any nonzero value enables entropy computation and logs entropy_loss; positive values encourage higher entropy. 0 or unset skips entropy computation. |
@@ -95,7 +95,7 @@
 |---|---|---|
 | `--critic.model_name_or_path` |  | Critic init checkpoint (a reward model or the policy). Defaults to the actor checkpoint. |
 | `--critic.value_clip` | `0.2` | PPO value-clip range for the value loss. |
-| `--critic.freeze_moe_router` | `False` | Freeze the critic's MoE router/gate weights, independently of --actor.freeze_moe_router (also inherited when the actor's flag is set). |
+| `--critic.freeze_moe_router` | `False` | Freeze the critic's MoE router/gate weights. They are frozen as well whenever --actor.freeze_moe_router is set; this flag freezes the critic's alone. |
 | `--critic.max_epochs` |  | Optimization epochs the critic runs per RL step; defaults to --train.max_epochs. Set higher to fit the value function harder each step (a PPO critic often wants more passes). |
 | `--critic.optim` | `"adam"` |  Choices: `adam`, `muon`. |
 | `--critic.muon.lr` | `0.02` | LR for the Muon 2D-weight group |
@@ -140,14 +140,14 @@
 | `--algo.advantage.lam` | `1.0` | GAE lambda (PPO only). 1.0 = Monte-Carlo return minus the value baseline. `length_adaptive` (VAPO, https://arxiv.org/abs/2504.05118): each sample's lambda is max(0, 1 - 1/(alpha \* H)), H its generated tokens, and the value target uses lambda 1 (decoupled GAE). |
 | `--algo.advantage.length_adaptive_alpha` | `0.5` | alpha of `--algo.advantage.lam length_adaptive`. The outcome reward keeps about exp(-1/alpha) of the weight at the first token whatever the length (0.1: 5e-5, 0.5: 0.14, 1.5: 0.51). |
 | `--algo.advantage.no_whiten` | `False` | skip cross-batch advantage whitening — use raw returns (no mean-center, no std). Affects the whitening estimators (reinforce / reinforce_baseline / gae); for a no-std GRPO use --algo.advantage.estimator dr_grpo. Useful in single-rollout / async where the batch mean/std couple samples and are a noisy moving target. |
-| `--algo.advantage.is_correction_level` | `"off"` | Granularity of the gated statistic: off (correction disabled), token (each token), seq (ratio: product = exp(sum), unbiased/high-variance; binary_kl/tv: per-sequence mean), geo (per-seq geometric mean ratio = exp(mean), balanced). seq/geo are rejection filters and require --is_correction_mode mask. |
-| `--algo.advantage.is_correction_gating` | `"ratio"` | Statistic the IS-correction gate reads: ratio (the importance weight itself, TIS) or the sampled-token binary_kl / tv divergence between rollout and train policy (a trust region; FlashREINFORCE = binary_kl at level seq, the per-sequence mean). Divergences only mask, with --is_correction_threshold delta. |
+| `--algo.advantage.is_correction_level` | `"off"` | Granularity of the gated statistic: off (correction disabled), token (each token), seq (ratio: product = exp(sum), unbiased/high-variance; binary_kl/tv: per-sequence mean), geo (per-seq geometric mean ratio = exp(mean), balanced). seq/geo are rejection filters and require --algo.advantage.is_correction_mode mask. |
+| `--algo.advantage.is_correction_gating` | `"ratio"` | Statistic the IS-correction gate reads: ratio (the importance weight itself, TIS) or the sampled-token binary_kl / tv divergence between rollout and train policy (a trust region; FlashREINFORCE = binary_kl at level seq, the per-sequence mean). Divergences only mask, with --algo.advantage.is_correction_threshold delta. |
 | `--algo.advantage.is_correction_mode` | `"mask"` | Bound treatment (token level only for clip/trunc): mask (drop out-of-band units, zero gradient), clip (clamp the weight into [low, high]), trunc (clamp only the upper tail). |
 | `--algo.advantage.score_centering_top_k` | `0` | Score centering (https://arxiv.org/abs/2609.20807): record the rollout sampler's top-k log-probs per generated token and subtract its expected score from the policy loss, so vLLM/trainer drift cancels without an importance ratio. 0 = off; the paper uses 128 and reports 32 within noise at a quarter of the payload. Needs one update per batch (--train.max_epochs 1), --rollout.top_p 1.0 and fsdp tp_size 1; composes with is_correction_level token (mode trunc/clip/mask = the paper's TIS/MIS variants). |
 | `--algo.advantage.is_correction_threshold` | `[0.5, 5.0]` | Bounds on the gated statistic: LOW HIGH is the [low, high] band on the off-policy IS ratio pi_train/pi_rollout; a single HIGH is an upper bound only (no lower bound, e.g. a trust-region delta). |
-| `--algo.kl.use_loss` | `False` | whether to use KL loss from GRPO |
+| `--algo.kl.use_loss` | `False` | Add the KL term to the loss, as GRPO does. Off: reinforce, gae and on_policy_distill subtract coef \* KL from the per-token reward instead, and the other estimators have no KL term. |
 | `--algo.kl.estimator` | `"k1"` | In GRPO, k3 is utilized as the loss function, while k2, when used as the loss, is nearly equivalent to k1. The KL runs from the distribution that sampled the tokens to the other one: the policy with --algo.kl.ref model, the rollout policy with --algo.kl.ref rollout (k3 takes the matching form). |
-| `--algo.kl.ref` |  | What the KL term compares the policy to. rollout (default): the policy that generated the samples, read from the log-probs vLLM returns with them -- no reference workers, so no extra memory; the trainer-generator KL of https://huggingface.co/blog/NormalUhr/sfc-kl (pair with --algo.kl.use_loss --algo.kl.estimator k3). model: a frozen reference model on its own GPUs (--ref.\*); on_policy_distill always uses it (the teacher). |
+| `--algo.kl.ref` | `"rollout"` | What the KL term compares the policy to. rollout (default): the policy that generated the samples, read from the log-probs vLLM returns with them -- no reference workers, so no extra memory; the trainer-generator KL of https://huggingface.co/blog/NormalUhr/sfc-kl (pair with --algo.kl.use_loss --algo.kl.estimator k3). model: a frozen reference model on its own GPUs (--ref.\*); on_policy_distill always uses it (the teacher). |
 | `--algo.kl.init_coef` |  | KL coefficient. Defaults to 0 (no KL term, no reference workers); on_policy_distill defaults to 1.0. |
 | `--algo.kl.target` |  | Target KL for adaptive control. Set to a positive value to adjust the KL coefficient so measured KL moves toward this target; leave unset to keep the coefficient fixed at --algo.kl.init_coef. |
 | `--algo.kl.horizon` | `10000` | Adaptive-KL horizon in rollout samples; larger values produce slower coefficient updates. Used only when --algo.kl.target is set. |
@@ -175,7 +175,7 @@
 | `--train.num_episodes` | `1` |  |
 | `--train.seed` | `42` |  |
 | `--train.full_determinism_enable` | `False` | Enable reproducible behavior during distributed training |
-| `--train.dynamic_batch_enable` | `False` | Group packed samples by token budget; reuses the loaded model's packed forward path. |
+| `--train.dynamic_batch_enable` | `False` | Size the micro-batches by a token budget (--train.max_tokens_per_gpu) instead of --train.micro_batch_size samples. Requires --fsdp.packing_samples. |
 | `--train.force_on_policy` | `False` | Force true on-policy updates: accumulate gradients over the ENTIRE flattened rollout batch and run a single optimizer step at the final microbatch, instead of splitting the rollout into several train.batch_size / grad-accum windows. Needed for multi-turn flatten, where the per-rollout sample count is variable and a fixed train.batch_size would make every step after the first off-policy and drop the trailing samples. Requires --train.max_epochs 1. |
 | `--train.colocate_fsdp_models` | `False` | Colocate the FSDP models (actor, reference, critic) on the actor's GPUs (they time-slice the same GPUs). |
 | `--train.colocate_all_models` | `False` | Run every model on the actor's GPUs: the FSDP models, as --train.colocate_fsdp_models does, and the vLLM engines. Rollout and training take turns on the GPUs, and whoever is not working leaves them: the engines sleep through a training step, the FSDP models wait in CPU memory through a rollout. A run needs half the GPUs; it gives up the generate/train overlap and moves the models every step. --vllm.num_engines defaults to as many engines of --vllm.tensor_parallel_size GPUs as the actor's GPUs hold. Requests in flight are kept across a training step under --train.partial_rollout_enable; without it the run is synchronous (--train.force_sync_mode). |
@@ -195,21 +195,21 @@
 | `--vllm.tensor_parallel_size` | `1` | tensor parallel size of vLLM Engine for multi-GPU inference |
 | `--vllm.pipeline_parallel_size` | `1` | pipeline parallel size per vLLM engine. For a giant MoE that overflows a node, set TP to the node GPU count and PP to the node span (TP\*PP GPUs/engine, ray executor): PP hands off between stages point-to-point across nodes instead of a cross-node TP all-reduce every layer. |
 | `--vllm.data_parallel_size` | `1` | data parallel size per vLLM engine (mp DP backend, single node). vLLM has no standalone expert-parallel size: EP = TP \* DP, so raise DP to decouple EP from TP (DeepSeek-V3-style TP8+DP4 attention -\> EP32 experts). An engine spans TP\*DP GPUs; requires --vllm.enable_expert_parallel and the mp executor, and excludes --vllm.pipeline_parallel_size \> 1. |
-| `--vllm.sync_backend` | `"nccl"` | trainer -\> vLLM weight sync backend |
+| `--vllm.sync_backend` | `"nccl"` | No effect: the trainer -\> vLLM weight sync backend follows --train.colocate_all_models (CUDA IPC when colocated, NCCL otherwise). Kept so existing command lines parse. |
 | `--vllm.reload_mode` | `"layerwise"` | How vLLM reloads weights on a sync (its VLLM_RELOAD_MODE). layerwise: a weight the trainer does not send (a module it never builds) keeps its checkpoint value. auto: direct reload where vLLM supports it, faster, but every sync must carry every weight the engine loaded, or it fails. direct: as auto, and fail instead of falling back to layerwise where direct reload is not supported. |
 | `--vllm.enforce_eager` | `False` | Disable CUDA graph in vLLM |
 | `--vllm.router_policy` | `"cache_aware"` | vllm-router policy (default cache_aware: token-prefix affinity keeps a rollout's turns on one engine and falls back to the shortest queue when engines are imbalanced; consistent_hash \| round_robin \| power_of_two \| random) |
-| `--vllm.router_balance_abs` | `10` | cache_aware keeps a rollout's turns on one engine until (max_in_flight - min_in_flight) exceeds this AND max \> --vllm.router_balance_rel \* min. The router's own 64 is sized for a serving fleet and is unreachable when one batch puts rollout.generate_batch_size requests in flight; vime runs this workload at 10. |
-| `--vllm.router_balance_rel` | `1.2` | The ratio half of the cache_aware load-balance trigger (router default 1.5; vime 1.2). |
+| `--vllm.router_balance_abs` | `10` | cache_aware keeps a rollout's turns on one engine until (max_in_flight - min_in_flight) exceeds this AND max \> --vllm.router_balance_rel \* min. The router's own 64 is sized for a serving fleet and is unreachable when one batch puts --rollout.vllm_generate_batch_size prompts in flight. |
+| `--vllm.router_balance_rel` | `1.2` | The ratio half of the cache_aware load-balance trigger (the router's own default is 1.5). |
 | `--vllm.mtp_num_speculative_tokens` | `0` | MTP speculative-decoding tokens for rollout (0=off). \>0 enables multi-token prediction in vLLM; the draft is auto-detected from the checkpoint's MTP head (Qwen3.6-MoE). Lossless (target verifies every token). 1 is a good default. |
 | `--vllm.dtype` | `"bfloat16"` | vLLM inference dtype |
-| `--vllm.gpu_memory_utilization` |  | vLLM gpu_memory_utilization: the engines' share of each GPU. Defaults to 0.95, and to 0.9 under --train.colocate_all_models, where the FSDP models' processes keep their CUDA and NCCL state on the GPU while the engines generate. |
+| `--vllm.gpu_memory_utilization` |  | vLLM gpu_memory_utilization: the engines' share of each GPU. Defaults to 0.95, and to 0.85 under --train.colocate_all_models, where the FSDP models' processes keep their CUDA and NCCL state on the GPU while the engines generate. |
 | `--vllm.mm_encoder_attn_backend` |  | Optional vLLM vision encoder attention backend, e.g. TORCH_SDPA. |
 | `--vllm.gdn_prefill_backend` |  | Optional vLLM GDN prefill backend for Qwen3-style linear attention layers. Choices: `flashinfer`, `triton`. |
 | `--vllm.attention_backend` |  | Optional vLLM attention backend (FLASH_ATTN/FLASHINFER/TRITON_ATTN/FLEX_ATTENTION). Pass TRITON_ATTN to bypass AOT-compiled FA2/FlashInfer kernels on older drivers. |
 | `--vllm.moe_backend` |  | Optional vLLM fused-MoE kernel backend (triton, flashinfer_trtllm, flashinfer_cutlass; default: vLLM's choice, FlashInfer TRT-LLM for bf16 MoE on Blackwell). |
 | `--vllm.block_size` |  | vLLM KV cache block size (tokens). MiniMax-M3 MSA sparse attention requires 128; vLLM's default (16) raises 'No common block size' across M3's dense+sparse layers. |
-| `--vllm.mamba_ssm_cache_dtype` |  | vLLM Mamba SSM state-cache dtype. Force 'float32' for hybrid Mamba2 models (NemotronH/omni3): vLLM defaults NemotronH to float16, so the recurrent SSM scan accumulates error over the rollout and rollout log-probs drift from the fp32 training recompute (inflates vllm_kl / seq-mask-TIS filtering). Matches opd-rl/nemo-rl. Choices: `auto`, `float32`, `float16`. |
+| `--vllm.mamba_ssm_cache_dtype` |  | vLLM Mamba SSM state-cache dtype. Force 'float32' for hybrid Mamba2 models (NemotronH/omni3): vLLM defaults NemotronH to float16, so the recurrent SSM scan accumulates error over the rollout and rollout log-probs drift from the fp32 training recompute (inflates vllm_kl / seq-mask-TIS filtering). Choices: `auto`, `float32`, `float16`. |
 | `--vllm.distributed_executor_backend` |  | Optional vLLM distributed executor backend override. Choices: `ray`, `mp`, `uni`. |
 | `--vllm.enable_expert_parallel` | `False` | Enable vLLM TP+EP hybrid: experts EP-sharded across the TP ranks (Qwen3.5/3.6 MoE). |
 | `--vllm.disable_custom_all_reduce` | `False` | Disable vLLM's custom all-reduce kernel and fall back to NCCL. Useful when custom all-reduce fails because GPU P2P or CUDA IPC is unavailable or incompatible. |
@@ -223,9 +223,9 @@
 
 | Flag | Default | Description |
 |---|---|---|
-| `--rollout.batch_size` | `1024` | Batch size for make experience |
-| `--rollout.num_runners` | `2` | Router path: number of runner-pool actors (rollouts + in-process reward grading). Rollouts are dispatched one per call, so up to vllm_generate_batch_size \* n_samples_per_prompt runners stay busy. |
-| `--rollout.vllm_generate_batch_size` |  | Batch size for vLLM generating samples |
+| `--rollout.batch_size` | `1024` | Prompts per rollout batch: a training step takes this many finished prompt groups, each with its --rollout.n_samples_per_prompt rollouts. |
+| `--rollout.num_runners` | `2` | Number of runner-pool actors (rollouts + in-process reward grading). Rollouts are dispatched one per call, so up to vllm_generate_batch_size \* n_samples_per_prompt runners stay busy. |
+| `--rollout.vllm_generate_batch_size` |  | Prompts kept in flight at once; defaults to --rollout.batch_size. A larger value turns on --train.partial_rollout_enable: the surplus stays in flight across the weight sync. |
 | `--rollout.micro_batch_size` | `1` |  |
 | `--rollout.max_new_tokens` |  | Max tokens to generate per sample. If None, dynamically computed as max_len - prompt_len per sample. |
 | `--rollout.max_tokens_per_gpu` |  |  |
@@ -252,5 +252,5 @@
 
 | Flag | Default | Description |
 |---|---|---|
-| `--local_rank` | `-1` | local_rank from torchrun |
+| `--local_rank` | `-1` | Leave at -1: each Ray worker selects its own GPU. Any other value is the CUDA device every FSDP worker selects. |
 | `--use_ms` | `False` | Resolve models from ModelScope hub. |

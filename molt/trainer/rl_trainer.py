@@ -18,7 +18,7 @@ import copy
 import os
 import statistics
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from typing import Dict, Tuple
 
 import ray
@@ -56,8 +56,8 @@ def prepare_datasets(strategy, tokenizer):
     from molt.agents.base import load_agent_runner
 
     prerender = True
-    if getattr(args.train, "agent_path", None):
-        prerender = getattr(load_agent_runner(args.train.agent_path), "PRERENDER_PROMPT", True)
+    if args.train.agent_path:
+        prerender = load_agent_runner(args.train.agent_path).PRERENDER_PROMPT
     if not prerender and not args.data.apply_chat_template:
         raise ValueError(
             "Chat agents consume the same chat-format dataset as step agents: pass "
@@ -66,16 +66,15 @@ def prepare_datasets(strategy, tokenizer):
         )
 
     # Create eval dataset if eval data exists
-    if getattr(args.eval, "dataset", None):
+    if args.eval.dataset:
         eval_data = blending_datasets(
             args.eval.dataset,
             None,  # No probability sampling for eval datasets
             strategy,
             dataset_split=args.eval.split,
         )
-        # Eval uses the FULL eval set (no subsampling). --data.max_samples is the
-        # TRAIN subsample knob; applying it here silently truncated eval too, so a
-        # small --data.max_samples debug run distorted pass@k. Keep them decoupled.
+        # Eval uses the full eval set: --data.max_samples subsamples the training set only, so a
+        # small debug value does not distort pass@k.
         eval_dataset = PromptDataset(eval_data, tokenizer, strategy, prerender=prerender)
         eval_dataloader = strategy.setup_dataloader(
             eval_dataset,
@@ -136,8 +135,7 @@ def _collect_rollout_rewards(rollout_samples):
     those rows carries the same terminal reward, so averaging the rows weights each trajectory by
     its length. The weighting is not neutral: a failing episode runs to the step cap while a
     successful one stops as soon as it is done, so the rows that dominate the mean are the
-    zero-reward ones. On an OSWorld run this read 0.28 where the same checkpoint scored 0.4487 on
-    the same tasks through the eval path, which groups before averaging.
+    zero-reward ones. The eval path groups before averaging in the same way.
 
     Returns (one reward per rollout, one mean reward per prompt group).
     """
@@ -184,25 +182,17 @@ def compute_eval_metrics(eval_dataloader, samples_list, n_samples_per_prompt):
                 prompt = texts[-1] if texts else str(prompt)
             prompt_to_datasource[prompt] = datasource
 
-    # Each Experience here is a single rollout sample (B=1). Group the per-sample
-    # scalars by the rollout group_id (one uuid per prompt group, i.e.
-    # per eval prompt instance), NOT by the prompt STRING: two distinct eval rows
-    # that render to the same string (same question across blended eval sets, dup
-    # rows, or short templated prompts) would otherwise merge into one pass@k
-    # group and distort pass1/count/eval_num_samples. Fall back to the prompt
-    # string only when group ids are absent. Datasource is still resolved via the
-    # prompt string (a benign attribution choice for genuine duplicates).
-    grouped: Dict[str, Dict[str, list]] = {}
-    group_order = []
-    group_prompt: Dict[str, str] = {}
+    # Each sample is one rollout (B=1). Group by group_id, not by the prompt string: two eval rows
+    # that render to the same string (a question in two blended sets, duplicate rows) would merge
+    # into one pass@k group. The datasource is still looked up by the prompt string, which is
+    # harmless for true duplicates.
+    grouped: Dict[str, dict] = {}
     seen_episodes = set()
     for s in samples_list:
         prompt = s.prompts[0]
         key = s.group_ids[0] if getattr(s, "group_ids", None) else prompt
         if key not in grouped:
-            grouped[key] = {"rewards": [], "lengths": [], "truncated": []}
-            group_order.append(key)
-            group_prompt[key] = prompt
+            grouped[key] = {"prompt": prompt, "rewards": [], "lengths": [], "truncated": []}
         # Multi-turn flatten emits one sample per trajectory segment, each repeating the
         # episode-level reward — count each episode (rollout_id) once, or pass@k becomes
         # turn-weighted and long failing episodes dominate. Lengths/truncated stay
@@ -215,23 +205,14 @@ def compute_eval_metrics(eval_dataloader, samples_list, n_samples_per_prompt):
         grouped[key]["truncated"].append(_first_scalar(s.truncated))
 
     metrics = {}
-    for key in group_order:
-        g = grouped[key]
-        prompt = group_prompt[key]
+    for g in grouped.values():
         rewards = [r for r in g["rewards"] if r is not None]
         if not rewards:
             continue
-        ds = prompt_to_datasource.get(prompt, "unknown")
+        ds = prompt_to_datasource.get(g["prompt"], "unknown")
         if ds not in metrics:
-            metrics[ds] = {
-                f"pass{n_samples_per_prompt}": 0.0,
-                "pass1": 0.0,
-                "count": 0,
-                "lengths": [],
-                "truncated": [],
-            }
-        if n_samples_per_prompt > 1:
-            metrics[ds][f"pass{n_samples_per_prompt}"] += max(rewards)
+            metrics[ds] = {"pass_k": 0.0, "pass1": 0.0, "count": 0, "lengths": [], "truncated": []}
+        metrics[ds]["pass_k"] += max(rewards)
         metrics[ds]["pass1"] += sum(rewards) / len(rewards)
         metrics[ds]["count"] += 1
         metrics[ds]["lengths"].extend(x for x in g["lengths"] if x is not None)
@@ -241,7 +222,8 @@ def compute_eval_metrics(eval_dataloader, samples_list, n_samples_per_prompt):
     total_lengths = []
     total_truncated = []
     for ds, m in metrics.items():
-        logs[f"eval_{ds}_pass{n_samples_per_prompt}"] = m[f"pass{n_samples_per_prompt}"] / m["count"]
+        if n_samples_per_prompt > 1:  # with one sample per prompt, pass@k is pass@1
+            logs[f"eval_{ds}_pass{n_samples_per_prompt}"] = m["pass_k"] / m["count"]
         logs[f"eval_{ds}_pass1"] = m["pass1"] / m["count"]
         if m["lengths"]:
             logs[f"eval_{ds}_response_length_mean"] = sum(m["lengths"]) / len(m["lengths"])
@@ -260,7 +242,11 @@ def compute_eval_metrics(eval_dataloader, samples_list, n_samples_per_prompt):
 
 
 class BaseRLTrainer:
-    """Training-side base class for policy RL (trains the critic too when one is given)."""
+    """One RL training step and its checkpoints (the critic trains too when one is given).
+
+    TrainingActor is the only subclass: it adds the queue loop (``fit``) and wraps ``train_step``,
+    ``_save_checkpoint`` and ``broadcast_to_vllm`` in its pause of the vLLM engines.
+    """
 
     def __init__(
         self,
@@ -309,10 +295,12 @@ class BaseRLTrainer:
 
         # Best eval metric tracking
         self.best_eval_metric_value = float("-inf")
-        self.best_eval_metric_key = getattr(self.args.ckpt, "best_metric_key", "") or ""
+        self.best_eval_metric_key = self.args.ckpt.best_metric_key
         self._latest_eval_metric_value = None
 
-    def restore_best_metric_tracker(self, checkpoint_states) -> None:
+    def restore_checkpoint_states(self, checkpoint_states) -> None:
+        """Restore what this trainer saved with a checkpoint: the best-metric tracker and the
+        adaptive KL coefficient (a fixed coefficient comes from the command line)."""
         if not checkpoint_states:
             return
 
@@ -324,26 +312,21 @@ class BaseRLTrainer:
         if checkpoint_metric_value is not None:
             self.best_eval_metric_value = checkpoint_metric_value
             self._latest_eval_metric_value = checkpoint_metric_value
+        if self.args.algo.kl.target and "kl_coef" in checkpoint_states:
+            self.kl_ctl.value = checkpoint_states["kl_coef"]
 
     def fit(self, global_step: int = 0) -> None:
         raise NotImplementedError("fit method is not implemented")
 
     def train_step(self, rollout_samples, global_step: int) -> Tuple[Dict, int]:
-        # `rollout_samples` are lazy Experiences: each sample's heavy tensors (images / token ids /
-        # rollout routing) sit in shared memory (the producing runner's object store) behind a handle.
-        # The flow below is the ordinary single-controller RL step — balance, make experience, compute
-        # advantages, push, optimize — and only the ranks that consume a sample fetch its heavy tensors
-        # (Experience.reload()). So the controller works with light handles and a full image batch
-        # never concentrates on one node; the transfer is transparent (Ray resolves each handle where
-        # it is used).
+        # One RL step: balance, make experience, compute advantages, push, optimize. The samples are
+        # lazy (see Experience.heavy_ref): the controller works on their light fields.
         t0 = time.time()
         experiences = balance_experiences(rollout_samples, self.args)
         experiences = self.experience_maker.build_experiences(experiences)
         make_experience_time = time.time() - t0
 
-        # Peek at the first sample's token ids for a sanity log. If it is still lazy, fetch its heavy
-        # blob from shared memory and read sequences out — leaving heavy_ref set so the sample still
-        # ships cheaply to its rank below; otherwise read the local tensor directly.
+        # Log the first sample's text. A lazy sample is read through its ref and stays lazy.
         first = experiences[0]
         first_seq = ray.get(first.heavy_ref)["sequences"] if first.heavy_ref is not None else first.sequences
         sample0 = [
@@ -387,9 +370,7 @@ class BaseRLTrainer:
             "rollout/num_samples": float(num_turn_rows),
         }
         # Push the experiences to the actor shards (and the critic, which trains on the same batch
-        # with values + returns) before optimization. Each rank fetches its samples' heavy tensors
-        # from the producing runner via reload() — the images reach the rank straight from the
-        # runner, never through the controller.
+        # with values + returns) before optimization.
         refs = self.actor_model_group.async_run_method_batch(method_name="append", experience=experiences)
         if self.critic_model_group is not None:
             refs += self.critic_model_group.async_run_method_batch(method_name="append", experience=experiences)
@@ -426,11 +407,9 @@ class BaseRLTrainer:
         if "kl" in status:
             self.kl_ctl.update(status["kl"], self.args.rollout.batch_size * self.args.rollout.n_samples_per_prompt)
 
-        # Per-phase timing breakdown. timing/broadcast is the TOTAL; it splits into
-        # broadcast_lock_wait (trainer blocked on the vllm_lock held by the overlapping
-        # rollout generation — overlaps wall-clock, NOT a transfer cost) and
-        # broadcast_transfer (the actual NCCL weight sync). Keep all three so the
-        # total stays comparable while the lock-wait is no longer mistaken for transfer.
+        # Per-phase timing. timing/broadcast is the total of broadcast_lock_wait (the trainer waiting
+        # for vllm_lock while a rollout batch is generated: wall-clock overlap, not a transfer cost)
+        # and broadcast_transfer (the weight sync itself).
         status["timing/make_experience"] = make_experience_time
         status["timing/policy_train"] = policy_train_time
         status["timing/broadcast"] = broadcast_time
@@ -455,8 +434,8 @@ class BaseRLTrainer:
         status: dict = {}
         for result in ray.get(refs):
             status.update(result)
-        # Fail loudly when the vLLM-IS filter dropped every sequence: the policy
-        # gradient is exactly zero and the run silently optimizes nothing. The
+        # Warn when the vLLM-IS filter dropped (nearly) every sequence: the policy
+        # gradient is then zero and the run silently optimizes nothing. The
         # usual cause is rollout-vs-train forward mismatch, for MoE models most
         # often unreplayed expert routing — enable --train.routing_replay.
         if status.get("is_filter_ratio", 0.0) >= 0.999:
@@ -527,24 +506,24 @@ class BaseRLTrainer:
 
     def save_logs_and_checkpoints(self, global_step: int, logs_dict=None, client_states=None) -> None:
         logs_dict = logs_dict or {}
+        client_states = client_states or {}
         if global_step % self.args.logger.logging_steps == 0:
             if self.wandb_logger:
                 self.wandb_logger.log_train(global_step, logs_dict)
             if self.tensorboard_logger:
                 self.tensorboard_logger.log_train(global_step, logs_dict)
 
-        # save ckpt
-        client_states = client_states or {}
+        # With checkpoints off (--ckpt.save_steps -1) save_steps is inf, see RLTrainer.__init__.
         if global_step % self.args.ckpt.save_steps == 0:
             tag = f"global_step{global_step}"
-            # Persist best-metric tracker on every rolling save so chain
-            # successors can `restore_best_metric_tracker` from the latest
-            # rolling DCP — not just from the `best_*` ckpt (which gets
-            # rotated out by max_num cleanup).
+            # A resume loads the latest of these checkpoints, not the `best_*` one, so each carries
+            # what restore_checkpoint_states reads: the best-metric tracker, the adaptive KL coefficient.
             client_states["best_eval_metric_key"] = self.best_eval_metric_key
             client_states["best_eval_metric_value"] = self.best_eval_metric_value
+            if self.args.algo.kl.target:
+                client_states["kl_coef"] = self.kl_ctl.value
             metric_value = self._latest_eval_metric_value
-            metric_key = client_states.get("checkpoint_metric_key") or self.best_eval_metric_key or None
+            metric_key = self.best_eval_metric_key or None
             self._save_checkpoint(tag, client_states, metric_value, metric_key)
 
     def _save_checkpoint(self, tag, client_states, metric_value, metric_key) -> None:
@@ -618,11 +597,10 @@ class GenerateSamplesActor:
         self.prompts_dataloader, self.eval_dataloader, self.max_steps = prepare_datasets(strategy, tokenizer)
         self.generate_kwargs = generate_kwargs
 
-        # Rollout runs on a list of runner actors -> the shared vllm-router (generation),
-        # grading in-process. Weight sync goes straight to the engines (bypasses the router).
+        # The runners generate through the shared vllm-router and grade in-process.
         from molt.trainer.rollout.router import AgentRunnerActor
 
-        num_runners = max(1, getattr(strategy.args.rollout, "num_runners", 2))
+        num_runners = max(1, strategy.args.rollout.num_runners)
         # SPREAD the runners: Ray's default PACK lands every runner (and its desktop-env VM) on the
         # first node with free CPUs, and that node's port range then runs out.
         agent_runners = [
@@ -643,19 +621,9 @@ class GenerateSamplesActor:
         )
 
         self.vllm_lock = vllm_lock
-        self._partial_rollout = getattr(strategy.args.train, "partial_rollout_enable", False)
+        self._partial_rollout = strategy.args.train.partial_rollout_enable
         self.rollout_queue = rollout_queue
         self.rollout_slots = rollout_slots
-        self._last_eval_step = -1
-        # Eval fires once global_step crosses this threshold, then it advances by
-        # eval_steps. Using `>=` (catch-up) instead of `% eval_steps == 0` is
-        # robust to the async slot's global_step jumping past an exact multiple,
-        # which silently skipped whole eval points (e.g. eval@20 never ran).
-        self._next_eval_step = strategy.args.eval.steps
-        # Optional baseline eval at global_step 0 (pre-RL model). Fresh runs only:
-        # resume starts at a saved global_step > 0, so this never adds a redundant
-        # eval on resume.
-        self._eval_at_start = getattr(strategy.args.eval, "eval_at_start", False)
 
     def get_max_steps(self):
         return self.max_steps
@@ -665,26 +633,18 @@ class GenerateSamplesActor:
         self.samples_generator.load_state_dict(rollout_generator_state_dict)
 
     def fit(self, episode: int, total_consumed_prompts: int) -> None:
-        eval_steps = self.args.eval.steps
-        # eval_at_start must fire only on a genuinely FRESH run. The
-        # GenerateSamplesActor transiently reads global_step 0 at startup even on
-        # resume (the restored step propagates through rollout_slots a beat later),
-        # so gating on global_step alone would also eval@0 on resume. The
-        # consumed-prompt counter is 0 only on a fresh start (>0 once a checkpoint
-        # is loaded), so it's the reliable fresh-run signal.
+        # Eval cadence. An eval fires once the global_step a slot carries reaches next_eval_step, which
+        # then moves to the next multiple of eval_steps (`>=`, not `% eval_steps == 0`: the step can jump
+        # past a multiple). Only a fresh run (no prompt consumed yet) may eval at step 0. A resumed run
+        # reads step 0 from its first slots, then the restored step: next_eval_step moves past it once.
+        eval_steps = self.args.eval.steps  # inf with eval off (--eval.steps -1), see RLTrainer.__init__
+        next_eval_step = eval_steps
+        last_eval_step = -1
         fresh_start = total_consumed_prompts == 0
-        # On resume, _next_eval_step was re-init to eval_steps (< the restored
-        # global_step), so the catch-up `global_step >= _next_eval_step` would fire
-        # one off-cadence eval at the resumed step every resubmit. Sync the threshold
-        # past the resume point on the first real step so eval lands only on the
-        # normal eval_steps multiples a continuous run would hit (no per-resume eval).
-        # Fresh runs are already in sync (step-0 baseline + _next_eval_step=eval_steps).
         eval_synced = fresh_start
         for ep in range(episode, self.args.train.num_episodes):
-            # Reshuffle prompts each episode (seed+epoch); without this every
-            # episode replays the identical order. The generator rebuilds its
-            # iterator at the episode boundary, so the new epoch takes effect on
-            # the next iter() — and on resume `ep` matches the saved episode.
+            # A DistributedSampler replays the same order every epoch unless it is told the epoch. The
+            # prompt loader of this actor has none (it shuffles by itself): this serves a loader that does.
             if isinstance(self.prompts_dataloader.sampler, DistributedSampler):
                 self.prompts_dataloader.sampler.set_epoch(ep)
             dataset_length = len(self.prompts_dataloader)
@@ -703,29 +663,25 @@ class GenerateSamplesActor:
                 global_step = self.rollout_slots.get(block=True)
                 vllm_idle_wait = time.time() - _slot_wait_t0
 
-                # Resume sync (once): advance the eval threshold to the next eval_steps
-                # multiple after the restored step, so a resubmit doesn't trigger an
-                # off-cadence eval at the resumed global_step.
+                # Resume: the first slot that carries the restored step.
                 if not eval_synced and global_step > 0 and eval_steps > 0 and eval_steps != float("inf"):
-                    self._next_eval_step = (global_step // eval_steps + 1) * eval_steps
+                    next_eval_step = (global_step // eval_steps + 1) * eval_steps
                     eval_synced = True
 
                 should_eval = (
                     self.eval_dataloader is not None
                     and eval_steps != float("inf")
-                    and global_step != self._last_eval_step
+                    and global_step != last_eval_step
                     and (
-                        global_step >= self._next_eval_step
+                        global_step >= next_eval_step
                         if global_step > 0
-                        # step-0 baseline (fresh run only): measure the pre-RL model
-                        # so later gains are attributable. After it fires, the normal
-                        # cadence resumes (_next_eval_step advances to eval_steps).
-                        else (self._eval_at_start and self._last_eval_step < 0 and fresh_start)
+                        # Step 0: the baseline eval of the model before any update.
+                        else (self.args.eval.eval_at_start and last_eval_step < 0 and fresh_start)
                     )
                 )
                 if should_eval:
-                    self._last_eval_step = global_step
-                    self._next_eval_step = (global_step // eval_steps + 1) * eval_steps
+                    last_eval_step = global_step
+                    next_eval_step = (global_step // eval_steps + 1) * eval_steps
                     logger.info(f"Starting async evaluation at step {global_step}...")
                     with self._generation_lock():
                         eval_metrics = self._run_eval()
@@ -757,9 +713,8 @@ class GenerateSamplesActor:
                     if self.args.train.rollout_dump_dir and rollout_samples:
                         os.makedirs(self.args.train.rollout_dump_dir, exist_ok=True)
                         dump_path = os.path.join(self.args.train.rollout_dump_dir, f"rollout_step{global_step}.pt")
-                        # The samples are lazy Experiences whose tensors live in the runners' object
-                        # stores (heavy_ref); those handles die with this job, so materialize local
-                        # copies first — the dump must replay in another job (and offline).
+                        # The refs of lazy samples (Experience.heavy_ref) die with this job: dump local
+                        # copies, so that the file replays in another job.
                         torch.save([copy.copy(s).reload() for s in rollout_samples], dump_path)
                         logger.info(f"[rollout_dump] wrote {len(rollout_samples)} samples to {dump_path}")
 
@@ -793,7 +748,8 @@ class GenerateSamplesActor:
     @contextmanager
     def _generation_lock(self):
         """Hold vllm_lock while generating (a rollout batch, an eval pass), so that the trainer's
-        pause for a weight sync waits until the batch is done.
+        pause (TrainingActor._rollout_paused: a weight sync or, colocated, a whole training step or
+        a checkpoint save) waits until the batch is done.
 
         Partial rollout does not take the lock. The trainer's pause then lands on the requests in
         flight, which the engines keep and continue afterwards. That goes for eval too: holding the
@@ -858,7 +814,7 @@ class TrainingActor(BaseRLTrainer):
         )
 
         self.vllm_lock = vllm_lock
-        self._prefix_caching_enabled = getattr(strategy.args.vllm, "enable_prefix_caching", False)
+        self._prefix_caching_enabled = strategy.args.vllm.enable_prefix_caching
         # --train.colocate_all_models: the engines and these FSDP models take turns on the same GPUs.
         self._colocated = strategy.args.train.colocate_all_models
         self._fsdp_groups = [g for g in (actor_model_group, reference_model_group, critic_model_group) if g]
@@ -895,14 +851,10 @@ class TrainingActor(BaseRLTrainer):
 
             rollout_samples, client_states, rollout_metrics, generation_time, vllm_idle_wait = payload
 
-            # Batch consumed => free one token to allow generator to produce next batch.
-            # --train.force_sync_mode defers this until AFTER train_step (which updates the
-            # actor and refits vLLM), so the generator waits for the fresh weights before
-            # producing the next batch -> the next rollout is generated with the same
-            # weights the trainer recomputes it under (strictly on-policy). This removes the
-            # 1-step-stale rollout that inflates vllm_kl on routing-sensitive MoE
-            # checkpoints, at the cost of the generate/train overlap. Default off.
-            force_sync = getattr(self.args.train, "force_sync_mode", False)
+            # The batch is consumed: free a slot, so that the sampler produces the next one. Under
+            # --train.force_sync_mode only after the step and its weight sync: the next batch is then
+            # generated with the weights it is trained under.
+            force_sync = self.args.train.force_sync_mode
             if not force_sync:
                 self.rollout_slots.put(global_step, block=True)
 
@@ -910,11 +862,9 @@ class TrainingActor(BaseRLTrainer):
             if force_sync:
                 self.rollout_slots.put(global_step, block=True)
             status["timing/generation"] = generation_time
-            # Async idle accounting (the real "which side is wasted" signal): in the split
-            # actor/vLLM topology these directly attribute the idle the reaper sees.
-            #   vllm_idle_wait  = generator blocked for a train slot  -> vLLM GPUs idle
-            #   actor_idle_wait = trainer blocked for a rollout       -> actor GPUs idle
-            # gen<<train => vllm_idle_wait large (vLLM wasted); long eval => actor_idle_wait large.
+            # Which side sits idle when the engines and the actor have GPUs of their own:
+            #   vllm_idle_wait  = sampler blocked for a slot (training is slower)         -> vLLM GPUs idle
+            #   actor_idle_wait = trainer blocked for a rollout (generation, a long eval) -> actor GPUs idle
             status["timing/vllm_idle_wait"] = vllm_idle_wait
             status["timing/actor_idle_wait"] = actor_idle_wait
             status["timing/step_total"] = time.time() - step_start_time
@@ -938,59 +888,71 @@ class TrainingActor(BaseRLTrainer):
     def train_step(self, rollout_samples, global_step: int) -> Tuple[Dict, int]:
         if not self._colocated:
             return super().train_step(rollout_samples, global_step)
-        # Colocated, the whole step is the FSDP models' turn on the GPUs, not only its weight sync.
-        # The sync is skipped while the actor is frozen, and only a sync lets the engines drop their weights.
-        _t0 = time.time()
-        with self._rollout_paused(resync=global_step >= self.freezing_actor_steps):
-            to_fsdp_time = time.time() - _t0
+        # Colocated, the whole step is one turn of the FSDP models on the GPUs. The step's weight sync
+        # (broadcast_to_vllm below, which the base step calls unless the actor is frozen) joins this
+        # pause instead of taking one of its own.
+        start = time.time()
+        with self._rollout_paused(sync_follows=global_step >= self.freezing_actor_steps) as lock_wait:
+            gpus_to_fsdp = time.time() - start - lock_wait
             status, global_step = super().train_step(rollout_samples, global_step)
-            _t0 = time.time()
-        status["timing/gpus_to_fsdp"], status["timing/gpus_to_vllm"] = to_fsdp_time, time.time() - _t0
+            step_end = time.time()
+        # Leaving the pause handed the GPUs back to the engines.
+        status["timing/gpus_to_fsdp"] = gpus_to_fsdp
+        status["timing/gpus_to_vllm"] = time.time() - step_end
+        status["timing/step_lock_wait"] = lock_wait  # the step's one wait for the lock; its sync waits for none
         return status, global_step
 
     def _save_checkpoint(self, *args) -> None:
+        if not self._colocated:
+            return super()._save_checkpoint(*args)
         # Colocated, a save is a turn of the FSDP models too: it works on the GPUs (an HF export
-        # gathers the full weights there).
-        with self._rollout_paused() if self._colocated else nullcontext():
+        # gathers the full weights there). It runs after the step, which has handed them back.
+        with self._rollout_paused():
             super()._save_checkpoint(*args)
 
     @contextmanager
-    def _rollout_paused(self, resync: bool = False):
-        """Stop generation for the block. New generation calls wait on the lock; requests in flight
-        are kept and recomputed afterwards. Engines on GPUs of their own only pause. Colocated ones
-        hand the GPUs to the FSDP models for the block; ``resync`` says the block ends with a weight
-        sync, so they need not keep their weights. A nested use joins the pause already held.
+    def _rollout_paused(self, sync_follows: bool = False):
+        """Stop generation for the block. Yields the seconds spent waiting for vllm_lock.
+
+        A batch in generation holds the lock (GenerateSamplesActor._generation_lock), so the pause
+        begins once it is done. Under partial rollout generation takes no lock, and the pause lands
+        on requests in flight: the engines keep them and continue them afterwards.
+
+        Engines on GPUs of their own only pause. Colocated ones hand the GPUs to the FSDP models for
+        the block; ``sync_follows`` says the block ends with a weight sync. A nested use joins the
+        pause already held and yields 0.
 
         The lock release sits in finally so a failure inside (NCCL errors do happen mid-run)
         crashes cleanly instead of leaving vllm_lock held, which would silently hang the generator
         and eval (both acquire it).
         """
         if self._rollout_pause_held:
-            yield
+            yield 0.0
             return
-        _t0 = time.time()
+        start = time.time()
         ray.get(self.vllm_lock.acquire.remote())
-        self._broadcast_lock_wait_s = time.time() - _t0
+        lock_wait = time.time() - start
         self._rollout_pause_held = True
         try:
             if self._colocated:
-                # Asleep, engines may drop their weights if a sync rewrites all of them: a frozen
-                # n-gram table is not sent.
-                resync = resync and not self.args.actor.freeze_ngram_embedding
-                offload_vllm_reload_fsdp(self.vllm_engines, self._fsdp_groups, resync)
-                yield
+                # Asleep, the engines can drop their weights when a sync follows that rewrites all of
+                # them. It does not rewrite a frozen n-gram table, and the table cannot be kept by
+                # name like the MTP draft head (create_vllm_engines): vLLM names it per model.
+                drop_engine_weights = sync_follows and not self.args.actor.freeze_ngram_embedding
+                offload_vllm_reload_fsdp(self.vllm_engines, self._fsdp_groups, drop_engine_weights)
+                yield lock_wait
                 offload_fsdp_reload_vllm(self.vllm_engines, self._fsdp_groups)
             else:
                 batch_vllm_engine_call(self.vllm_engines, "pause_generation")
-                yield
+                yield lock_wait
                 batch_vllm_engine_call(self.vllm_engines, "resume_generation")
         finally:
             self._rollout_pause_held = False
             ray.get(self.vllm_lock.release.remote())
 
     def broadcast_to_vllm(self):
-        _t0 = time.time()
-        with self._rollout_paused(resync=True):
+        start = time.time()
+        with self._rollout_paused(sync_follows=True) as lock_wait:
             if self._colocated:
                 # The engines are asleep. Only their weights come back for the sync, which then does
                 # not compete with the KV cache for GPU memory.
@@ -1001,12 +963,22 @@ class TrainingActor(BaseRLTrainer):
             if self._prefix_caching_enabled and not self._colocated:
                 batch_vllm_engine_call(self.vllm_engines, "reset_prefix_cache")
         # Report the lock wait separately from the weight transfer.
-        self._broadcast_transfer_s = time.time() - _t0 - self._broadcast_lock_wait_s
+        self._broadcast_lock_wait_s = lock_wait
+        self._broadcast_transfer_s = time.time() - start - lock_wait
 
 
 @ray.remote
 class RLTrainer:
-    """Async-only RL controller."""
+    """RL controller: runs a sampler (GenerateSamplesActor) and a trainer (TrainingActor) side by side.
+
+    What they share (docs/guide/pages/async-training.md, "How the modes combine", has the flags):
+    - ``rollout_queue``, sampler to trainer: a rollout batch ``(samples, client_states, rollout_metrics,
+      generation_time, vllm_idle_wait)``, an eval result ``("eval", step, metrics)``, or ``"done"``.
+    - ``rollout_slots``, trainer to sampler: one token for each batch the sampler may produce. A token
+      is the trainer's ``global_step``, by which the sampler times its evals.
+    - ``vllm_lock``: held by the sampler while it generates (not under partial rollout), and by the
+      trainer while it pauses the engines.
+    """
 
     def __init__(
         self,
@@ -1024,7 +996,7 @@ class RLTrainer:
         if strategy.args.ckpt.save_steps == -1:
             strategy.args.ckpt.save_steps = float("inf")
 
-        queue_size = getattr(strategy.args.train, "async_queue_size", 1)
+        queue_size = strategy.args.train.async_queue_size
         if queue_size <= 0:
             raise ValueError(f"async_queue_size must be positive, got {queue_size}")
         logger.info(f"async_queue_size={queue_size}")
@@ -1067,10 +1039,10 @@ class RLTrainer:
 
     def fit(self) -> None:
         checkpoint_states = ray.get(self.trainer_actor.load_checkpoint_states_or_default.remote())
-        ray.get(self.trainer_actor.restore_best_metric_tracker.remote(checkpoint_states))
+        ray.get(self.trainer_actor.restore_checkpoint_states.remote(checkpoint_states))
 
-        # .get with defaults: an interrupted save can leave model/ without extra_state.pt, so
-        # load_ckpt returns states={} (weights load, scalars empty) — resume at 0, not KeyError.
+        # .get with defaults: the states are empty when no complete checkpoint was found (a save
+        # interrupted before extra_state.pt is skipped), and the run then starts at step 0.
         start_episode = checkpoint_states.get("episode", 0)
         global_step = checkpoint_states.get("global_step", 0)
         total_consumed_prompts = checkpoint_states.get("total_consumed_prompts", 0)
