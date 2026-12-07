@@ -139,8 +139,6 @@ def train(args):
         train_dataloader=train_dataloader,
         eval_dataloader=eval_dataloader,
         scheduler=scheduler,
-        max_norm=args.max_norm,
-        batch_size=args.train.batch_size,
         max_epochs=args.train.max_epochs,
         tokenizer=tokenizer,
         save_hf_ckpt=args.ckpt.save_hf,
