@@ -35,7 +35,7 @@ export MOLT_PATH="$REPO_ROOT"
 # its defaults for the rest: geo3k, one actor node, one node of four TP2 vLLM engines. The model's
 # 20.5B-parameter n-gram table is frozen (--actor.freeze_ngram_embedding below), so the actor trains
 # the other 35B parameters and the engines keep their copy of the table.
-export MODEL_PATH="${MODEL_PATH:-/path/to/models/Qwen4-35B-A3B}"
+export MODEL_PATH="${MODEL_PATH:?Set MODEL_PATH to the Qwen4-35B-A3B checkpoint.}"
 export EP_SIZE="${EP_SIZE:-8}"
 # Adam's step runs on the CPU: the fp32 weights, gradients and Adam moments of 35B parameters do not
 # fit on eight 80 GB GPUs. A second actor node (ACTOR_NODES=2 EP_SIZE=16, three nodes) can set it to 0.

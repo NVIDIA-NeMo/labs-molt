@@ -36,7 +36,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${MOLT_PATH:-${SLURM_SUBMIT_DIR:-$(cd "$SCRIPT_DIR/../../.." && pwd)}}"
 CONTAINER_IMAGE="${CONTAINER_IMAGE:-$REPO_ROOT/images/molt-cu13.sqsh}"
 
-MODEL_PATH="${MODEL_PATH:-/path/to/models/Qwen3/Qwen3-4B-Instruct-2507}"
+MODEL_PATH="${MODEL_PATH:?Set MODEL_PATH to the Qwen3-4B checkpoint.}"
 
 SFT_DATASET="${SFT_DATASET:-$REPO_ROOT/.tmp/proRL_text_rl/train}"
 EVAL_DATASET="${EVAL_DATASET:-$REPO_ROOT/.tmp/proRL_text_rl/eval}"
@@ -45,7 +45,7 @@ SAVE_ROOT="${SAVE_ROOT:-$REPO_ROOT/outputs/sft-qwen3-4b/$SLURM_JOB_ID}"
 GPUS_PER_NODE="${GPUS_PER_NODE:-8}"
 MASTER_PORT="${MASTER_PORT:-29500}"
 
-# Dense 8B: no expert parallelism. Default FSDP-only.
+# Dense 4B: no expert parallelism. Default FSDP-only.
 TP_SIZE="${TP_SIZE:-1}"
 EP_SIZE="${EP_SIZE:-1}"
 CP_SIZE="${CP_SIZE:-1}"
