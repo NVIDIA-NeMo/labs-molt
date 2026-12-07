@@ -23,6 +23,9 @@ import torch.nn as nn
 import torch.utils.checkpoint
 from torch.distributed.tensor import DTensor
 
+# Bound on the log-ratios the losses and metrics exponentiate: exp(30) is still finite in fp32.
+LOG_RATIO_LIMIT = 30.0
+
 
 def resolve_ac_mode(value: Union[bool, str, None]) -> Union[bool, str]:
     """Normalize the gradient_checkpoint CLI value into AutoModel's
@@ -32,7 +35,7 @@ def resolve_ac_mode(value: Union[bool, str, None]) -> Union[bool, str]:
     ``--…gradient_checkpoint`` -> ``"full"``, or an explicit mode string.
     ``"full"``/``"true"`` -> ``True`` (full-block AC, the value every
     AutoModel MoE/deepep recipe uses), ``"selective"`` -> per-op AC, and
-    falsy words -> ``False``. Used by BOTH the MoE path (actor.py ->
+    falsy words -> ``False``. Used by BOTH the MoE path (base.py ->
     DistributedSetup) and the dense/HF path (strategy.py -> FSDP2Config) so they
     never disagree on the AC mode.
     """
@@ -51,12 +54,14 @@ def compute_approx_kl(
     kl_ref: str = "model",
 ) -> torch.Tensor:
     """
-    Compute the approximate KL divergence between two distributions.
-    Schulman blog: http://joschu.net/blog/kl-approx.html
+    Per-token KL estimate from the two log-probs of the sampled token; the comments below write
+    p for ``log_probs`` and q for ``log_probs_base``. Schulman blog: http://joschu.net/blog/kl-approx.html
 
     Args:
         log_probs: Log probabilities of the new distribution.
         log_probs_base: Log probabilities of the base distribution.
+        kl_estimator: --algo.kl.estimator -- "k1" the signed log-ratio (unclamped), "k2" half its
+            square, "k3" the unbiased non-negative estimator; k2 and k3 are bounded at 10.
         kl_ref: --algo.kl.ref -- "model" (a frozen reference; the policy sampled the tokens) or
             "rollout" (the reference itself sampled them). k3 is unbiased for the KL from the sampler
             to the other side, so its form follows this.
@@ -65,13 +70,13 @@ def compute_approx_kl(
     log_ratio = torch.nan_to_num(
         log_probs.float() - log_probs_base.float(),
         nan=0.0,
-        posinf=30.0,
-        neginf=-30.0,
+        posinf=LOG_RATIO_LIMIT,
+        neginf=-LOG_RATIO_LIMIT,
     )
 
     if kl_estimator == "k1":
         # Signed log-ratio p - q, returned unclamped: the nan_to_num above already
-        # bounds true infinities to ±30, and on-policy distillation consumes this as
+        # bounds true infinities to ±LOG_RATIO_LIMIT, and on-policy distillation consumes this as
         # a dense per-token reward (advantage = -kl_coef * kl) that must not be capped
         # on the most-divergent tokens (matches slime, which never clamps it). Only the
         # non-negative loss-side estimators (k2/k3) get the ±10 bound below.
@@ -82,20 +87,20 @@ def compute_approx_kl(
         # http://joschu.net/blog/kl-approx.html
         # Approximately equivalent to one-step KL penalty with k1
         # used in https://arxiv.org/pdf/2310.10505.
-        log_ratio = log_ratio**2 / 2.0
+        kl = log_ratio**2 / 2.0
     elif kl_estimator == "k3" and kl_ref == "model":
         # Non-negative KL approximation of KL(policy || base): exp(q - p) - 1 - (q - p)
         # http://joschu.net/blog/kl-approx.html
-        log_ratio = (-log_ratio).exp() - 1 + log_ratio
+        kl = (-log_ratio).exp() - 1 + log_ratio
     elif kl_estimator == "k3":
         # The rollout policy sampled the tokens: the roles swap, exp(p - q) - 1 - (p - q) is unbiased for
         # KL(rollout || policy) and its gradient is (pi/mu - 1) * grad log pi on the sampled token --
         # exact in expectation, zero where pi == mu (https://huggingface.co/blog/NormalUhr/sfc-kl).
-        log_ratio = log_ratio.exp() - 1 - log_ratio
+        kl = log_ratio.exp() - 1 - log_ratio
     else:
         raise ValueError(f"Unknown kl_estimator: {kl_estimator}")
 
-    return log_ratio.clamp(min=-10, max=10)
+    return kl.clamp(min=-10, max=10)
 
 
 def log_probs_from_logits(logits: torch.Tensor, labels: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
@@ -124,13 +129,10 @@ def log_probs_from_logits(logits: torch.Tensor, labels: torch.Tensor, temperatur
         except ImportError:
             pass
 
-    # Chunked fp32 logsumexp+gather. Bounds peak memory at
-    # chunk_size * vocab * 4 bytes (256 * 152K * 4 ≈ 156 MiB) and avoids the
-    # [B*S, V] fp32 spike that OOMs at long sequences with large vocab models
-    # like Qwen3.6 (152K vocab) when callers pass bf16 logits. Empirically a
-    # 1024 chunk OOMs on 80GB H100 once optimizer+activations are loaded.
-    # Each chunk is recomputed in backward: autograd would otherwise keep every
-    # fp32 chunk alive until backward (8 GiB per rank at 8k tokens x 248k vocab).
+    # Chunked fp32 logsumexp+gather: peak memory is chunk_size * vocab * 4 bytes instead of the
+    # [B*S, V] fp32 copy that runs out of memory on long sequences with a large vocabulary; the
+    # chunk is kept small because it shares the GPU with the optimizer and the activations.
+    # Each chunk is recomputed in backward: autograd would otherwise keep every fp32 chunk alive.
     def chunk_log_probs(chunk_logits, chunk_labels):
         chunk = chunk_logits.float()
         if temperature != 1.0:
@@ -173,7 +175,7 @@ def mismatch_metrics(rollout_log_probs: torch.Tensor, train_log_probs: torch.Ten
     train = train_log_probs.detach().float().contiguous()
     d = torch.where(valid, train - rollout, torch.zeros_like(train))
     differs = (rollout.view(torch.int32) != train.view(torch.int32)).float()
-    weight = torch.nan_to_num(d, nan=0.0, posinf=30.0, neginf=-30.0).clamp(min=-30.0, max=30.0).exp()
+    weight = torch.nan_to_num(d, nan=0.0).clamp(min=-LOG_RATIO_LIMIT, max=LOG_RATIO_LIMIT).exp()  # clamp bounds +-inf
     return {
         "mismatch/bitwise_frac": masked_mean(differs, valid),
         "mismatch/abs_diff_mean": masked_mean(d.abs(), valid),
@@ -200,13 +202,8 @@ def split_moe_aux_loss(output, enabled: bool):
     if not enabled:
         return 0.0, 0.0
 
-    if isinstance(output, dict):
-        aux_loss = output.get("aux_loss", 0.0)
-        in_backward = bool(output.get("_molt_aux_loss_in_backward", False))
-    else:
-        aux_loss = getattr(output, "aux_loss", 0.0)
-        in_backward = bool(getattr(output, "_molt_aux_loss_in_backward", False))
-
+    aux_loss = output.get("aux_loss", 0.0)
+    in_backward = bool(output.get("_molt_aux_loss_in_backward", False))
     if aux_loss is None:
         aux_loss = 0.0
     return (0.0 if in_backward else aux_loss), aux_loss
@@ -232,12 +229,12 @@ def _iter_nemo_moe_gates(model: nn.Module):
             yield module
 
 
-def configure_nemo_moe_aux_loss(model: nn.Module, aux_loss_coef: float) -> bool:
+def configure_nemo_moe_aux_loss(model: nn.Module, aux_loss_coef: float) -> None:
     """Use NeMo's MoE aux-loss autograd path with Molt's CLI coefficient."""
     coef = float(aux_loss_coef or 0.0)
     gates = list(_iter_nemo_moe_gates(model))
     if not gates:
-        return False
+        return
 
     for gate in gates:
         gate.aux_loss_coeff = coef
@@ -252,9 +249,7 @@ def configure_nemo_moe_aux_loss(model: nn.Module, aux_loss_coef: float) -> bool:
         if moe_config is not None and hasattr(moe_config, "aux_loss_coeff"):
             moe_config.aux_loss_coeff = coef
 
-    active = coef > 0
-    model._molt_aux_loss_in_backward = active
-    return active
+    model._molt_aux_loss_in_backward = coef > 0
 
 
 def attach_nemo_moe_aux_loss(output, model: nn.Module):
@@ -272,11 +267,6 @@ def attach_nemo_moe_aux_loss(output, model: nn.Module):
     if not aux_losses:
         return output
 
-    aux_loss = torch.stack(aux_losses).sum()
-    if isinstance(output, dict):
-        output["aux_loss"] = aux_loss
-        output["_molt_aux_loss_in_backward"] = True
-    else:
-        output.aux_loss = aux_loss
-        output._molt_aux_loss_in_backward = True
+    output["aux_loss"] = torch.stack(aux_losses).sum()
+    output["_molt_aux_loss_in_backward"] = True
     return output
