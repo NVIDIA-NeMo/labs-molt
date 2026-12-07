@@ -7,7 +7,7 @@
 | Flag | Default | Description |
 |---|---|---|
 | `--fsdp.tp_size` | `1` | Tensor parallel size |
-| `--fsdp.cp_size` | `1` | Context parallel size (replaces ring-attn) |
+| `--fsdp.cp_size` | `1` | Context parallel size |
 | `--fsdp.ep_size` | `1` | Expert parallel size (MoE) |
 | `--fsdp.pp_size` | `1` | Pipeline parallel size |
 | `--fsdp.sequence_parallel` | `False` | Opt into sequence parallelism within the TP region. Off by default (matches AutoModel's omni / Qwen3.5-MoE recipes). |
@@ -45,7 +45,7 @@
 | `--actor.lora_dim` | `0` | LoRA rank; 0 disables LoRA. |
 | `--actor.lora_alpha` | `32` | LoRA alpha; scale = alpha / dim. |
 | `--actor.lora_target_modules` |  | Wildcard patterns matched against FULL module names (AutoModel ModuleMatcher), e.g. '\*.q_proj' '\*.v_proj' — bare leaf names like 'q_proj' match nothing. Default: all linear layers (match_all_linear). On MoE models, name targets explicitly to keep the router gate out of the patch set. |
-| `--actor.eps_clip_low_high` |  | policy clip low and high |
+| `--actor.eps_clip_low_high` | `(0.2, 0.2)` | Policy clip LOW HIGH. ppo and gspo clamp the ratio to [1 - LOW, 1 + HIGH]; cispo ignores LOW and reads HIGH as the absolute ratio ceiling (e.g. 1.2). |
 | `--actor.dual_clip` |  | Dual-clip policy objective |
 | `--actor.loss_mode` | `"ppo"` | Policy-gradient surrogate: ppo (clipped min(surr1,surr2), optionally --actor.dual_clip) or cispo (https://arxiv.org/abs/2506.13585 — clips only the upper side of the IS ratio, stop-gradient through that weight, gradient flows through log-probs only; pass --actor.eps_clip_low_high's high value as the absolute ratio ceiling, e.g. 1.2, not a +offset; --actor.dual_clip is rejected in this mode) or gspo (https://arxiv.org/abs/2507.18071 — clips ONE ratio per sequence, its geometric mean, so a single outlier token cannot clip the whole update; aggregated with molt's global token-mean denominator, not the paper's per-sequence 1/\|y\|; --actor.dual_clip is rejected). |
 | `--actor.entropy_coef` |  | Entropy coefficient. Any nonzero value enables entropy computation and logs entropy_loss; positive values encourage higher entropy. 0 or unset skips entropy computation. |
@@ -95,7 +95,7 @@
 |---|---|---|
 | `--critic.model_name_or_path` |  | Critic init checkpoint (a reward model or the policy). Defaults to the actor checkpoint. |
 | `--critic.value_clip` | `0.2` | PPO value-clip range for the value loss. |
-| `--critic.freeze_moe_router` | `False` | Freeze the critic's MoE router/gate weights, independently of --actor.freeze_moe_router (also inherited when the actor's flag is set). |
+| `--critic.freeze_moe_router` | `False` | Freeze the critic's MoE router/gate weights. They are frozen as well whenever --actor.freeze_moe_router is set; this flag freezes the critic's alone. |
 | `--critic.max_epochs` |  | Optimization epochs the critic runs per RL step; defaults to --train.max_epochs. Set higher to fit the value function harder each step (a PPO critic often wants more passes). |
 | `--critic.optim` | `"adam"` |  Choices: `adam`, `muon`. |
 | `--critic.muon.lr` | `0.02` | LR for the Muon 2D-weight group |
@@ -145,9 +145,9 @@
 | `--algo.advantage.is_correction_mode` | `"mask"` | Bound treatment (token level only for clip/trunc): mask (drop out-of-band units, zero gradient), clip (clamp the weight into [low, high]), trunc (clamp only the upper tail). |
 | `--algo.advantage.score_centering_top_k` | `0` | Score centering (https://arxiv.org/abs/2609.20807): record the rollout sampler's top-k log-probs per generated token and subtract its expected score from the policy loss, so vLLM/trainer drift cancels without an importance ratio. 0 = off; the paper uses 128 and reports 32 within noise at a quarter of the payload. Needs one update per batch (--train.max_epochs 1), --rollout.top_p 1.0 and fsdp tp_size 1; composes with is_correction_level token (mode trunc/clip/mask = the paper's TIS/MIS variants). |
 | `--algo.advantage.is_correction_threshold` | `[0.5, 5.0]` | Bounds on the gated statistic: LOW HIGH is the [low, high] band on the off-policy IS ratio pi_train/pi_rollout; a single HIGH is an upper bound only (no lower bound, e.g. a trust-region delta). |
-| `--algo.kl.use_loss` | `False` | whether to use KL loss from GRPO |
+| `--algo.kl.use_loss` | `False` | Add the KL term to the loss, as GRPO does. Off: reinforce, gae and on_policy_distill subtract coef \* KL from the per-token reward instead, and the other estimators have no KL term. |
 | `--algo.kl.estimator` | `"k1"` | In GRPO, k3 is utilized as the loss function, while k2, when used as the loss, is nearly equivalent to k1. The KL runs from the distribution that sampled the tokens to the other one: the policy with --algo.kl.ref model, the rollout policy with --algo.kl.ref rollout (k3 takes the matching form). |
-| `--algo.kl.ref` |  | What the KL term compares the policy to. rollout (default): the policy that generated the samples, read from the log-probs vLLM returns with them -- no reference workers, so no extra memory; the trainer-generator KL of https://huggingface.co/blog/NormalUhr/sfc-kl (pair with --algo.kl.use_loss --algo.kl.estimator k3). model: a frozen reference model on its own GPUs (--ref.\*); on_policy_distill always uses it (the teacher). |
+| `--algo.kl.ref` | `"rollout"` | What the KL term compares the policy to. rollout (default): the policy that generated the samples, read from the log-probs vLLM returns with them -- no reference workers, so no extra memory; the trainer-generator KL of https://huggingface.co/blog/NormalUhr/sfc-kl (pair with --algo.kl.use_loss --algo.kl.estimator k3). model: a frozen reference model on its own GPUs (--ref.\*); on_policy_distill always uses it (the teacher). |
 | `--algo.kl.init_coef` |  | KL coefficient. Defaults to 0 (no KL term, no reference workers); on_policy_distill defaults to 1.0. |
 | `--algo.kl.target` |  | Target KL for adaptive control. Set to a positive value to adjust the KL coefficient so measured KL moves toward this target; leave unset to keep the coefficient fixed at --algo.kl.init_coef. |
 | `--algo.kl.horizon` | `10000` | Adaptive-KL horizon in rollout samples; larger values produce slower coefficient updates. Used only when --algo.kl.target is set. |
@@ -209,7 +209,7 @@
 | `--vllm.attention_backend` |  | Optional vLLM attention backend (FLASH_ATTN/FLASHINFER/TRITON_ATTN/FLEX_ATTENTION). Pass TRITON_ATTN to bypass AOT-compiled FA2/FlashInfer kernels on older drivers. |
 | `--vllm.moe_backend` |  | Optional vLLM fused-MoE kernel backend (triton, flashinfer_trtllm, flashinfer_cutlass; default: vLLM's choice, FlashInfer TRT-LLM for bf16 MoE on Blackwell). |
 | `--vllm.block_size` |  | vLLM KV cache block size (tokens). MiniMax-M3 MSA sparse attention requires 128; vLLM's default (16) raises 'No common block size' across M3's dense+sparse layers. |
-| `--vllm.mamba_ssm_cache_dtype` |  | vLLM Mamba SSM state-cache dtype. Force 'float32' for hybrid Mamba2 models (NemotronH/omni3): vLLM defaults NemotronH to float16, so the recurrent SSM scan accumulates error over the rollout and rollout log-probs drift from the fp32 training recompute (inflates vllm_kl / seq-mask-TIS filtering). Matches opd-rl/nemo-rl. Choices: `auto`, `float32`, `float16`. |
+| `--vllm.mamba_ssm_cache_dtype` |  | vLLM Mamba SSM state-cache dtype. Force 'float32' for hybrid Mamba2 models (NemotronH/omni3): vLLM defaults NemotronH to float16, so the recurrent SSM scan accumulates error over the rollout and rollout log-probs drift from the fp32 training recompute (inflates vllm_kl / seq-mask-TIS filtering). Choices: `auto`, `float32`, `float16`. |
 | `--vllm.distributed_executor_backend` |  | Optional vLLM distributed executor backend override. Choices: `ray`, `mp`, `uni`. |
 | `--vllm.enable_expert_parallel` | `False` | Enable vLLM TP+EP hybrid: experts EP-sharded across the TP ranks (Qwen3.5/3.6 MoE). |
 | `--vllm.disable_custom_all_reduce` | `False` | Disable vLLM's custom all-reduce kernel and fall back to NCCL. Useful when custom all-reduce fails because GPU P2P or CUDA IPC is unavailable or incompatible. |

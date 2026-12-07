@@ -33,23 +33,14 @@ export MOLT_PATH="$REPO_ROOT"
 
 # On-policy distillation for Nemotron Omni3 (VLM MoE): student <- teacher.
 #
-# Same proven omni3 RL recipe (native AutoModel path, EP8/CP8/te/hybridep, geo3k VLM
-# multi-turn data), with ONE change: --algo.advantage.estimator on_policy_distill turns
-# the reference model into a frozen teacher and makes the per-token reverse KL to it the
-# entire training signal. k1 / kl.use_loss=off / unit coefficient are all derived — the
-# only extra input is the teacher checkpoint (--ref.model_name_or_path / REF_MODEL_PATH).
+# The omni3 RL recipe with one change: --algo.advantage.estimator on_policy_distill makes the
+# reference model a frozen teacher (REF_MODEL_PATH, required) and the per-token reverse KL to it
+# the whole training signal. The teacher must share omni3's processor and tokenizer, so that the
+# per-token log-probs align; it runs inference-only, colocated on the actor nodes.
 #
-# The teacher MUST share omni3's processor (RADIO vision tokenization + tokenizer), so the
-# per-token logprobs align over the same vision-expanded sequence — i.e. a same-family
-# Nemotron Omni checkpoint (a larger or more-trained one). It is colocated on the actor
-# nodes (inference-only); for a much larger teacher, drop --train.colocate_fsdp_models and
-# give it its own --ref.num_nodes.
-#
-# No reward function and no agent flag: on_policy_distill auto-selects the built-in
-# generator (molt/agents/distill_agent.py), which samples one VLM completion per prompt and
-# returns 0.0 (ignored by the estimator). Set AGENT_PATH to override (e.g. chat_geo3k.py for
-# a multi-turn distribution). Watch `kl` / `logprobs_diff` in wandb fall toward 0 as the
-# student matches the teacher (eval is off — a reward-based metric is meaningless here).
+# No reward and no agent: the built-in generator (molt/agents/distill_agent.py) samples one
+# completion per prompt; set AGENT_PATH for a multi-turn distribution. Watch `kl` and
+# `logprobs_diff` fall toward 0. Eval is off: a reward-based metric means nothing here.
 
 export MODEL_PATH="${MODEL_PATH:-$REPO_ROOT/.tmp/nemotron_omni_v3_shim/iter_0001926_mcore_to_hf}"
 # Teacher checkpoint — REQUIRED. Must share omni3's processor/tokenizer.
@@ -128,21 +119,10 @@ if [ "$CHAIN_DEPTH" -lt "$CHAIN_MAX" ]; then
   echo "[chain] depth=$NEXT_DEPTH/$CHAIN_MAX next_jobid=$next_jobid"
 fi
 
-# === Inlined launcher ===
-# Snapshot caller-wrapper positional args before `set --` clears $@.
-_FWD_ARGS=("$@")
-set --
 set -x
 
-REPO_ROOT="${MOLT_PATH:-${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}}"
 CONTAINER_IMAGE="${CONTAINER_IMAGE:-$REPO_ROOT/images/molt-cu13.sqsh}"
-MODEL_PATH="${MODEL_PATH:?Set MODEL_PATH to the student checkpoint to train.}"
-REF_MODEL_PATH="${REF_MODEL_PATH:?Set REF_MODEL_PATH to the teacher checkpoint.}"
 
-PROMPT_DATASET="${PROMPT_DATASET:?Set PROMPT_DATASET}"
-EVAL_DATASET="${EVAL_DATASET:-}"
-
-SAVE_ROOT="${SAVE_ROOT:-$REPO_ROOT/outputs/molt-distill-omni3/$SLURM_JOB_ID}"
 # Empty by default → on_policy_distill uses the built-in generator. Override for multi-turn.
 AGENT_PATH="${AGENT_PATH:-}"
 
@@ -155,19 +135,11 @@ fi
 GPUS_PER_NODE="${GPUS_PER_NODE:-8}"
 RAY_PORT="${RAY_PORT:-6379}"
 DASHBOARD_PORT="${DASHBOARD_PORT:-8265}"
-MAX_LENGTH="${MAX_LENGTH:-16384}"
-MAX_SAMPLES="${MAX_SAMPLES:-8192}"
-ROLLOUT_BATCH_SIZE="${ROLLOUT_BATCH_SIZE:-16}"
-ROLLOUT_GENERATE_BATCH_SIZE="${ROLLOUT_GENERATE_BATCH_SIZE:-8}"
-N_SAMPLES_PER_PROMPT="${N_SAMPLES_PER_PROMPT:-8}"
-TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-128}"
 MICRO_BATCH_SIZE="${MICRO_BATCH_SIZE:-1}"
-ASYNC_QUEUE_SIZE="${ASYNC_QUEUE_SIZE:-2}"
 MAX_IMAGES_PER_PROMPT="${MAX_IMAGES_PER_PROMPT:-1}"
 # vLLM rollout side: dedicated nodes, TP+EP hybrid for MoE.
 VLLM_NUM_ENGINES="${VLLM_NUM_ENGINES:-2}"
 VLLM_TP_SIZE="${VLLM_TP_SIZE:-8}"
-VLLM_GPU_MEMORY_UTILIZATION="${VLLM_GPU_MEMORY_UTILIZATION:-0.95}"
 VLLM_MM_ENCODER_ATTN_BACKEND="${VLLM_MM_ENCODER_ATTN_BACKEND:-TORCH_SDPA}"
 VLLM_GDN_PREFILL_BACKEND="${VLLM_GDN_PREFILL_BACKEND:-triton}"
 VLLM_ATTENTION_BACKEND="${VLLM_ATTENTION_BACKEND:-TRITON_ATTN}"
@@ -184,15 +156,10 @@ VLLM_ENABLE_EXPERT_PARALLEL="${VLLM_ENABLE_EXPERT_PARALLEL:-1}"
 # AutoModel actor side: 2 nodes (DP2), EP+CP for MoE actors (teacher colocated here).
 ACTOR_NODES="${ACTOR_NODES:-2}"
 ACTOR_GPUS_PER_NODE="${ACTOR_GPUS_PER_NODE:-8}"
-TP_SIZE="${TP_SIZE:-1}"
-EP_SIZE="${EP_SIZE:-8}"
-CP_SIZE="${CP_SIZE:-8}"
-FSDP_ATTN_IMPLEMENTATION="${FSDP_ATTN_IMPLEMENTATION:-te}"
 FREEZE_VISUAL_ENCODER="${FREEZE_VISUAL_ENCODER:-1}"
 FREEZE_MOE_ROUTER="${FREEZE_MOE_ROUTER:-0}"
 # Algo — distillation strength (reverse-KL reward coefficient) defaults to 1.0; tune via LR.
 MOE_AUX_LOSS_COEF="${MOE_AUX_LOSS_COEF:-0}"
-LR="${LR:-2e-6}"
 DUAL_CLIP="${DUAL_CLIP:-10.0}"
 WEIGHT_DECAY="${WEIGHT_DECAY:-0.0}"
 ADAM_BETA1="${ADAM_BETA1:-0.9}"
@@ -322,7 +289,7 @@ RL_ARGS=(
   --train.batch_size "$TRAIN_BATCH_SIZE"
   --train.micro_batch_size "$MICRO_BATCH_SIZE"
   --train.max_epochs "${MAX_EPOCHS:-1}"
-  --train.num_episodes "${NUM_EPISODES:-1}"
+  --train.num_episodes "$NUM_EPISODES"
   --train.async_queue_size "$ASYNC_QUEUE_SIZE"
   --train.colocate_fsdp_models
   --actor.num_nodes "$ACTOR_NODES"
@@ -363,7 +330,7 @@ RL_ARGS=(
   --reward.clip_range -1 1
   --ckpt.output_dir "$SAVE_ROOT/hf"
   --ckpt.path "$SAVE_ROOT/state"
-  --ckpt.save_steps "${SAVE_STEPS:-5}"
+  --ckpt.save_steps "$SAVE_STEPS"
   --ckpt.max_num "${CKPT_MAX_NUM:-50}"
   --logger.logging_steps 1
   --logger.wandb.project "${WANDB_PROJECT:-molt_distill_omni3}"
@@ -419,7 +386,7 @@ if [ "${LOAD_ENABLE:-0}" = "1" ]; then
 fi
 
 if [ -n "$EVAL_DATASET" ]; then
-  RL_ARGS+=(--eval.dataset "$EVAL_DATASET" --eval.steps "${EVAL_STEPS:-5}" --eval.n_samples_per_prompt "${EVAL_N_SAMPLES_PER_PROMPT:-4}")
+  RL_ARGS+=(--eval.dataset "$EVAL_DATASET" --eval.steps "$EVAL_STEPS" --eval.n_samples_per_prompt "${EVAL_N_SAMPLES_PER_PROMPT:-4}")
   if [ "${EVAL_AT_START:-0}" = "1" ]; then
     RL_ARGS+=(--eval.eval_at_start)
   fi
@@ -439,7 +406,8 @@ if [ -n "${WANDB_API_KEY:-}" ]; then
   RL_ARGS+=(--logger.wandb.key "$WANDB_API_KEY")
 fi
 
-RL_ARGS+=("${_FWD_ARGS[@]+"${_FWD_ARGS[@]}"}")
+# Extra arguments go last, so they override the flags above.
+RL_ARGS+=("$@")
 
 printf -v RL_ARGS_Q " %q" "${RL_ARGS[@]}"
 

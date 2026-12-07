@@ -196,6 +196,7 @@ class Experience:
 def split_experience_batch(experience: Experience) -> List[Experience]:
     """Split a batched Experience into individual single-sample Experiences."""
     batch_size = len(experience.sequences)
+    # The row id served the advantage step (see Experience.index): the split samples carry none.
     experience.index = None
 
     items = []
@@ -294,44 +295,36 @@ def remove_padding_in_sequences(items: List[Experience]) -> List[Experience]:
 def balance_experiences(experiences, args):
     """Assign the rollout equally across DP ranks by total sequence length, returning the samples
     reordered into contiguous per-rank blocks. ``async_run_method_batch``'s even slice then hands
-    each rank its block, and each rank restores its own heavy tensors via ``Experience.reload()``.
+    each rank its block.
 
     Every DP rank must receive the SAME number of samples — unequal counts give different
     ``num_steps`` per rank -> mismatched collective shapes at the world all-reduces -> NCCL hang — so
     the trailing remainder is dropped. Within a rank the block is sorted by length descending so the
     k-th micro-batch is size-matched across ranks (else a straggler trips the 600s NCCL watchdog).
-    Metadata only — the heavy tensors stay in shared memory, so a full image batch never reaches the
-    controller.
+    Reads the light fields only (see Experience.heavy_ref).
     """
     actor_world_size = args.actor.num_nodes * args.actor.num_gpus_per_node
-    effective_num = actor_world_size // get_model_parallel_size(args)
-    if effective_num <= 0:
-        raise ValueError(f"Invalid effective actor count: {effective_num}")
-    if len(experiences) < effective_num:
+    dp_size = actor_world_size // get_model_parallel_size(args)
+    if dp_size <= 0:
+        raise ValueError(f"Invalid number of DP ranks: {dp_size}")
+    if len(experiences) < dp_size:
         raise ValueError(
-            f"Cannot balance {len(experiences)} samples across {effective_num} DP ranks. "
+            f"Cannot balance {len(experiences)} samples across {dp_size} DP ranks. "
             "Increase rollout.batch_size/n_samples_per_prompt or drop the final partial batch."
         )
 
-    lengths = []
-    for exp in experiences:
-        length = exp.total_length
-        lengths.append(int(length.item() if isinstance(length, torch.Tensor) else length))
+    lengths = [int(exp.total_length.item()) for exp in experiences]
 
     # Drop the trailing partial batch so the count divides evenly across the DP ranks.
-    remainder = len(experiences) % effective_num
+    remainder = len(experiences) % dp_size
     keep = len(experiences) - remainder
     if remainder:
         logger.warning(
             f"[balance_experiences] dropping {remainder} trailing sample(s) so "
-            f"{len(experiences)} divides evenly across {effective_num} DP ranks."
+            f"{len(experiences)} divides evenly across {dp_size} DP ranks."
         )
-    partitions = get_seqlen_balanced_partitions(lengths[:keep], effective_num, equal_size=True)
+    partitions = get_seqlen_balanced_partitions(lengths[:keep], dp_size, equal_size=True)
 
-    # Concatenate the per-rank blocks into one flat list. Within each rank, place the longest
-    # samples first so the k-th micro-batch is size-matched across ranks (a straggler otherwise
-    # makes short ranks wait long enough to trip the NCCL watchdog). async_run_method_batch's even
-    # slice then hands each rank its contiguous block.
     balanced = []
     for partition in partitions:
         longest_first = sorted(partition, key=lambda i: lengths[i], reverse=True)

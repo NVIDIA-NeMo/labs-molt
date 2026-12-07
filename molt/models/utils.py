@@ -23,6 +23,9 @@ import torch.nn as nn
 import torch.utils.checkpoint
 from torch.distributed.tensor import DTensor
 
+# Bound on the log-ratios the losses and metrics exponentiate: exp(30) is still finite in fp32.
+LOG_RATIO_LIMIT = 30.0
+
 
 def resolve_ac_mode(value: Union[bool, str, None]) -> Union[bool, str]:
     """Normalize the gradient_checkpoint CLI value into AutoModel's
@@ -67,13 +70,13 @@ def compute_approx_kl(
     log_ratio = torch.nan_to_num(
         log_probs.float() - log_probs_base.float(),
         nan=0.0,
-        posinf=30.0,
-        neginf=-30.0,
+        posinf=LOG_RATIO_LIMIT,
+        neginf=-LOG_RATIO_LIMIT,
     )
 
     if kl_estimator == "k1":
         # Signed log-ratio p - q, returned unclamped: the nan_to_num above already
-        # bounds true infinities to ±30, and on-policy distillation consumes this as
+        # bounds true infinities to ±LOG_RATIO_LIMIT, and on-policy distillation consumes this as
         # a dense per-token reward (advantage = -kl_coef * kl) that must not be capped
         # on the most-divergent tokens (matches slime, which never clamps it). Only the
         # non-negative loss-side estimators (k2/k3) get the ±10 bound below.
@@ -84,20 +87,20 @@ def compute_approx_kl(
         # http://joschu.net/blog/kl-approx.html
         # Approximately equivalent to one-step KL penalty with k1
         # used in https://arxiv.org/pdf/2310.10505.
-        log_ratio = log_ratio**2 / 2.0
+        kl = log_ratio**2 / 2.0
     elif kl_estimator == "k3" and kl_ref == "model":
         # Non-negative KL approximation of KL(policy || base): exp(q - p) - 1 - (q - p)
         # http://joschu.net/blog/kl-approx.html
-        log_ratio = (-log_ratio).exp() - 1 + log_ratio
+        kl = (-log_ratio).exp() - 1 + log_ratio
     elif kl_estimator == "k3":
         # The rollout policy sampled the tokens: the roles swap, exp(p - q) - 1 - (p - q) is unbiased for
         # KL(rollout || policy) and its gradient is (pi/mu - 1) * grad log pi on the sampled token --
         # exact in expectation, zero where pi == mu (https://huggingface.co/blog/NormalUhr/sfc-kl).
-        log_ratio = log_ratio.exp() - 1 - log_ratio
+        kl = log_ratio.exp() - 1 - log_ratio
     else:
         raise ValueError(f"Unknown kl_estimator: {kl_estimator}")
 
-    return log_ratio.clamp(min=-10, max=10)
+    return kl.clamp(min=-10, max=10)
 
 
 def log_probs_from_logits(logits: torch.Tensor, labels: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
@@ -172,7 +175,7 @@ def mismatch_metrics(rollout_log_probs: torch.Tensor, train_log_probs: torch.Ten
     train = train_log_probs.detach().float().contiguous()
     d = torch.where(valid, train - rollout, torch.zeros_like(train))
     differs = (rollout.view(torch.int32) != train.view(torch.int32)).float()
-    weight = torch.nan_to_num(d, nan=0.0, posinf=30.0, neginf=-30.0).clamp(min=-30.0, max=30.0).exp()
+    weight = torch.nan_to_num(d, nan=0.0).clamp(min=-LOG_RATIO_LIMIT, max=LOG_RATIO_LIMIT).exp()  # clamp bounds +-inf
     return {
         "mismatch/bitwise_frac": masked_mean(differs, valid),
         "mismatch/abs_diff_mean": masked_mean(d.abs(), valid),

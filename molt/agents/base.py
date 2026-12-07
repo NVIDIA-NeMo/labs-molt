@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import sys
 from abc import ABC, abstractmethod
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -45,6 +46,12 @@ from uuid import uuid4
 import torch
 
 from molt.utils.logging_utils import init_logger
+from molt.utils.vlm_utils import (
+    accumulate_mm_inputs,
+    estimate_vllm_input_expansion_delta,
+    media_token_ids,
+    process_prompt_with_images,
+)
 
 logger = init_logger(__name__)
 
@@ -74,8 +81,6 @@ def _tokenize_observation(hf_tokenizer, text, images):
     `hf_tokenizer` has no image_processor, the last two are (None, []).
     """
     if images and hasattr(hf_tokenizer, "image_processor"):
-        from molt.utils.vlm_utils import process_prompt_with_images
-
         return process_prompt_with_images(hf_tokenizer, text, images)
     tokens = hf_tokenizer(text=text, add_special_tokens=False, return_tensors="pt")["input_ids"][0].tolist()
     return tokens, None, []
@@ -104,59 +109,52 @@ def _extract_generation_logprobs(action_token_ids, generation_logprobs):
 # ---------------------------------------------------------------------------
 @dataclass
 class Result:
-    reward: float | torch.Tensor = 0.0
-    observation: str = ""  # next-turn observation text
-    terminated: bool = True  # episode finished naturally
+    reward: float | torch.Tensor = 0.0  # Env.step: added to the episode's reward; ChatAgent.run: the reward
+    observation: str = ""  # Env.step only: next-turn text, appended as is (must carry the turn markup)
+    terminated: bool = True  # episode finished naturally (Env.step: False asks for another turn)
     truncated: bool = False  # cut off externally (max turns etc.)
-    info: dict = field(default_factory=dict)
+    info: dict = field(default_factory=dict)  # numbers are logged as metrics, strings stay on the sample
     score: float | torch.Tensor | None = None  # defaults to reward at trainer boundary
-    images: list | None = None
-    sampling_params: object = None
+    images: list | None = None  # Env.step: the observation's images; ChatAgent.run: replaces the dataset images
+    sampling_params: object = None  # Env.step only: sampling params for the turns that follow
 
 
 # ---------------------------------------------------------------------------
-# Trajectory — accumulated rollout the trainer consumes directly (no dict
-# coercion). Field names below are the stable contract with samples_generator;
-# group_id / rollout_id are stamped by AgentRunnerActor.run_group after the rollout.
+# Trajectory — the tokens of one rollout, as the trainer consumes them. A chat rollout whose
+# history was rewritten comes as several Trajectory segments (see _chat_server). Field names are
+# the stable contract with samples_generator; group_id / rollout_id are stamped by
+# AgentRunnerActor.run_group after the rollout.
 # ---------------------------------------------------------------------------
 @dataclass
 class Trajectory:
-    prompt: str
-    label: str
-    images: object  # mirrors the dict key "images" (was source_images)
-    observation_text: str
-    observation_tokens: list
-    mm_train_inputs: object = None
-    pil_images: list = field(default_factory=list)
-    # Extra tokens vLLM injects when re-expanding multimodal placeholder ids.
+    prompt: str  # the dataset prompt (chat agents: the text of its last user turn)
+    label: str  # the dataset label
+    images: object  # the dataset row's image references
+    observation_text: str  # step runner: the text so far (prompt, actions, feedback), as Env.step receives it
+    observation_tokens: list  # every token so far: the prompt, each action and each feedback, in order
+    mm_train_inputs: object = None  # the processor's image tensors (pixel_values, ...) for the training forward
+    pil_images: list = field(default_factory=list)  # the loaded images, sent to vLLM with every generation
     # Computed per turn from the processor; tracks the actual model.
-    image_budget: int = 0
-    action_ranges: list = field(default_factory=list)
-    # Per action range: number of LEADING action tokens generated under stale
-    # (pre-broadcast) weights during a partial rollout. Those tokens are dropped
-    # from the action mask so they get zero gradient and leave the token-mean
-    # denominator (slime's mask_offpolicy_in_partial_rollout). 0 when on-policy.
-    off_policy_action_lens: list = field(default_factory=list)
-    rollout_log_probs: list | None = None
-    # Score centering: one ``(ids [n, k], log_probs [n, k])`` pair per action range — the sampler's
-    # top-k per generated token, parsed by the transport (``generation.top_logprobs``). None unless
-    # requested (sampling_params.logprobs > 1).
-    rollout_top_logprobs: list | None = None
-    # R3 rollout routing replay: per-token MoE expert selection captured from the rollout
-    # engine, aligned 1:1 with `observation_tokens` by absolute position (filled by
-    # absorb_routing). Each entry is a ``[num_moe_layers, topk]`` int16 row, or None where
-    # the engine returned no routing (the trailing sampled token, or — on engines that
-    # don't route multimodal prompts — those positions); None becomes a sentinel
-    # downstream so the training forward routes them naturally. None on the whole field
-    # when capture is off. The training forward replays the captured rows so its router
-    # picks the rollout's experts (AutoModel RouterReplay).
-    routed_experts: list | None = None
-    reward: float = 0.0
-    scores: float = 0.0  # mirrors the dict key "scores" (plural for legacy reasons)
-    truncated: bool = False
-    extra_logs: dict = field(default_factory=dict)
+    image_budget: int = 0  # extra tokens vLLM injects when it re-expands the multimodal placeholder ids
+    action_ranges: list = field(default_factory=list)  # (start, end) in observation_tokens of each generated turn
+    # Tokens that older weights generated (slime's mask_offpolicy_in_partial_rollout). The HTTP
+    # transport cannot see a weight swap inside a request, so every entry is 0 and such tokens are
+    # corrected by --algo.advantage.is_correction_level instead.
+    off_policy_action_lens: list = field(default_factory=list)  # per action: leading tokens kept out of the loss
+    rollout_log_probs: list | None = None  # the sampler's log-prob per token; 0.0 outside the action ranges
+    # One ``(ids [n, k], log_probs [n, k])`` pair per action range, parsed by the transport
+    # (``generation.top_logprobs``). None unless requested (sampling_params.logprobs > 1).
+    rollout_top_logprobs: list | None = None  # score centering: the sampler's top-k per generated token
+    # R3 (rollout routing replay): one ``[num_moe_layers, topk]`` int16 row per token, filled by
+    # absorb_routing so the training forward (AutoModel RouterReplay) picks the rollout's experts.
+    # A token the engine returned no routing for stays None and is routed naturally.
+    routed_experts: list | None = None  # the rollout's MoE expert ids per token; None when capture is off
+    reward: float = 0.0  # the episode's reward: the sum of the Env.step rewards, or ChatAgent.run's
+    scores: float = 0.0  # Result.score of the last step, or its reward when the agent set none
+    truncated: bool = False  # a turn hit its token limit, the context ran out, or the agent cut the episode
+    extra_logs: dict = field(default_factory=dict)  # Result.info of the last step
     group_id: str | None = None  # one per prompt group (N rollouts); GRPO baseline averaging
-    rollout_id: str | None = None  # one per rollout; multi-turn step-samples dedup
+    rollout_id: str | None = None  # one per rollout; its segments share it, so its reward counts once
 
     def append_action(self, action_tokens, action_logprobs=None, off_policy_len=0, action_top_logprobs=None):
         start = len(self.observation_tokens)
@@ -187,10 +185,8 @@ class Trajectory:
         """Place this turn's rollout MoE routing onto ``routed_experts`` (R3).
 
         The rollout engine returns the per-token expert ids for the tokens it processed,
-        indexed from absolute position 0. The engine ships the generated-token ids on the
-        completion and, when it splits them out, the prompt ids on the request;
-        concatenating reconstructs the sequence (a unified-array engine returns it all on
-        the completion, with no prompt split).
+        indexed from absolute position 0: all of them on the completion, or the generated
+        tokens' there and the prompt's on the request, which are then concatenated.
         We lay it down first-writer-wins so each token keeps the routing from the turn
         that first produced it, leaving positions the engine gave no routing for as None
         (a sentinel downstream, so the training forward routes them naturally). No-op when
@@ -264,17 +260,15 @@ class Env(ABC):
 
 
 # ---------------------------------------------------------------------------
-# Runner — abstract base for "produce one Trajectory per execute() call".
-# Two concrete subclasses live in this file (StepEnvRunner) and chat_agent
-# (ChatAgentRunner). The trainer consumes the Trajectory dataclass directly.
+# Runner — abstract base: one rollout per execute() call, returned as a Trajectory
+# (StepEnvRunner, in this file) or as its list of Trajectory segments (ChatAgentRunner,
+# in chat_agent). The trainer consumes the Trajectory dataclass directly.
 # ---------------------------------------------------------------------------
 class Runner(ABC):
-    # WHERE the chat template is applied. Both runners consume the SAME chat-format dataset
-    # (--data.apply_chat_template): StepEnvRunner wants the dataset to pre-render (it appends raw
-    # env-feedback tokens after a rendered first turn); ChatAgentRunner does NOT — the dataset hands
-    # the messages through raw and the chat server renders them exactly once via the model's own
-    # template (a pre-render would double-template + drop the image on structured-content VLMs).
-    # Model-agnostic: keyed on the runner, never on the model.
+    # Where the chat template is applied; both runners read the same chat-format dataset
+    # (--data.apply_chat_template). True: the dataset renders the prompt and the step runner appends
+    # raw feedback tokens after it. False (ChatAgentRunner): the chat server renders the raw messages
+    # once; a dataset pre-render would double-template and drop the image on structured-content VLMs.
     PRERENDER_PROMPT = True
 
     @abstractmethod
@@ -288,7 +282,7 @@ class Runner(ABC):
         llm_engine,
         images=None,
         tools=None,
-    ) -> Trajectory:
+    ) -> Trajectory | list[Trajectory]:
         raise NotImplementedError
 
 
@@ -300,7 +294,6 @@ def load_agent_runner(agent_path: str) -> Runner:
     """
     assert agent_path and agent_path.endswith(".py"), "Agent path must be a Python file"
     import importlib.util
-    import sys
 
     spec = importlib.util.spec_from_file_location("agent_module", agent_path)
     agent_module = importlib.util.module_from_spec(spec)
@@ -333,7 +326,6 @@ class StepEnvRunner(Runner):
     ):
         # tools are already rendered into the pre-rendered prompt (dataset chat template);
         # the kwarg exists only for Runner signature parity with the chat path.
-        sampling_params = deepcopy(sampling_params)
         env = self.env_cls()  # fresh env instance per episode
         # One session id for the whole rollout, sent as the router's x-session-id: the key that keeps
         # every turn on one engine under consistent_hash (the default cache_aware pins by token prefix
@@ -353,8 +345,6 @@ class StepEnvRunner(Runner):
             )
             image_budget = 0
             if pil_images:
-                from molt.utils.vlm_utils import estimate_vllm_input_expansion_delta
-
                 image_budget = estimate_vllm_input_expansion_delta(
                     hf_tokenizer, obs_tokens, mm_train_inputs, pil_images
                 )
@@ -366,7 +356,7 @@ class StepEnvRunner(Runner):
                     raise ValueError(
                         f"VLM prompt length ({len(obs_tokens)}) exceeds max_initial_length ({max_initial_length}). "
                         "Truncating VLM prompts would break image token alignment with pixel_values. "
-                        "Please increase --max_len or decrease --max_new_tokens."
+                        "Please increase --data.max_len or decrease --rollout.max_new_tokens."
                     )
                 logger.warning(
                     f"Initial observation length ({len(obs_tokens)}) exceeds max_initial_length "
@@ -388,13 +378,12 @@ class StepEnvRunner(Runner):
                 rollout_top_logprobs=[] if (sampling_params.logprobs or 0) > 1 else None,
             )
 
-            # Per-turn cap; remaining context dominates if smaller.
-            per_turn_cap = sampling_params.max_tokens
-
             while True:
                 remaining = max_length - len(trajectory.observation_tokens) - trajectory.image_budget
                 turn_sp = deepcopy(sampling_params)
-                turn_sp.max_tokens = min(per_turn_cap, remaining) if per_turn_cap is not None else remaining
+                # Per-turn cap; remaining context dominates if smaller.
+                if turn_sp.max_tokens is None or turn_sp.max_tokens > remaining:
+                    turn_sp.max_tokens = remaining
                 if turn_sp.max_tokens <= 0:
                     trajectory.truncated = True
                     break
@@ -423,7 +412,7 @@ class StepEnvRunner(Runner):
                         "observation_text": trajectory.observation_text,
                         "action_text": action_text,
                         "label": label,
-                        "sampling_params": deepcopy(turn_sp),
+                        "sampling_params": turn_sp,
                     }
                 )
                 if not isinstance(result, Result):
@@ -458,7 +447,6 @@ class StepEnvRunner(Runner):
 
                 if result.sampling_params is not None:
                     sampling_params = deepcopy(result.sampling_params)
-                    per_turn_cap = sampling_params.max_tokens
 
                 if result.terminated or result.truncated:
                     trajectory.truncated = trajectory.truncated or result.truncated
@@ -479,13 +467,6 @@ class StepEnvRunner(Runner):
 def _tokenize_feedback(hf_tokenizer, feedback_text: str, new_images, trajectory: Trajectory, max_length: int):
     """Tokenize next-turn feedback; absorb new images when budget allows."""
     if new_images and hasattr(hf_tokenizer, "image_processor"):
-        from molt.utils.vlm_utils import (
-            accumulate_mm_inputs,
-            estimate_vllm_input_expansion_delta,
-            media_token_ids,
-            process_prompt_with_images,
-        )
-
         tokens, new_mm, new_pil = process_prompt_with_images(hf_tokenizer, feedback_text, new_images)
         new_budget = estimate_vllm_input_expansion_delta(hf_tokenizer, tokens, new_mm, new_pil)
         if (

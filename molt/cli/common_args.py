@@ -25,7 +25,7 @@ from datetime import datetime
 def add_fsdp_args(parser) -> None:
     """FSDP2 / AutoModel backend args. Identical surface for SFT + RL."""
     parser.add_argument("--fsdp.tp_size", type=int, default=1, help="Tensor parallel size")
-    parser.add_argument("--fsdp.cp_size", type=int, default=1, help="Context parallel size (replaces ring-attn)")
+    parser.add_argument("--fsdp.cp_size", type=int, default=1, help="Context parallel size")
     parser.add_argument("--fsdp.ep_size", type=int, default=1, help="Expert parallel size (MoE)")
     parser.add_argument("--fsdp.pp_size", type=int, default=1, help="Pipeline parallel size")
     parser.add_argument(

@@ -139,22 +139,12 @@ if [ "$CHAIN_DEPTH" -lt "$CHAIN_MAX" ]; then
   echo "[chain] depth=$NEXT_DEPTH/$CHAIN_MAX next_jobid=$next_jobid"
 fi
 
-# Use $REPO_ROOT, not $SCRIPT_DIR — Slurm copies the submitted wrapper to its
-# spool directory, so $SCRIPT_DIR points there and the launcher isn't co-located.
-# === Inlined launcher ===
-# Snapshot caller-wrapper positional args before `set --` clears $@.
-_FWD_ARGS=("$@")
-set --
 set -x
 
-REPO_ROOT="${MOLT_PATH:-${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}}"
-# molt-cu13.sqsh = vLLM 0.23 (+vllm_router, deep_ep, TE) — natively serves
-# qwen3_5_moe. Default points at $REPO_ROOT/images (override CONTAINER_IMAGE).
 CONTAINER_IMAGE="${CONTAINER_IMAGE:-$REPO_ROOT/images/molt-cu13.sqsh}"
-MODEL_PATH="${MODEL_PATH:?Set MODEL_PATH to the VLM checkpoint to train.}"
 
-# Default to the prepared geo3k VLM subset (math multi-turn).
-# Override PROMPT_DATASET / EVAL_DATASET to swap in your own data.
+# Default data: the prepared geo3k set, read as text (MAX_IMAGES_PER_PROMPT=0 below).
+# Point PROMPT_DATASET / EVAL_DATASET at a text-math set to train on one.
 DEFAULT_DATA_DIR="$REPO_ROOT/.tmp/geo3k"
 if [ -z "${PROMPT_DATASET:-}" ] && [ ! -d "$DEFAULT_DATA_DIR/train" ]; then
   echo "[launcher] preparing geo3k VLM (VeraIsHere/geo3k_imgurl_processed) — one-time"
@@ -164,53 +154,28 @@ fi
 PROMPT_DATASET="${PROMPT_DATASET:-$DEFAULT_DATA_DIR/train}"
 EVAL_DATASET="${EVAL_DATASET:-$DEFAULT_DATA_DIR/eval}"
 
-SAVE_ROOT="${SAVE_ROOT:-$REPO_ROOT/outputs/molt-async-visual-rl/$SLURM_JOB_ID}"
-AGENT_PATH="${AGENT_PATH:-/molt/examples/python/agents/geo3k.py}"
-
-# R3 (rollout routing replay, PR#2797) + qwen3_5_moe te-native CP live on the
-# automodel-r3 checkout — point PYTHONPATH there so it wins over the container's
-# baked AutoModel. (molt-cu13 already ships vllm_router, so no extra pylib needed.)
+# Optional AutoModel source override: a checkout at DEFAULT_AUTOMODEL_PATH, or EXTRA_PYTHONPATH,
+# wins over the version baked into the container image.
 DEFAULT_AUTOMODEL_PATH=/path/to/Automodel
 if [ -z "${EXTRA_PYTHONPATH:-}" ] && [ -d "$DEFAULT_AUTOMODEL_PATH" ]; then
   EXTRA_PYTHONPATH="$DEFAULT_AUTOMODEL_PATH"
 fi
 
-# === Best-config defaults for 2-node interactive H100, async split topology ===
-# Override any of these from the wrapper (model-specific) or sbatch env (per-run).
+# === Launcher defaults; the model-specific ones are set at the top of this file ===
+# Override any of these from the sbatch environment (per-run).
 GPUS_PER_NODE="${GPUS_PER_NODE:-8}"
 RAY_PORT="${RAY_PORT:-6379}"
 DASHBOARD_PORT="${DASHBOARD_PORT:-8265}"
-# MAX_LENGTH is the shared total-context budget (prompt + generation), used as both
-# data.max_len and vLLM max_model_len. It is the only generation bound: a turn may
-# use whatever context is left, and multi-turn agents accumulate history within it.
-MAX_LENGTH="${MAX_LENGTH:-65536}"
-MAX_SAMPLES="${MAX_SAMPLES:-8192}"
-# rollout_batch_size = unique prompts dispatched per make_experience call.
-# Keep rollout_batch_size * n_samples >= train_batch_size or the policy_train
-# loop drops trailing microbatches; the default sizes one rollout per grad step.
-ROLLOUT_BATCH_SIZE="${ROLLOUT_BATCH_SIZE:-16}"
+# Prompt groups in flight at once. More than ROLLOUT_BATCH_SIZE turns partial rollout on (the
+# surplus crosses the weight sync), which ROUTING_REPLAY=1 does not allow.
 ROLLOUT_GENERATE_BATCH_SIZE="${ROLLOUT_GENERATE_BATCH_SIZE:-8}"
-N_SAMPLES_PER_PROMPT="${N_SAMPLES_PER_PROMPT:-8}"
-# train_batch_size = trajectories per gradient step (rollout_batch × n_samples).
-# Raise (e.g. 2048) for stability runs; step time scales linearly.
-TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-128}"
 # micro_batch_size=1 for large MoE actors: long prompts + generations push
-# activation memory past 80GB even with grad checkpointing + colocated actor/ref.
+# activation memory past 80GB even with grad checkpointing.
 MICRO_BATCH_SIZE="${MICRO_BATCH_SIZE:-1}"
-# Pure async + partial rollout: queue depth >= 2 so train overlaps next rollout.
-ASYNC_QUEUE_SIZE="${ASYNC_QUEUE_SIZE:-1}"
 MAX_IMAGES_PER_PROMPT="${MAX_IMAGES_PER_PROMPT:-0}"
-# vLLM rollout side: dedicated full node, TP+EP hybrid for MoE.
-VLLM_NUM_ENGINES="${VLLM_NUM_ENGINES:-1}"
-VLLM_TP_SIZE="${VLLM_TP_SIZE:-8}"
-VLLM_PP_SIZE="${VLLM_PP_SIZE:-1}"
-VLLM_GPU_MEMORY_UTILIZATION="${VLLM_GPU_MEMORY_UTILIZATION:-0.95}"
 VLLM_MM_ENCODER_ATTN_BACKEND="${VLLM_MM_ENCODER_ATTN_BACKEND:-TORCH_SDPA}"
 VLLM_GDN_PREFILL_BACKEND="${VLLM_GDN_PREFILL_BACKEND:-triton}"
-# Qwen3.x GDN is a recurrent linear-attention state, the same class as omni3's
-# Mamba2 SSM: force vLLM's recurrent state cache to fp32 to match the fp32
-# training recompute. The bf16 default rounds per token across a long rollout,
-# so rollout log-probs drift from training and vllm_kl climbs with steps.
+# Recurrent-state cache dtype for GDN / Mamba2 models; GLM-5.2 is MLA and has no such state.
 VLLM_MAMBA_SSM_CACHE_DTYPE="${VLLM_MAMBA_SSM_CACHE_DTYPE:-float32}"
 # Leave unset so vLLM auto-selects the fastest backend for the arch/driver
 # (FlashAttention-3 / FlashInfer on Hopper) — matches verl (attention_backend=auto).
@@ -220,7 +185,6 @@ VLLM_ATTENTION_BACKEND="${VLLM_ATTENTION_BACKEND:-}"
 # Eager stays ON for GDN-hybrid engines: CUDA-graph capture fails at engine init on
 # this vLLM build (worker death -> shm cancelled). Dense-attention models can run 0.
 VLLM_ENFORCE_EAGER="${VLLM_ENFORCE_EAGER:-1}"
-VLLM_DISTRIBUTED_EXECUTOR_BACKEND="${VLLM_DISTRIBUTED_EXECUTOR_BACKEND:-mp}"
 VLLM_ENABLE_EXPERT_PARALLEL="${VLLM_ENABLE_EXPERT_PARALLEL:-1}"
 ACTOR_GPUS_PER_NODE="${ACTOR_GPUS_PER_NODE:-8}"
 # TP_SIZE / EP_SIZE / CP_SIZE / FSDP_ATTN_IMPLEMENTATION / ACTOR_NODES /
@@ -236,7 +200,6 @@ FREEZE_MOE_ROUTER="${FREEZE_MOE_ROUTER:-0}"
 # Algo — defaults tuned for geo3k VLM math multi-turn.
 KL_COEF="${KL_COEF:-0.0}"
 MOE_AUX_LOSS_COEF="${MOE_AUX_LOSS_COEF:-0.000}"
-LR="${LR:-2e-6}"
 DUAL_CLIP="${DUAL_CLIP:-10.0}"
 WEIGHT_DECAY="${WEIGHT_DECAY:-0.0}"
 ADAM_BETA1="${ADAM_BETA1:-0.9}"
@@ -244,10 +207,8 @@ ADAM_BETA2="${ADAM_BETA2:-0.98}"
 EPS_CLIP_LOW="${EPS_CLIP_LOW:-0.2}"
 EPS_CLIP_HIGH="${EPS_CLIP_HIGH:-0.28}"
 TEMPERATURE="${TEMPERATURE:-1.0}"
-DISABLE_FINAL_SAVE="${DISABLE_FINAL_SAVE:-0}"
-# On-policy: each multi-turn rollout is consumed in a single optimizer step
-# (matches the omni3 run). Requires MAX_EPOCHS=1. Set FORCE_ON_POLICY=0 to fall
-# back to grad-accum windows.
+# On-policy: each multi-turn rollout is consumed in a single optimizer step.
+# Requires MAX_EPOCHS=1. Set FORCE_ON_POLICY=0 to fall back to grad-accum windows.
 FORCE_ON_POLICY="${FORCE_ON_POLICY:-1}"
 
 test -f "$CONTAINER_IMAGE"
@@ -287,8 +248,8 @@ ip_head="$head_ip:$RAY_PORT"
 # vLLM >=0.20 ignores the legacy VLLM_ATTENTION_BACKEND env var — the backend is
 # plumbed through --vllm.attention_backend instead (the MoE FlashInfer fallback
 # still reads VLLM_USE_FLASHINFER_MOE_FP16=0). expandable_segments curbs
-# fragmentation when long generations push the colocated actor+ref near 80GB.
-ray_env="unset VLLM_NUM_ENGINES VLLM_TP_SIZE VLLM_GPU_MEMORY_UTILIZATION VLLM_MM_ENCODER_ATTN_BACKEND VLLM_GDN_PREFILL_BACKEND VLLM_MAMBA_SSM_CACHE_DTYPE VLLM_ATTENTION_BACKEND VLLM_ENFORCE_EAGER VLLM_DISTRIBUTED_EXECUTOR_BACKEND VLLM_ENABLE_EXPERT_PARALLEL; cd /molt && export HF_HOME=/root/.cache/huggingface TOKENIZERS_PARALLELISM=true RAY_USAGE_STATS_ENABLED=0 RAY_DISABLE_DOCKER_CPU_WARNING=1 VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_USE_FLASHINFER_MOE_FP16=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True MAX_AGENT_TURNS=${MAX_AGENT_TURNS:-10} LOAD_MODEL_ONLY=${LOAD_MODEL_ONLY:-0} NCCL_ASYNC_ERROR_HANDLING=${NCCL_ASYNC_ERROR_HANDLING:-1} TORCH_NCCL_BLOCKING_WAIT=${TORCH_NCCL_BLOCKING_WAIT:-0} TORCH_NCCL_TRACE_BUFFER_SIZE=${TORCH_NCCL_TRACE_BUFFER_SIZE:-2000} CUDNN_PATH=/usr/local/lib/python3.12/dist-packages/nvidia/cudnn LD_LIBRARY_PATH=/usr/local/lib/python3.12/dist-packages/torch/lib:/usr/local/lib/python3.12/dist-packages/nvidia/cudnn/lib:\${LD_LIBRARY_PATH:-} NVTE_FUSED_ATTN=${NVTE_FUSED_ATTN:-1} NVTE_FLASH_ATTN=${NVTE_FLASH_ATTN:-0} MOLT_MOE_DISPATCHER=${MOLT_MOE_DISPATCHER:-hybridep} MOLT_LINEAR_BACKEND=${MOLT_LINEAR_BACKEND:-} MOLT_MOE_EXPERTS=${MOLT_MOE_EXPERTS:-} MOLT_MOE_RESHARD_AFTER_FWD=${MOLT_MOE_RESHARD_AFTER_FWD:-1} UCCL_IB_GID_INDEX=${UCCL_IB_GID_INDEX:-3} UCCL_IB_HCA=${UCCL_IB_HCA:-} NCCL_IB_HCA=${NCCL_IB_HCA:-} NVSHMEM_HCA_LIST=${NVSHMEM_HCA_LIST:-} NVSHMEM_IB_GID_INDEX=${NVSHMEM_IB_GID_INDEX:-} NVSHMEM_IB_ENABLE_IBGDA=${NVSHMEM_IB_ENABLE_IBGDA:-} MOLT_FSDP_DEBUG_GRADS=${MOLT_FSDP_DEBUG_GRADS:-} MOLT_FSDP_DEBUG_GRADS_FILTER=${MOLT_FSDP_DEBUG_GRADS_FILTER:-} MOLT_FSDP_DEBUG_GRADS_TOPK=${MOLT_FSDP_DEBUG_GRADS_TOPK:-8}${EXTRA_PYTHONPATH_EXPORT}"
+# fragmentation when long generations push the actor near 80GB.
+ray_env="unset VLLM_NUM_ENGINES VLLM_TP_SIZE VLLM_GPU_MEMORY_UTILIZATION VLLM_MM_ENCODER_ATTN_BACKEND VLLM_GDN_PREFILL_BACKEND VLLM_MAMBA_SSM_CACHE_DTYPE VLLM_ATTENTION_BACKEND VLLM_ENFORCE_EAGER VLLM_DISTRIBUTED_EXECUTOR_BACKEND VLLM_ENABLE_EXPERT_PARALLEL; cd /molt && export HF_HOME=/root/.cache/huggingface TOKENIZERS_PARALLELISM=true RAY_USAGE_STATS_ENABLED=0 RAY_DISABLE_DOCKER_CPU_WARNING=1 VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_USE_FLASHINFER_MOE_FP16=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True MAX_AGENT_TURNS=${MAX_AGENT_TURNS:-10} LOAD_MODEL_ONLY=${LOAD_MODEL_ONLY:-0} NCCL_ASYNC_ERROR_HANDLING=${NCCL_ASYNC_ERROR_HANDLING:-1} TORCH_NCCL_BLOCKING_WAIT=${TORCH_NCCL_BLOCKING_WAIT:-0} TORCH_NCCL_TRACE_BUFFER_SIZE=${TORCH_NCCL_TRACE_BUFFER_SIZE:-2000} CUDNN_PATH=/usr/local/lib/python3.12/dist-packages/nvidia/cudnn LD_LIBRARY_PATH=/usr/local/lib/python3.12/dist-packages/torch/lib:/usr/local/lib/python3.12/dist-packages/nvidia/cudnn/lib:\${LD_LIBRARY_PATH:-} NVTE_FUSED_ATTN=${NVTE_FUSED_ATTN:-1} NVTE_FLASH_ATTN=${NVTE_FLASH_ATTN:-0} MOLT_MOE_DISPATCHER=$MOLT_MOE_DISPATCHER MOLT_LINEAR_BACKEND=$MOLT_LINEAR_BACKEND MOLT_MOE_EXPERTS=$MOLT_MOE_EXPERTS MOLT_MOE_RESHARD_AFTER_FWD=${MOLT_MOE_RESHARD_AFTER_FWD:-1} UCCL_IB_GID_INDEX=${UCCL_IB_GID_INDEX:-3} UCCL_IB_HCA=${UCCL_IB_HCA:-} NCCL_IB_HCA=${NCCL_IB_HCA:-} NVSHMEM_HCA_LIST=${NVSHMEM_HCA_LIST:-} NVSHMEM_IB_GID_INDEX=${NVSHMEM_IB_GID_INDEX:-} NVSHMEM_IB_ENABLE_IBGDA=${NVSHMEM_IB_ENABLE_IBGDA:-} MOLT_FSDP_DEBUG_GRADS=${MOLT_FSDP_DEBUG_GRADS:-} MOLT_FSDP_DEBUG_GRADS_FILTER=${MOLT_FSDP_DEBUG_GRADS_FILTER:-} MOLT_FSDP_DEBUG_GRADS_TOPK=${MOLT_FSDP_DEBUG_GRADS_TOPK:-8}${EXTRA_PYTHONPATH_EXPORT}"
 
 srun --nodes=1 --ntasks=1 -w "$head_node" "${CONTAINER_ARGS[@]}" bash -lc "
 set -e
@@ -425,11 +386,11 @@ RL_ARGS=(
   --reward.clip_range -10 10
   --ckpt.output_dir "$SAVE_ROOT/hf"
   --ckpt.path "$SAVE_ROOT/state"
-  --ckpt.save_steps "${SAVE_STEPS:-5}"
+  --ckpt.save_steps "$SAVE_STEPS"
   --ckpt.max_num "${CKPT_MAX_NUM:-50}"
   --logger.logging_steps 1
-  --logger.wandb.project "${WANDB_PROJECT:-molt_async_visual_rl}"
-  --logger.wandb.run_name "${WANDB_RUN_NAME:-visual_rl_$SLURM_JOB_ID}"
+  --logger.wandb.project "$WANDB_PROJECT"
+  --logger.wandb.run_name "$WANDB_RUN_NAME"
 )
 
 RL_ARGS+=(--train.agent_path "$AGENT_PATH")
@@ -458,7 +419,7 @@ fi
 #   FSDP_CPU_OFFLOAD=1  -> 'full': also stream params to CPU (~15GB/rank, but breaks MoE).
 FSDP_OFFLOAD=none
 [ "${FSDP_CPU_OFFLOAD:-0}" = "1" ] && FSDP_OFFLOAD=full
-[ "${OFFLOAD_OPTIMIZER:-0}" = "1" ] && FSDP_OFFLOAD=optimizer
+[ "$OFFLOAD_OPTIMIZER" = "1" ] && FSDP_OFFLOAD=optimizer
 [ "$FSDP_OFFLOAD" != "none" ] && RL_ARGS+=(--fsdp.offload "$FSDP_OFFLOAD")
 
 # Sequence parallelism within the TP region is OFF by default (matches AutoModel's
@@ -496,16 +457,13 @@ if [ "${LOAD_ENABLE:-0}" = "1" ]; then
   RL_ARGS+=(--ckpt.load_enable)
 fi
 
-if [ -n "$EVAL_DATASET" ]; then
-  RL_ARGS+=(--eval.dataset "$EVAL_DATASET" --eval.steps "${EVAL_STEPS:-5}" --eval.n_samples_per_prompt "${EVAL_N_SAMPLES_PER_PROMPT:-4}")
-  if [ "${EVAL_AT_START:-0}" = "1" ]; then
-    RL_ARGS+=(--eval.eval_at_start)
-  fi
-else
-  RL_ARGS+=(--eval.steps -1)
+# EVAL_DATASET always has a value here; EVAL_STEPS=-1 switches the periodic eval off.
+RL_ARGS+=(--eval.dataset "$EVAL_DATASET" --eval.steps "$EVAL_STEPS" --eval.n_samples_per_prompt "$EVAL_N_SAMPLES_PER_PROMPT")
+if [ "${EVAL_AT_START:-0}" = "1" ]; then
+  RL_ARGS+=(--eval.eval_at_start)
 fi
 
-if [ "${ENABLE_DYNAMIC_FILTERING:-1}" = "1" ]; then
+if [ "$ENABLE_DYNAMIC_FILTERING" = "1" ]; then
   RL_ARGS+=(--algo.dynamic_filtering_enable --algo.dynamic_filtering_range "${FILTER_MIN:-0.01}" "${FILTER_MAX:-0.99}")
 fi
 
@@ -517,8 +475,8 @@ if [ -n "${WANDB_API_KEY:-}" ]; then
   RL_ARGS+=(--logger.wandb.key "$WANDB_API_KEY")
 fi
 
-# Forward any positional args from caller wrappers (e.g. --fsdp.packing_samples).
-RL_ARGS+=("${_FWD_ARGS[@]+"${_FWD_ARGS[@]}"}")
+# Extra arguments go last, so they override the flags above.
+RL_ARGS+=("$@")
 
 printf -v RL_ARGS_Q " %q" "${RL_ARGS[@]}"
 

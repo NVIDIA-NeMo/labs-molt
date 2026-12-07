@@ -41,6 +41,8 @@ import aiohttp
 import numpy as np
 import ray
 
+_POST_ATTEMPTS = 20  # tries of one request to the router before its rollout is dropped
+
 
 @ray.remote(num_cpus=1)
 class VllmRouterActor:
@@ -50,12 +52,13 @@ class VllmRouterActor:
     this actor: the daemon thread never gives the GIL back, the actor's MainThread can't finish
     ``Thread.start()``, ``__init__`` never returns, and the actor hangs forever in PENDING_CREATION.
     So it gets its own process (own GIL, blocks freely); the actor just supervises it and reports the
-    URL. Weight sync bypasses the router (NCCL straight to the engines).
+    URL.
 
     Both listen ports are taken from the kernel rather than left at the router's defaults (30000 /
     29000): a router leaked by a killed job keeps those bound, and every later job landing on that
     node then dies at startup — the metrics listener panics first, which kills the whole subprocess.
-    Callers discover the address through ``url()``, so nothing depends on a fixed number."""
+    Callers discover the address through ``ready()`` or ``url()``, so nothing depends on a fixed
+    number (``port`` pins the router's own port for a caller that wants one)."""
 
     @staticmethod
     def _free_port(host: str) -> int:
@@ -243,21 +246,21 @@ class RouterGenerateClient:
     async def _post(self, path, payload, session_id):
         """POST to a router route (``model`` + the routing-affinity header injected), return parsed JSON.
 
-        Tries a transient failure 20 times, a second apart — a 5xx or a refused/dropped connection while
-        the router or an engine is still warming up (its port binds before its workers pass health
+        Tries a transient failure ``_POST_ATTEMPTS`` times, a second apart — a 5xx or a refused/dropped
+        connection while the router or an engine is still warming up (its port binds before its workers pass health
         checks) or is briefly overloaded — so a hiccup costs a retry, not a dropped rollout (vime/slime
         retry the same way). A 4xx is a real client bug, so it fails fast rather than burn the retry
         budget. The session sets no read timeout, so a slow generation never lands here at all."""
         headers = {"x-session-id": session_id} if session_id else None
         body = {"model": self.model_name, **payload}
-        for attempt in range(20):
+        for attempt in range(_POST_ATTEMPTS):
             try:
                 async with self.http.post(path, json=body, headers=headers) as resp:
                     resp.raise_for_status()
                     return await resp.json()
             except (aiohttp.ClientResponseError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError) as e:
                 fatal = isinstance(e, aiohttp.ClientResponseError) and e.status < 500  # 4xx = real bug
-                if fatal or attempt == 19:
+                if fatal or attempt == _POST_ATTEMPTS - 1:
                     raise
             await asyncio.sleep(1)
 
@@ -265,7 +268,7 @@ class RouterGenerateClient:
         """POST the image(s) to the stock ``/v1/chat/completions/render`` route (server-side chat
         template + mm processing) and return its ``{token_ids, features}``. We use ONLY ``features``
         (vLLM's mm pixel tensors -> N vision embeds); the placeholder ranges are realigned to our
-        canonical prompt by the caller. The router forwards this custom route verbatim."""
+        canonical prompt by the caller."""
         urls = [await asyncio.to_thread(_image_data_uri, image) for image in images]
         content = [{"type": "image_url", "image_url": {"url": url}} for url in urls]
         body = {"messages": [{"role": "user", "content": content}]}
@@ -332,19 +335,17 @@ class RouterGenerateClient:
 
 @ray.remote(num_cpus=1)  # MUST reserve a CPU: with num_cpus=0 the SPREAD strategy can't balance
 # placement (every node looks empty), so runners pile onto a few nodes and their desktop-env VMs
-# starve/OOM (18204 connection refused). 1 CPU/runner lets Ray spread them evenly across nodes.
+# starve/OOM. 1 CPU/runner lets Ray spread them evenly across nodes.
 class AgentRunnerActor:
     """One rollout driver process: runs the user's agent runner against the router.
 
     Loads the agent runner + tokenizer, holds one aiohttp session to the router + a
-    ``RouterGenerateClient`` over it, and runs N rollouts of a prompt concurrently. Grading
+    ``RouterGenerateClient`` over it, and runs the rollouts it is given concurrently. Grading
     and VLM image processing run in-process (GIL-bound), so a fleet of these actors
     (``--rollout.num_runners``) parallelizes that work; the trainer round-robins rollouts
     across them (no pool wrapper — just a list + an index)."""
 
     def __init__(self, agent_path, router_url, *, model_path=None, model_name="policy"):
-        import aiohttp
-
         from molt.agents.base import load_agent_runner  # lazy: router.py is imported by _chat_server
         from molt.utils import get_tokenizer
         from molt.utils.vlm_utils import media_token_ids

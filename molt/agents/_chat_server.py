@@ -202,16 +202,14 @@ class _Session:
     # This rollout's id, reused as the router ``x-session-id`` (the consistent_hash routing key; the
     # default cache_aware pins by token prefix) — see ``RouterGenerateClient.generate``.
     session_id: str | None = None
-    # THIS rollout's SamplingParams (carries the train-vs-eval temperature / max_tokens for this
-    # call). Used as the per-turn default before the agent's own body overrides it; the fallback is
-    # ChatServerState.default_sampling, which is frozen at the FIRST execute — so an agent that
-    # doesn't re-send temperature would otherwise sample every later train/eval call at the
-    # first-caller's temperature (silent train/eval sampling-temperature mismatch).
+    # This rollout's SamplingParams (train or eval temperature / top_p / max_tokens). Every turn
+    # samples at these; a request may only change max_tokens (see _build_sampling_params). Without
+    # them a session falls back to ChatServerState.default_sampling, the first rollout's: an eval
+    # rollout would then sample at the training temperature.
     sampling_params: Any = None
     last_action_text: str = ""  # the last reply as generated (end-of-turn token included), for the TITO boundary
-    # Token-exact Trajectory segments for this episode. Normal multi-turn = ONE segment that later
-    # turns append to in place; a compaction (the agent rewrites/shortens history) or a non-prefix
-    # template re-render of prior turns starts a fresh segment. Empty until the first turn generates.
+    # This episode's segments (usually one; the module docstring says when a new one starts).
+    # Empty until the first turn generates.
     trajectories: list = field(default_factory=list)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # serialize turns within a session
     last_messages: list | None = None  # the last turn's request: the next one extends it or starts a new segment
@@ -222,7 +220,7 @@ class ChatServerState:
     live session accumulators. ``transport`` is the shared ``RouterGenerateClient``
     (``.generate(token_ids, sp, mm)`` + the shared ``.http`` session, base-URL'd to the router)."""
 
-    def __init__(self, transport, processor, model_name: str, max_length: int, default_sampling):
+    def __init__(self, transport, processor, model_name: str, max_length: int, default_sampling=None):
         self.transport = transport  # RouterGenerateClient: .generate(token_ids, sp, mm) over /inference/v1/generate
         self.processor = processor
         self.model_name = model_name
@@ -274,11 +272,9 @@ def _messages_to_chat(state: ChatServerState, messages: list) -> tuple[list, lis
 
 
 async def _run_turn(state: ChatServerState, session: _Session, body: dict, gone=None) -> tuple[str, str]:
-    """Grow the session's current token-exact Trajectory segment by one turn, then generate over its
-    EXACT accumulated tokens (TITO). A new segment (full CLIENT-SIDE render, the same
-    ``apply_chat_template`` -> ``process_prompt_with_images`` path the RL dataset uses) starts the
-    episode AND resumes after a compaction; a normal continuation appends only the new chat-template
-    delta, so the trained tokens stay identical to what vLLM generated over — no re-template drift.
+    """Grow the session's current segment by one turn, then generate over its EXACT accumulated
+    tokens (TITO). A new segment is rendered and tokenized in full; a continuation appends only the
+    new chat-template delta (the module docstring says which applies, and why).
 
     Every request is sampled, in training and eval alike: what to do about a truncated or unparseable
     reply is the agent's call. A re-sent turn starts a fresh segment, and the reply it replaces stays
@@ -426,8 +422,8 @@ async def _run_turn(state: ChatServerState, session: _Session, body: dict, gone=
     else:
         traj.append_feedback(prev_action_text, delta_text, delta_ids)
     traj.truncated = traj.truncated or finish_reason == "length"
-    # off_policy_len: leading tokens generated under stale weights when a broadcast landed
-    # mid-request (per-token IS still corrects them); the transport reports it, same as the step runner.
+    # off_policy_len is always 0 over HTTP (see Trajectory.off_policy_action_lens); it is passed
+    # through as the step runner does.
     traj.append_action(
         action_ids,
         action_logprobs,
@@ -443,12 +439,10 @@ async def _run_turn(state: ChatServerState, session: _Session, body: dict, gone=
 
 
 def stitch_session(state: ChatServerState, session_id: str, result):
-    """Return the rollout's token-exact trajectory segments (usually ONE; more when the agent
-    compacted history mid-episode or the template re-rendered prior turns non-prefix), each stamped
-    with the terminal reward/score/info. Multi-turn
-    actions are separate action ranges within a segment (like the step runner); all segments share the
-    one ``rollout_id`` + reward the trainer assigns, so group baselines dedup them to one reward per
-    rollout. Empty list when nothing was generated (the first prompt alone exceeded max_length)."""
+    """Return the rollout's segments (usually one; see the module docstring), each stamped with the
+    terminal reward/score/info. They share the one ``rollout_id`` the trainer assigns, so group
+    baselines count one reward per rollout. Empty list when nothing was generated (the first prompt
+    alone exceeded max_length)."""
     session = state.sessions.get(session_id)
     if session is None:
         raise RuntimeError(f"Unknown session {session_id} at stitch")
@@ -456,7 +450,7 @@ def stitch_session(state: ChatServerState, session_id: str, result):
         traj.reward = result.reward
         traj.scores = result.score if result.score is not None else result.reward
         traj.extra_logs = result.info or {}
-        if result.images is not None:
+        if result.images is not None:  # here Result.images replaces the dataset images of the sample
             traj.images = result.images
     # The agent's own cut (turn cap, budget) ends the episode, so it lands on the last segment
     # only; truncated_rate counts segments, and the earlier ones were generated in full.

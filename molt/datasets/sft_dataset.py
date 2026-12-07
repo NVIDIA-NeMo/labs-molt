@@ -82,8 +82,11 @@ def discover_reply_markers(tokenizer):
     # prompt shares with a real mid-chat reply — that prefix opens every reply.
     after_user = encode(user)
     gen_prompt = encode(user, generation_prompt=True)[len(after_user) :]
-    mid_reply = encode(reply_a + [{"role": "user", "content": "z"}])[len(after_user) :]
+    two_turns = encode(reply_a + [{"role": "user", "content": "z"}])
+    mid_reply = two_turns[len(after_user) :]
     reply_open = gen_prompt[: _common_len(gen_prompt, mid_reply)] or gen_prompt
+    if not reply_open:
+        raise ValueError("SFTDataset: could not find the assistant reply opener in the chat template.")
 
     # A reply ends at whatever the template appends after it. Render the reply as the LAST
     # turn: a real stop token then sits at the very end (train it); GLM appends nothing, so
@@ -93,11 +96,8 @@ def discover_reply_markers(tokenizer):
     if terminator:
         reply_close, supervise_close = terminator[0], True
     else:
-        full = encode(reply_a + [{"role": "user", "content": "z"}])
-        reply_close, supervise_close = full[len(ids_a)], False
+        reply_close, supervise_close = two_turns[len(ids_a)], False
 
-    if not reply_open:
-        raise ValueError("SFTDataset: could not find the assistant reply opener in the chat template.")
     return reply_open, reply_close, supervise_close
 
 
@@ -167,20 +167,18 @@ class SFTDataset(Dataset):
         data_cfg = strategy.args.data
         self.input_key = data_cfg.input_key
         self.output_key = data_cfg.output_key
-        self._maybe_override_chat_template(getattr(data_cfg, "tokenizer_chat_template", None))
+        self._maybe_override_chat_template(data_cfg.tokenizer_chat_template)
 
         # Assistant-reply span markers, discovered from the (possibly overridden) chat
         # template so the loss mask works for any model — see discover_reply_markers.
         self.reply_open, self.reply_close, self.supervise_close = discover_reply_markers(self.text_tokenizer)
 
         # Build the chat conversation for every row once via dataset.map (Arrow-backed +
-        # multiprocessed). Stored as a JSON string since HF datasets can't hold a raw
-        # list-of-dicts column. KEEP the mapped/filtered Arrow dataset (memory-mapped) and index
-        # it lazily in __getitem__ — pulling rows["conversation"]/rows["images"] into Python lists
-        # materialized the whole corpus in RAM and OOMs on large SFT datasets.
+        # multiprocessed), as a JSON string since HF datasets can't hold a raw list-of-dicts
+        # column. The result stays a memory-mapped Arrow dataset that __getitem__ indexes, so a
+        # large corpus is never loaded into RAM.
         rows = dataset.map(self._build_row, remove_columns=dataset.column_names, num_proc=num_processors)
         self.rows = rows.filter(lambda r: r["conversation"] is not None)
-        self._has_images = image_key is not None
 
     def _maybe_override_chat_template(self, override: Optional[str]) -> None:
         """--data.tokenizer_chat_template: a .jinja file path or a literal template."""
@@ -206,7 +204,7 @@ class SFTDataset(Dataset):
         messages = self._to_messages(row)
         if messages is None:
             return {"conversation": None, "images": None}
-        return {"conversation": json.dumps(messages), "images": images if self.image_key else None}
+        return {"conversation": json.dumps(messages), "images": images}
 
     def _to_messages(self, row) -> Optional[List[dict]]:
         """Assemble a [{role, content}, ...] conversation, or None to drop the row.
@@ -237,11 +235,9 @@ class SFTDataset(Dataset):
         return len(self.rows)
 
     def __getitem__(self, idx):
-        # Lazy: read this row from the mmap'd Arrow dataset and render on demand — no
-        # RAM-resident conversations/image_refs lists.
         row = self.rows[idx]
         messages = json.loads(row["conversation"])
-        images = row["images"] if self._has_images else None
+        images = row["images"]
         text = self.text_tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
         token_ids, mm_inputs = self._tokenize(text, images)
         loss_mask = self._loss_mask(token_ids)
@@ -275,8 +271,6 @@ class SFTDataset(Dataset):
                 # placeholder token (cutting placeholders would desync mm_inputs;
                 # see media_token_ids). Samples whose images alone exceed
                 # max_length stay whole — rare, and bounded by max_images_per_prompt.
-                # keep_len normally == max_length, but may be extended past it to
-                # cover a trailing image placeholder run (never split mid-image).
                 keep_len = self.max_length
                 if self.media_token_ids:
                     last_media = max((i for i, t in enumerate(token_ids) if t in self.media_token_ids), default=-1)

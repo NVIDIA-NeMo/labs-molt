@@ -35,11 +35,12 @@ def get_strategy(args):
     from molt.trainer.fsdp import FsdpStrategy
 
     return FsdpStrategy(
-        seed=getattr(args.train, "seed", 42),
-        full_determinism=getattr(args.train, "full_determinism_enable", False),
+        seed=args.train.seed,
+        full_determinism=args.train.full_determinism_enable,
+        # Only SFT has a top-level --max_norm; RL clips per optimizer (--actor.max_norm, --critic.max_norm).
         max_norm=getattr(args, "max_norm", 1.0),
-        micro_train_batch_size=getattr(args.train, "micro_batch_size", 1),
-        train_batch_size=getattr(args.train, "batch_size", 128),
+        micro_train_batch_size=args.train.micro_batch_size,
+        train_batch_size=args.train.batch_size,
         args=args,
     )
 
@@ -60,10 +61,7 @@ def is_vlm_model(pretrain: str) -> bool:
 
 
 def get_tokenizer(pretrain, model, padding_side="left", use_fast=True):
-    is_vlm = getattr(model, "is_vlm", False) if model is not None else False
-    if not is_vlm:
-        is_vlm = is_vlm_model(pretrain)
-
+    is_vlm = is_vlm_model(pretrain)
     if is_vlm:
         from transformers import AutoProcessor
 
