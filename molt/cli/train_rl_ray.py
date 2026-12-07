@@ -1304,19 +1304,6 @@ if __name__ == "__main__":
             "reused. Enable at most one of the two."
         )
 
-    if args.train.routing_replay:
-        # Fail here, before vLLM and the models load, if the installed AutoModel predates Rollout
-        # Routing Replay (PR #2797). The vLLM side only needs enable_return_routed_experts; the
-        # training side needs this module + the Gate hooks.
-        try:
-            import nemo_automodel.components.moe.router_replay  # noqa: F401
-        except ImportError as exc:
-            raise RuntimeError(
-                "--train.routing_replay needs AutoModel Rollout Routing Replay "
-                "(nemo_automodel.components.moe.router_replay, PR #2797). The installed nemo_automodel "
-                "predates it: install the AutoModel commit that setup.py pins."
-            ) from exc
-
     if args.fsdp.packing_samples:
         # tilelang joins te/fa2: DSA (glm_moe_dsa) is THD-native and *requires* packing.
         if args.fsdp.attn_implementation not in {"te", "flash_attention_2", "tilelang"}:

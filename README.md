@@ -137,6 +137,7 @@ The default is upstream NeMo AutoModel, pinned in `setup.py`.
 [`automodel-slim`](https://github.com/NVIDIA-NeMo/labs-molt/tree/automodel-slim) is Molt's own trimmed copy
 of that pinned commit, with the same package name, import paths, and API. To opt in, see
 [Installation](https://nvidia-nemo.github.io/labs-molt/guide/?p=installation) in the guide.
+It is deprecated for now: Molt is developed and tested against the upstream pin only.
 
 ## 🚀 Quick Start
 
