@@ -25,12 +25,9 @@
 #SBATCH --overcommit
 #SBATCH --exclusive
 
-# Before you submit:
-#   - replace the --account placeholder above and set MODEL_PATH;
-#   - CONTAINER_IMAGE must be an image file on disk (default: images/molt-cu13.sqsh in the checkout);
-#   - run sbatch from the repository root, or set MOLT_PATH to it;
-#   - the checkout, MODEL_PATH, the datasets and SAVE_ROOT reach the container as host paths, so they
-#     must lie under a directory mounted at the same path inside (CONTAINER_MOUNTS; default /lustre).
+# Before you submit: replace the --account placeholder above, set MODEL_PATH, and run sbatch from the
+# repository root (or set MOLT_PATH). The image file and the paths that must be visible inside the
+# container are listed under "Before you submit a Slurm script" in docs/guide/pages/recipes.md.
 
 set -euo pipefail
 

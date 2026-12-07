@@ -394,7 +394,7 @@ def test_generate_samples_stops_once_a_whole_pool_fails_after_an_accepted_group(
 
 
 def test_generate_samples_goes_on_while_rollouts_work_between_failed_ones(monkeypatch):
-    """The guard counts rollouts that fail in a row, not all of them: a working rollout ends the streak."""
+    """The guard counts rollouts that fail in a row, not all of them: an accepted group ends the streak."""
     generator = _new_generator()
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=4, n_samples_per_prompt=1, vllm_generate_batch_size=2),
@@ -418,8 +418,8 @@ def test_generate_samples_goes_on_while_rollouts_work_between_failed_ones(monkey
 
 
 def test_generate_samples_goes_on_while_working_rollouts_are_dropped_between_failed_ones(monkeypatch):
-    """A rollout that ran and was dropped for another reason ends the streak too: the environment
-    works, even though no group is accepted."""
+    """A group that ran without a failure and was dropped for another reason ends the streak too: the
+    environment works, even though no group is accepted."""
     generator = _new_generator()
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=3, n_samples_per_prompt=1, vllm_generate_batch_size=2),
@@ -439,6 +439,25 @@ def test_generate_samples_goes_on_while_working_rollouts_are_dropped_between_fai
 
     assert samples == [] and exhausted
     assert rollout_metrics["rollout/dropped/runner_error"] == 5.0  # more than one pool (2), never two in a row
+
+
+def test_generate_samples_stops_when_every_group_loses_a_rollout(monkeypatch):
+    """Half the runners broken: every group is short of a rollout, so none is accepted and none runs
+    without a failure. The failures add up to a pool and the run stops."""
+    generator = _new_generator()
+    generator.args = SimpleNamespace(
+        rollout=SimpleNamespace(batch_size=3, n_samples_per_prompt=2, vllm_generate_batch_size=3),
+        algo=SimpleNamespace(dynamic_filtering_enable=False),
+        train=SimpleNamespace(partial_rollout_enable=False),
+    )
+    generator.prompts_dataloader = _prompt_loader(100)
+    _wire_fake_vllm(generator, monkeypatch, _sample)
+    monkeypatch.setattr(
+        samples_generator.ray, "get", lambda handle: [(_sample(handle.group_id), None), (None, "runner_error")]
+    )
+
+    with pytest.raises(RuntimeError, match="6 rollouts failed in a row"):
+        generator.generate_samples()
 
 
 def test_dynamic_filtering_counts_compaction_segments_once_per_rollout(monkeypatch):

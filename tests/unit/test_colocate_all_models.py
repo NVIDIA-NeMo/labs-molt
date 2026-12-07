@@ -114,7 +114,7 @@ def test_colocated_step_is_one_turn_of_the_fsdp_models_ending_with_the_sync(monk
         ("unlock",),
     ]
     assert global_step == 5
-    assert {"timing/gpus_to_fsdp", "timing/gpus_to_vllm", "timing/broadcast_lock_wait"} <= set(status)
+    assert {"timing/gpus_to_fsdp", "timing/gpus_to_vllm", "timing/step_lock_wait"} <= set(status)
 
 
 def test_colocated_engines_keep_their_weights_through_a_step_without_a_sync(monkeypatch):

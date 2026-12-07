@@ -93,7 +93,7 @@ What else the flag changes:
 - `timing/gpus_to_fsdp` and `timing/gpus_to_vllm` are what the two handovers of a step cost. They
   grow with the model: the FSDP models' weights and optimizer state cross between GPU and CPU
   memory every step, less the part `--fsdp.offload` already keeps on the CPU. The step's wait for
-  a batch still in generation is `timing/broadcast_lock_wait`.
+  a batch still in generation is `timing/step_lock_wait`.
 
 ## Two recipes, one command
 

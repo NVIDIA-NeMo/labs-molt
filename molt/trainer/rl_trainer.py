@@ -899,7 +899,7 @@ class TrainingActor(BaseRLTrainer):
         # Leaving the pause handed the GPUs back to the engines.
         status["timing/gpus_to_fsdp"] = gpus_to_fsdp
         status["timing/gpus_to_vllm"] = time.time() - step_end
-        status["timing/broadcast_lock_wait"] = lock_wait  # the step's one wait for the lock
+        status["timing/step_lock_wait"] = lock_wait  # the step's one wait for the lock; its sync waits for none
         return status, global_step
 
     def _save_checkpoint(self, *args) -> None:

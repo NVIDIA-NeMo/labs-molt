@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import asyncio
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -150,8 +151,9 @@ def test_step_env_runner_caps_feedback_at_max_length():
 
 
 def test_agent_file_with_postponed_annotations_and_a_dataclass_loads(tmp_path):
-    """dataclasses resolves string annotations through sys.modules[cls.__module__], so the
-    loader has to register the agent module before running it."""
+    """dataclasses resolves string annotations through sys.modules[cls.__module__], so the loader
+    registers the agent module while it runs the file, and only then: Ray pickles the classes of a
+    module it cannot import by value, which is what lets them reach processes that never loaded the file."""
     agent = tmp_path / "agent.py"
     agent.write_text(
         "from __future__ import annotations\n"
@@ -168,3 +170,4 @@ def test_agent_file_with_postponed_annotations_and_a_dataclass_loads(tmp_path):
         "        super().__init__(MyEnv)\n"
     )
     assert isinstance(load_agent_runner(str(agent)), StepEnvRunner)
+    assert "agent_module" not in sys.modules

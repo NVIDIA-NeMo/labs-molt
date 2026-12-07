@@ -129,11 +129,10 @@ class Experience:
     group_ids: list[str] = field(default_factory=list)
     rollout_ids: list[str] = field(default_factory=list)
 
-    # Lazy samples. When set, the fields in HEAVY_FIELDS live in the object store of the runner that
-    # generated the sample, and this is the ref to them. The light fields (masks, rewards, ids, info)
-    # stay here: the controller groups, scores and length-balances samples without fetching an image,
-    # and `reload()` brings the heavy fields straight from the runner to the rank that trains on the
-    # sample. None once the sample is local.
+    # Lazy samples: when set, the HEAVY_FIELDS live in the object store of the runner that generated
+    # the sample, and this is the ref to them. The controller groups, scores and length-balances on the
+    # light fields without fetching an image; `reload()` brings the heavy ones straight from the runner
+    # to the rank that trains on the sample. None once the sample is local.
     heavy_ref: Any = None
 
     # What the training forward needs and the controller does not: image bytes and pixel_values,

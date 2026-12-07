@@ -238,7 +238,7 @@ class SamplesGenerator:
         prompts_dispatched = 0
         groups_accepted = 0
         groups_completed = 0
-        failed_in_a_row = 0  # rollouts of the latest groups in which every rollout failed in its runner
+        failed_in_a_row = 0  # rollouts that failed in their runner since a group last worked
         stalled_s = 0  # how long the wait below has gone without a finished rollout
         drop_counts: Dict[str, int] = defaultdict(int)
         score_stats: Dict[str, float] = defaultdict(float)  # pre-DAPO-filter score stats
@@ -290,12 +290,12 @@ class SamplesGenerator:
                     self._finished_samples.extend(group_samples)
                     groups_accepted += 1
                     progress.update(1)
-                # A whole pool of rollouts failed in the runners, group after group: the agent, router or
-                # engine is broken. Refilling would only drain the dataset and export an untrained model.
-                # A group in which a rollout worked ends the streak, so a flaky environment does not stop a run.
+                # A whole pool of rollouts failed in the runners while no group worked: the agent, router or
+                # an engine is broken. Refilling would only drain the dataset and export an untrained model.
+                # A group that is accepted, or runs without a failure and is filtered out, ends the streak.
                 failed_in_group = drop_counts.get("runner_error", 0) - failed_before
+                failed_in_a_row = 0 if group_samples or not failed_in_group else failed_in_a_row + failed_in_group
                 n_samples = generate_kwargs.get("n_samples_per_prompt", self.args.rollout.n_samples_per_prompt)
-                failed_in_a_row = failed_in_a_row + failed_in_group if failed_in_group >= n_samples else 0
                 if failed_in_a_row >= inflight_capacity * n_samples:
                     raise RuntimeError(
                         f"{failed_in_a_row} rollouts failed in a row. The cause is in "

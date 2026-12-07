@@ -297,8 +297,14 @@ def load_agent_runner(agent_path: str) -> Runner:
 
     spec = importlib.util.spec_from_file_location("agent_module", agent_path)
     agent_module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = agent_module  # dataclasses and pickle look a class's module up there
-    spec.loader.exec_module(agent_module)
+    # Registered only while the file runs: a dataclass with postponed annotations looks its module up
+    # there. Left registered, Ray would pickle the agent's classes by reference to a module that the
+    # processes receiving them never loaded; unregistered, it pickles them by value.
+    sys.modules[spec.name] = agent_module
+    try:
+        spec.loader.exec_module(agent_module)
+    finally:
+        del sys.modules[spec.name]
 
     assert hasattr(agent_module, "AgentRunner"), "Agent module must contain AgentRunner class"
     agent_runner_cls = agent_module.AgentRunner
