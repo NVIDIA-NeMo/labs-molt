@@ -31,9 +31,12 @@ from molt.trainer.algorithm.advantage import (
     get_advantage_estimator,
 )
 from molt.trainer.algorithm.experience import Experience
+from molt.utils.logging_utils import init_logger
 
 if TYPE_CHECKING:
     from molt.trainer.workers.actor_group import RayActorGroup
+
+logger = init_logger(__name__)
 
 
 def rollout_and_group_ids(experience):
@@ -101,6 +104,8 @@ class RemoteExperienceMaker:
         critic_model_group: RayActorGroup = None,
         **kwargs,
     ):
+        super().__init__()
+
         self.strategy = strategy
         self.args = strategy.args
         self.advantage_estimator = strategy.args.algo.advantage.estimator

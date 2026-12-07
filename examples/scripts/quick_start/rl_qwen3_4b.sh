@@ -16,9 +16,9 @@
 
 # Single-node quick-start: Qwen3-4B dense math RL.
 #
-# 8 GPUs on one machine, split 4 actor + 4 vLLM rollout. No slurm. Same batch and
-# context as slurm/rl_qwen3_4b.sh; the data is DAPO-Math-17k, prepared on the first run,
-# and one TP4 engine serves the rollouts.
+# 8 GPUs on one machine, split 4 actor + 4 vLLM rollout. No slurm. Same
+# standard batch / context / dataset as slurm/rl_qwen3_4b.sh — only the topology
+# differs (1 node here, 2 nodes there).
 #
 #   MODEL_PATH=/path/to/Qwen3-4B bash examples/scripts/quick_start/rl_qwen3_4b.sh
 
@@ -62,6 +62,7 @@ fi
 trap '[ "$STARTED_RAY" = "1" ] && ray stop --force >/dev/null 2>&1 || true' EXIT
 
 cd "$REPO_ROOT"
+# Standard config: MAX_LEN=16384, ROLLOUT=16, N=8, TRAIN_BATCH=128, text math dataset.
 python3 -u -m molt.cli.train_rl_ray \
   --actor.model_name_or_path "$MODEL_PATH" \
   --data.prompt_dataset "$PROMPT_DATASET" \

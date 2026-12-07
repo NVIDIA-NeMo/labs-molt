@@ -26,7 +26,7 @@
 #SBATCH --exclusive
 
 # Qwen3-4B dense math RL with packed sequences (--fsdp.packing_samples).
-# A self-contained copy of the rl_qwen3_6_35b.sh launcher without the VLM / MoE settings
+# Thin wrapper over rl_qwen3_6_35b.sh that strips the VLM/MoE knobs
 # (EP=1, text-only single-turn math agent).
 #
 # Qwen3 loads through nemo_automodel's native implementation, whose packed (THD) attention is
@@ -42,8 +42,6 @@ export MODEL_PATH="${MODEL_PATH:?Set MODEL_PATH to the Qwen3-4B checkpoint.}"
 export TP_SIZE="${TP_SIZE:-1}"
 export EP_SIZE="${EP_SIZE:-1}"
 export CP_SIZE="${CP_SIZE:-1}"
-# MAX_LENGTH is the total-context budget (prompt + generation): data.max_len and vLLM
-# max_model_len, and the only generation bound.
 export MAX_LENGTH="${MAX_LENGTH:-16384}"
 export FSDP_ATTN_IMPLEMENTATION="${FSDP_ATTN_IMPLEMENTATION:-te}"
 
@@ -65,13 +63,26 @@ export SAVE_ROOT="${SAVE_ROOT:-$REPO_ROOT/outputs/rl-qwen3-4b-packing/run}"
 export WANDB_PROJECT="${WANDB_PROJECT:-molt_rl_qwen3_4b_packing}"
 export WANDB_RUN_NAME="${WANDB_RUN_NAME:-qwen3_4b_packing_$SLURM_JOB_ID}"
 
+# === Inlined launcher (was slurm/_launcher.sh) ===
+# Packing on by default (this is the FA2 packed-path recipe); set PACKING_SAMPLES=0
+# to run the plain AutoModel path (e.g. sdpa, no cu_seq_lens) for A/B debugging.
+# Snapshot caller-wrapper positional args before `set --` clears $@ (the line below
+# then re-injects only the packing flag).
+_FWD_ARGS=("$@")
+set --
+[ "${PACKING_SAMPLES:-1}" = "1" ] && set -- --fsdp.packing_samples
 set -x
 
+REPO_ROOT="${MOLT_PATH:-${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}}"
 CONTAINER_IMAGE="${CONTAINER_IMAGE:-$REPO_ROOT/images/molt-cu13.sqsh}"
+MODEL_PATH="${MODEL_PATH:?Set MODEL_PATH to the VLM checkpoint to train.}"
 
 # PROMPT_DATASET / EVAL_DATASET are exported above (proRL_text_rl by default).
 # Override either env var to swap in your own text-only math data.
 test -n "${PROMPT_DATASET:-}"
+
+SAVE_ROOT="${SAVE_ROOT:-$REPO_ROOT/outputs/molt-async-visual-rl/$SLURM_JOB_ID}"
+AGENT_PATH="${AGENT_PATH:-/molt/examples/python/agents/math.py}"
 
 # Default the AutoModel source override to the sibling checkout if it exists, so
 # the latest main wins over the version baked into the container image.
@@ -85,6 +96,11 @@ fi
 GPUS_PER_NODE="${GPUS_PER_NODE:-8}"
 RAY_PORT="${RAY_PORT:-6379}"
 DASHBOARD_PORT="${DASHBOARD_PORT:-8265}"
+# MAX_LENGTH is the shared total-context budget (prompt + generation), used as both
+# data.max_len and vLLM max_model_len. It is the only generation bound: a turn may
+# use whatever context is left, and multi-turn agents accumulate history within it.
+MAX_LENGTH="${MAX_LENGTH:-65536}"
+MAX_SAMPLES="${MAX_SAMPLES:-8192}"
 # rollout_batch_size = unique prompts the trainer dispatches per
 # `make_experience` call. The trainer's policy_train loop drops trailing
 # microbatches when `microbatches_per_rollout < grad_accum`, so size
@@ -99,14 +115,16 @@ N_SAMPLES_PER_PROMPT="${N_SAMPLES_PER_PROMPT:-8}"
 # larger value (e.g. 2048) for stability runs; step time scales linearly and
 # the 4h interactive slurm limit caps achievable batch sizes.
 TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-128}"
-# Samples per rank in one microbatch.
+# micro_batch_size=1 for large MoE actors: long visual prompts + generations
+# push activation memory past 80GB even with gradient checkpointing + colocated
+# actor/ref. With expandable_segments allocator, mb=1 fits comfortably.
 MICRO_BATCH_SIZE="${MICRO_BATCH_SIZE:-1}"
-# Finished rollout batches that may wait for the trainer. At 1 the next batch is generated while
-# the trainer works on the current one; raise it to let rollout run further ahead.
+# Pure async + partial rollout: queue depth >= 2 so train overlaps next rollout.
 ASYNC_QUEUE_SIZE="${ASYNC_QUEUE_SIZE:-1}"
-# vLLM rollout side: one node of eight single-GPU engines.
+# vLLM rollout side: dedicated full node, TP+EP hybrid for MoE.
 VLLM_NUM_ENGINES="${VLLM_NUM_ENGINES:-8}"
 VLLM_TP_SIZE="${VLLM_TP_SIZE:-1}"
+VLLM_GPU_MEMORY_UTILIZATION="${VLLM_GPU_MEMORY_UTILIZATION:-0.95}"
 VLLM_MM_ENCODER_ATTN_BACKEND="${VLLM_MM_ENCODER_ATTN_BACKEND:-TORCH_SDPA}"
 VLLM_GDN_PREFILL_BACKEND="${VLLM_GDN_PREFILL_BACKEND:-triton}"
 # Default to Triton attention to avoid AOT-compiled FA2 PTX kernels that can
@@ -115,9 +133,14 @@ VLLM_GDN_PREFILL_BACKEND="${VLLM_GDN_PREFILL_BACKEND:-triton}"
 VLLM_ATTENTION_BACKEND="${VLLM_ATTENTION_BACKEND:-TRITON_ATTN}"
 VLLM_ENFORCE_EAGER="${VLLM_ENFORCE_EAGER:-0}"
 VLLM_DISTRIBUTED_EXECUTOR_BACKEND="${VLLM_DISTRIBUTED_EXECUTOR_BACKEND:-mp}"
-# AutoModel actor side: 1 dedicated node.
+VLLM_ENABLE_EXPERT_PARALLEL="${VLLM_ENABLE_EXPERT_PARALLEL:-1}"
+# AutoModel actor side: 1 dedicated node, TP+EP+CP for MoE actors.
 ACTOR_NODES="${ACTOR_NODES:-1}"
 ACTOR_GPUS_PER_NODE="${ACTOR_GPUS_PER_NODE:-8}"
+TP_SIZE="${TP_SIZE:-2}"
+EP_SIZE="${EP_SIZE:-2}"
+CP_SIZE="${CP_SIZE:-2}"
+FREEZE_VISUAL_ENCODER="${FREEZE_VISUAL_ENCODER:-1}"
 # Algo
 KL_COEF="${KL_COEF:-0.001}"
 MOE_AUX_LOSS_COEF="${MOE_AUX_LOSS_COEF:-0.000}"
@@ -135,8 +158,6 @@ export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
 export RAY_USAGE_STATS_ENABLED=0
 export RAY_DISABLE_DOCKER_CPU_WARNING=1
 export VLLM_WORKER_MULTIPROC_METHOD="${VLLM_WORKER_MULTIPROC_METHOD:-spawn}"
-# These are this launcher's knobs, not vLLM settings. vLLM flags every VLLM_* variable it does not
-# define, so they are kept out of the job's environment here and unset again inside the container.
 export -n VLLM_NUM_ENGINES VLLM_TP_SIZE VLLM_GPU_MEMORY_UTILIZATION VLLM_MM_ENCODER_ATTN_BACKEND VLLM_GDN_PREFILL_BACKEND VLLM_ATTENTION_BACKEND VLLM_ENFORCE_EAGER VLLM_DISTRIBUTED_EXECUTOR_BACKEND VLLM_ENABLE_EXPERT_PARALLEL
 
 # Mount the host's /dev/shm into the container. vLLM's multiproc executor uses
@@ -162,8 +183,9 @@ ip_head="$head_ip:$RAY_PORT"
 # vLLM >=0.20 ignores the legacy VLLM_ATTENTION_BACKEND env var; the attention backend
 # is plumbed through --vllm.attention_backend → EngineArgs instead. The MoE-side
 # FlashInfer fallback still uses an env var (VLLM_USE_FLASHINFER_MOE_FP16=0) for now.
-# expandable_segments reduces allocator fragmentation over long generations.
-ray_env="unset VLLM_NUM_ENGINES VLLM_TP_SIZE VLLM_GPU_MEMORY_UTILIZATION VLLM_MM_ENCODER_ATTN_BACKEND VLLM_GDN_PREFILL_BACKEND VLLM_ATTENTION_BACKEND VLLM_ENFORCE_EAGER VLLM_DISTRIBUTED_EXECUTOR_BACKEND VLLM_ENABLE_EXPERT_PARALLEL; cd /molt && export HF_HOME=/root/.cache/huggingface TOKENIZERS_PARALLELISM=true RAY_USAGE_STATS_ENABLED=0 RAY_DISABLE_DOCKER_CPU_WARNING=1 VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_USE_FLASHINFER_MOE_FP16=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True MAX_AGENT_TURNS=$MAX_AGENT_TURNS${EXTRA_PYTHONPATH_EXPORT}"
+# expandable_segments reduces fragmentation when long generations push the
+# 30B colocated actor+ref close to 80GB.
+ray_env="unset VLLM_NUM_ENGINES VLLM_TP_SIZE VLLM_GPU_MEMORY_UTILIZATION VLLM_MM_ENCODER_ATTN_BACKEND VLLM_GDN_PREFILL_BACKEND VLLM_ATTENTION_BACKEND VLLM_ENFORCE_EAGER VLLM_DISTRIBUTED_EXECUTOR_BACKEND VLLM_ENABLE_EXPERT_PARALLEL; cd /molt && export HF_HOME=/root/.cache/huggingface TOKENIZERS_PARALLELISM=true RAY_USAGE_STATS_ENABLED=0 RAY_DISABLE_DOCKER_CPU_WARNING=1 VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_USE_FLASHINFER_MOE_FP16=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True MAX_AGENT_TURNS=${MAX_AGENT_TURNS:-2}${EXTRA_PYTHONPATH_EXPORT}"
 
 srun --nodes=1 --ntasks=1 -w "$head_node" "${CONTAINER_ARGS[@]}" bash -lc "
 set -e
@@ -254,7 +276,6 @@ RL_ARGS=(
   --train.colocate_fsdp_models
   --actor.num_nodes "$ACTOR_NODES"
   --actor.num_gpus_per_node "$ACTOR_GPUS_PER_NODE"
-  # A reference model is built only for a KL to it (--algo.kl.ref model); these size it like the actor.
   --ref.num_nodes "$ACTOR_NODES"
   --ref.num_gpus_per_node "$ACTOR_GPUS_PER_NODE"
   --vllm.num_engines "$VLLM_NUM_ENGINES"
@@ -287,8 +308,8 @@ RL_ARGS=(
   --ckpt.path "$SAVE_ROOT/state"
   --ckpt.save_steps "${SAVE_STEPS:-5}"
   --logger.logging_steps 1
-  --logger.wandb.project "$WANDB_PROJECT"
-  --logger.wandb.run_name "$WANDB_RUN_NAME"
+  --logger.wandb.project "${WANDB_PROJECT:-molt_async_visual_rl}"
+  --logger.wandb.run_name "${WANDB_RUN_NAME:-visual_rl_$SLURM_JOB_ID}"
 )
 
 RL_ARGS+=(--train.agent_path "$AGENT_PATH")
@@ -304,6 +325,9 @@ if [ "$VLLM_ENFORCE_EAGER" = "1" ]; then
   RL_ARGS+=(--vllm.enforce_eager)
 fi
 
+# FSDP2 CPUOffloadPolicy: streams optimizer + grads to CPU per layer. Saves
+# ~15GB / rank for 30B MoE in bf16 — required to fit MAX_LENGTH=32k under
+# colocated actor/ref with EP=8 CP=2.
 # --fsdp.offload level: FSDP_CPU_OFFLOAD=1 -> full (params to CPU; breaks MoE),
 # OFFLOAD_OPTIMIZER=1 -> optimizer (AdamW step on CPU, params stay on GPU; MoE-safe).
 FSDP_OFFLOAD=none
@@ -320,18 +344,24 @@ if [ "$FREEZE_VISUAL_ENCODER" = "1" ]; then
 fi
 
 # Resume from the last checkpoint at $SAVE_ROOT/state. Set LOAD_ENABLE=1 (and
-# point SAVE_ROOT to a prior run's directory) to continue a run across slurm allocations.
+# point SAVE_ROOT to a prior run's directory) to chain RL across slurm
+# allocations — convergence on a 30B agentic VLM RL run typically exceeds the
+# 4h interactive partition limit, so resubmissions are expected.
 if [ "${LOAD_ENABLE:-0}" = "1" ]; then
   RL_ARGS+=(--ckpt.load_enable)
 fi
 
-# EVAL_DATASET always has a value here; EVAL_STEPS=-1 switches the periodic eval off.
-RL_ARGS+=(--eval.dataset "$EVAL_DATASET" --eval.steps "${EVAL_STEPS:-5}" --eval.n_samples_per_prompt "$EVAL_N_SAMPLES_PER_PROMPT")
-# Baseline eval at step 0 (fresh runs only; no-op on resume), to read the pre-RL accuracy.
-# The actor GPUs idle during this rollout-only phase: on a cluster that ends idle-GPU jobs,
-# ask for an exemption at submit time.
-if [ "${EVAL_AT_START:-0}" = "1" ]; then
-  RL_ARGS+=(--eval.eval_at_start)
+if [ -n "$EVAL_DATASET" ]; then
+  RL_ARGS+=(--eval.dataset "$EVAL_DATASET" --eval.steps "${EVAL_STEPS:-5}" --eval.n_samples_per_prompt "${EVAL_N_SAMPLES_PER_PROMPT:-4}")
+  # Baseline eval at step 0 (fresh runs only; no-op on resume). Needed to read
+  # the pre-RL accuracy so step-N gains are attributable. The actor GPUs idle
+  # during this rollout-only phase, so pair EVAL_AT_START=1 with an idle-reaper
+  # exemption (see --comment at submit time).
+  if [ "${EVAL_AT_START:-0}" = "1" ]; then
+    RL_ARGS+=(--eval.eval_at_start)
+  fi
+else
+  RL_ARGS+=(--eval.steps -1)
 fi
 
 if [ "${ENABLE_DYNAMIC_FILTERING:-1}" = "1" ]; then
@@ -346,14 +376,12 @@ if [ -n "${WANDB_API_KEY:-}" ]; then
   RL_ARGS+=(--logger.wandb.key "$WANDB_API_KEY")
 fi
 
-# Packing is on by default (Transformer Engine's packed attention); PACKING_SAMPLES=0 runs the
-# unpacked path, e.g. with sdpa, for A/B debugging.
-if [ "${PACKING_SAMPLES:-1}" = "1" ]; then
-  RL_ARGS+=(--fsdp.packing_samples)
-fi
-
-# Extra arguments go last, so they override the flags above.
+# Forward any positional args from caller wrappers — e.g. the dense
+# Qwen3-4B packing wrapper appends `--fsdp.packing_samples` to opt into
+# the FA2 THD path.
 RL_ARGS+=("$@")
+# Forward the caller-wrapper positional args snapshotted before `set --`.
+RL_ARGS+=("${_FWD_ARGS[@]+"${_FWD_ARGS[@]}"}")
 
 printf -v RL_ARGS_Q " %q" "${RL_ARGS[@]}"
 

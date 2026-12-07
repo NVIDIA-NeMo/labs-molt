@@ -129,15 +129,18 @@ class Experience:
     group_ids: list[str] = field(default_factory=list)
     rollout_ids: list[str] = field(default_factory=list)
 
-    # Lazy samples: when set, the HEAVY_FIELDS live in the object store of the runner that generated
-    # the sample, and this is the ref to them. The controller groups, scores and length-balances on the
-    # light fields without fetching an image; `reload()` brings the heavy ones straight from the runner
-    # to the rank that trains on the sample. None once the sample is local.
+    # Distributed rollout: when set, the heavy tensors below (HEAVY_FIELDS) live in the object
+    # store — produced and kept on the runner that generated the sample — and this holds the ref
+    # to them. The lightweight fields (masks, rewards, ids, info) stay in place, so the controller
+    # groups, scores and length-balances the sample without ever fetching its images. `reload()`
+    # restores the heavy tensors on whichever rank consumes the sample. None once the sample is local.
     heavy_ref: Any = None
 
-    # What the training forward needs and the controller does not: image bytes and pixel_values,
-    # token ids, rollout routing. `rollout_log_probs` stays light: with --algo.kl.ref rollout the
-    # controller reads it as the KL reference.
+    # The fields offloaded to `heavy_ref` — everything the training forward needs (image bytes +
+    # pixel_values, token ids, rollout routing) but the controller's advantage/length-balance logic
+    # does not, so they never reach the controller. Rule: keep only what the controller reads light;
+    # offload the rest (a byte-embedded `images` dataset column can be large). `rollout_log_probs`
+    # stays light: with --algo.kl.ref rollout the controller reads it as the KL reference.
     HEAVY_FIELDS = (
         "sequences",
         "attention_mask",
@@ -149,8 +152,10 @@ class Experience:
     )
 
     def offload(self) -> "Experience":
-        """Move the heavy fields into the object store and keep only the ref (see heavy_ref). Returns
-        self. A no-op if already offloaded: a second put would store the emptied fields."""
+        """Move this sample's heavy fields into the object store (on the producing runner) and keep
+        only a ref, so the controller ships a handle, not images. Returns self. Undo with `reload()`.
+        Idempotent (like `reload()`): a no-op if already offloaded, so a second call never re-puts the
+        now-nulled fields and overwrites the ref."""
         if self.heavy_ref is not None:
             return self
         heavy = {name: getattr(self, name) for name in self.HEAVY_FIELDS}
@@ -160,7 +165,8 @@ class Experience:
         return self
 
     def reload(self) -> "Experience":
-        """Restore the heavy fields from the object store (see heavy_ref). A no-op if already local."""
+        """Restore the heavy fields from the object store — fetched peer-to-peer from wherever they
+        live (the producing runner), never via the controller. Idempotent: a no-op if already local."""
         if self.heavy_ref is not None:
             heavy = ray.get(self.heavy_ref)
             for name, value in heavy.items():
@@ -196,7 +202,6 @@ class Experience:
 def split_experience_batch(experience: Experience) -> List[Experience]:
     """Split a batched Experience into individual single-sample Experiences."""
     batch_size = len(experience.sequences)
-    # The row id served the advantage step (see Experience.index): the split samples carry none.
     experience.index = None
 
     items = []
@@ -295,36 +300,44 @@ def remove_padding_in_sequences(items: List[Experience]) -> List[Experience]:
 def balance_experiences(experiences, args):
     """Assign the rollout equally across DP ranks by total sequence length, returning the samples
     reordered into contiguous per-rank blocks. ``async_run_method_batch``'s even slice then hands
-    each rank its block.
+    each rank its block, and each rank restores its own heavy tensors via ``Experience.reload()``.
 
     Every DP rank must receive the SAME number of samples — unequal counts give different
     ``num_steps`` per rank -> mismatched collective shapes at the world all-reduces -> NCCL hang — so
     the trailing remainder is dropped. Within a rank the block is sorted by length descending so the
     k-th micro-batch is size-matched across ranks (else a straggler trips the 600s NCCL watchdog).
-    Reads the light fields only (see Experience.heavy_ref).
+    Metadata only — the heavy tensors stay in shared memory, so a full image batch never reaches the
+    controller.
     """
     actor_world_size = args.actor.num_nodes * args.actor.num_gpus_per_node
-    dp_size = actor_world_size // get_model_parallel_size(args)
-    if dp_size <= 0:
-        raise ValueError(f"Invalid number of DP ranks: {dp_size}")
-    if len(experiences) < dp_size:
+    effective_num = actor_world_size // get_model_parallel_size(args)
+    if effective_num <= 0:
+        raise ValueError(f"Invalid effective actor count: {effective_num}")
+    if len(experiences) < effective_num:
         raise ValueError(
-            f"Cannot balance {len(experiences)} samples across {dp_size} DP ranks. "
+            f"Cannot balance {len(experiences)} samples across {effective_num} DP ranks. "
             "Increase rollout.batch_size/n_samples_per_prompt or drop the final partial batch."
         )
 
-    lengths = [int(exp.total_length.item()) for exp in experiences]
+    lengths = []
+    for exp in experiences:
+        length = exp.total_length
+        lengths.append(int(length.item() if isinstance(length, torch.Tensor) else length))
 
     # Drop the trailing partial batch so the count divides evenly across the DP ranks.
-    remainder = len(experiences) % dp_size
+    remainder = len(experiences) % effective_num
     keep = len(experiences) - remainder
     if remainder:
         logger.warning(
             f"[balance_experiences] dropping {remainder} trailing sample(s) so "
-            f"{len(experiences)} divides evenly across {dp_size} DP ranks."
+            f"{len(experiences)} divides evenly across {effective_num} DP ranks."
         )
-    partitions = get_seqlen_balanced_partitions(lengths[:keep], dp_size, equal_size=True)
+    partitions = get_seqlen_balanced_partitions(lengths[:keep], effective_num, equal_size=True)
 
+    # Concatenate the per-rank blocks into one flat list. Within each rank, place the longest
+    # samples first so the k-th micro-batch is size-matched across ranks (a straggler otherwise
+    # makes short ranks wait long enough to trip the NCCL watchdog). async_run_method_batch's even
+    # slice then hands each rank its contiguous block.
     balanced = []
     for partition in partitions:
         longest_first = sorted(partition, key=lambda i: lengths[i], reverse=True)

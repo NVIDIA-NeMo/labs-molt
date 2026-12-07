@@ -25,14 +25,14 @@ use whichever directly; the server speaks both wires against the same engine.
 
 | Field | Type | Default | Note |
 |---|---|---|---|
-| `reward` | `float \| torch.Tensor` | `0.0` | Env.step: added to the episode's reward; ChatAgent.run: the reward |
-| `observation` | `str` | `''` | Env.step only: next-turn text, appended as is (must carry the turn markup) |
-| `terminated` | `bool` | `True` | episode finished naturally (Env.step: False asks for another turn) |
+| `reward` | `float \| torch.Tensor` | `0.0` |  |
+| `observation` | `str` | `''` | next-turn observation text |
+| `terminated` | `bool` | `True` | episode finished naturally |
 | `truncated` | `bool` | `False` | cut off externally (max turns etc.) |
-| `info` | `dict` | `field(default_factory=dict)` | numbers are logged as metrics, strings stay on the sample |
+| `info` | `dict` | `field(default_factory=dict)` |  |
 | `score` | `float \| torch.Tensor \| None` | `None` | defaults to reward at trainer boundary |
-| `images` | `list \| None` | `None` | Env.step: the observation's images; ChatAgent.run: replaces the dataset images |
-| `sampling_params` | `object` | `None` | Env.step only: sampling params for the turns that follow |
+| `images` | `list \| None` | `None` |  |
+| `sampling_params` | `object` | `None` |  |
 
 ## `Trajectory`
 
@@ -40,25 +40,25 @@ use whichever directly; the server speaks both wires against the same engine.
 
 | Field | Type | Default | Note |
 |---|---|---|---|
-| `prompt` | `str` |  | the dataset prompt (chat agents: the text of its last user turn) |
-| `label` | `str` |  | the dataset label |
-| `images` | `object` |  | the dataset row's image references |
-| `observation_text` | `str` |  | step runner: the text so far (prompt, actions, feedback), as Env.step receives it |
-| `observation_tokens` | `list` |  | every token so far: the prompt, each action and each feedback, in order |
-| `mm_train_inputs` | `object` | `None` | the processor's image tensors (pixel_values, ...) for the training forward |
-| `pil_images` | `list` | `field(default_factory=list)` | the loaded images, sent to vLLM with every generation |
-| `image_budget` | `int` | `0` | extra tokens vLLM injects when it re-expands the multimodal placeholder ids |
-| `action_ranges` | `list` | `field(default_factory=list)` | (start, end) in observation_tokens of each generated turn |
-| `off_policy_action_lens` | `list` | `field(default_factory=list)` | per action: leading tokens kept out of the loss |
-| `rollout_log_probs` | `list \| None` | `None` | the sampler's log-prob per token; 0.0 outside the action ranges |
-| `rollout_top_logprobs` | `list \| None` | `None` | score centering: the sampler's top-k per generated token |
-| `routed_experts` | `list \| None` | `None` | the rollout's MoE expert ids per token; None when capture is off |
-| `reward` | `float` | `0.0` | the episode's reward: the sum of the Env.step rewards, or ChatAgent.run's |
-| `scores` | `float` | `0.0` | Result.score of the last step, or its reward when the agent set none |
-| `truncated` | `bool` | `False` | a turn hit its token limit, the context ran out, or the agent cut the episode |
-| `extra_logs` | `dict` | `field(default_factory=dict)` | Result.info of the last step |
+| `prompt` | `str` |  |  |
+| `label` | `str` |  |  |
+| `images` | `object` |  | mirrors the dict key "images" (was source_images) |
+| `observation_text` | `str` |  |  |
+| `observation_tokens` | `list` |  |  |
+| `mm_train_inputs` | `object` | `None` |  |
+| `pil_images` | `list` | `field(default_factory=list)` |  |
+| `image_budget` | `int` | `0` |  |
+| `action_ranges` | `list` | `field(default_factory=list)` |  |
+| `off_policy_action_lens` | `list` | `field(default_factory=list)` |  |
+| `rollout_log_probs` | `list \| None` | `None` |  |
+| `rollout_top_logprobs` | `list \| None` | `None` |  |
+| `routed_experts` | `list \| None` | `None` |  |
+| `reward` | `float` | `0.0` |  |
+| `scores` | `float` | `0.0` | mirrors the dict key "scores" (plural for legacy reasons) |
+| `truncated` | `bool` | `False` |  |
+| `extra_logs` | `dict` | `field(default_factory=dict)` |  |
 | `group_id` | `str \| None` | `None` | one per prompt group (N rollouts); GRPO baseline averaging |
-| `rollout_id` | `str \| None` | `None` | one per rollout; its segments share it, so its reward counts once |
+| `rollout_id` | `str \| None` | `None` | one per rollout; multi-turn step-samples dedup |
 
 ### `Trajectory.append_action`
 
@@ -82,8 +82,10 @@ def absorb_routing(self, request_output)
 Place this turn's rollout MoE routing onto ``routed_experts`` (R3).
 
 The rollout engine returns the per-token expert ids for the tokens it processed,
-indexed from absolute position 0: all of them on the completion, or the generated
-tokens' there and the prompt's on the request, which are then concatenated.
+indexed from absolute position 0. The engine ships the generated-token ids on the
+completion and, when it splits them out, the prompt ids on the request;
+concatenating reconstructs the sequence (a unified-array engine returns it all on
+the completion, with no prompt split).
 We lay it down first-writer-wins so each token keeps the routing from the turn
 that first produced it, leaving positions the engine gave no routing for as None
 (a sentinel downstream, so the training forward routes them naturally). No-op when
@@ -132,12 +134,6 @@ Returns:
     stay on the sample as textual feedback and are None on samples that omit
     them), ``images``, ``sampling_params``, and ``terminated`` / ``truncated``
     to end the episode.
-
-The rewards of an episode's turns are summed; ``score`` and ``info`` keep the last
-turn's value. ``observation`` is tokenized as is and appended after the action, on the
-last turn too, so it must carry the model's own turn markup: the end of the assistant
-turn, the feedback turn and the next generation prompt (examples/python/agents/geo3k.py).
-The runner passes no keyword arguments to ``reset`` or ``step``.
 ```
 
 ### `Env.close`
@@ -162,7 +158,7 @@ so it must tolerate partially-initialized state.
 ### `Runner.execute`
 
 ```python
-async def execute(self, prompt: str, label: Any, sampling_params, max_length: int, hf_tokenizer, llm_engine, images=None, tools=None) -> Trajectory | list[Trajectory]
+async def execute(self, prompt: str, label: Any, sampling_params, max_length: int, hf_tokenizer, llm_engine, images=None, tools=None) -> Trajectory
 ```
 
 ## `StepEnvRunner`
@@ -208,20 +204,11 @@ async def run(self, ctx: ChatContext) -> Result
 Run one episode against an OpenAI-compatible endpoint and score it.
 
 Point ``openai.AsyncOpenAI(base_url=ctx.base_url, api_key=ctx.api_key)``
-at the session URL; every call through it is recorded as the rollout's
-training Trajectory (several segments if the history is rewritten
-mid-episode). Start from ``ctx.messages`` / ``ctx.tools`` (the dataset row,
-ready to send verbatim), grade against ``ctx.label``, and respect
-``ctx.sampling_params`` / ``ctx.max_length`` for the generation budget.
-
-The server answers with one non-streaming reply whose content is the
-model's raw text, so a tool call is text to parse (see
-examples/python/agents/chat_geo3k.py). From a request it reads
-``messages``, ``tools`` (rendered by the chat template), ``max_tokens``
-(or ``max_completion_tokens``) and, on the Anthropic wire, ``system``. It
-samples at the rollout's ``temperature`` / ``top_p`` and warns about a
-request that asks for others; ``model``, ``stream``, ``stop`` and the
-rest are not read.
+at the session URL; every call through it is traced and stitched into a
+single training Trajectory automatically. Start from ``ctx.messages`` /
+``ctx.tools`` (the dataset row, ready to send verbatim), grade against
+``ctx.label``, and respect ``ctx.sampling_params`` / ``ctx.max_length``
+for the generation budget.
 
 Returns:
     Result with a scalar ``reward`` (required); ``score`` and ``info``
@@ -229,9 +216,7 @@ Returns:
     when your own loop cuts the episode off (a turn cap, a wall-clock
     budget, ...): the server only detects generation-length / context
     truncation by itself, and the trainer's ``truncated_rate`` metrics
-    read the OR of the two. ``observation``, ``terminated`` and
-    ``sampling_params`` are not read on this path, and ``images``
-    replaces the dataset images the sample carries.
+    read the OR of the two.
 ```
 
 ## `ChatAgentRunner`

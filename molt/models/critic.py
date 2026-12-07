@@ -35,13 +35,23 @@ from .base import BaseModel, _AttrDict
 
 
 class _ValueHead(nn.Module):
-    """Scalar value projection that replaces the vocab ``lm_head``: the model's "logits" become values.
+    """Scalar value projection over the backbone's last hidden state.
 
-    Under TP the hidden state arrives as a DTensor and is gathered to a plain tensor first
-    (``unshard_dtensor``; a no-op when it is replicated or at TP=1): a bare ``to_local()`` would
-    read only this rank's shard, and a plain input keeps the weight gradient a plain tensor. Only
-    the TP dim is collapsed, as for the actor's logits. Why the head is a plain replicated module:
-    see ``Critic``.
+    Replaces the vocab ``lm_head`` so the model's "logits" are per-token values.
+    Under TP the hidden state arrives as a DTensor on the TP mesh, so we materialize
+    its full (un-TP-sharded) view via ``unshard_dtensor`` before the plain head:
+
+    - For the common ``ColwiseParallel`` head (e.g. HF Qwen3 ``colwise_gather_output``)
+      the head input is *replicated*, so this is a no-op gather.
+    - For a sequence-/hidden-sharded input (SequenceParallel) it all-gathers, so the
+      head still sees the full hidden_size and computes correct values — a bare
+      ``to_local()`` would have silently used only this rank's shard.
+
+    This mirrors the actor's ``unshard_dtensor(logits)`` (it collapses only the TP
+    dim; CP sequence sharding is restored later by ``_restore_full_sequence``). The
+    head stays a plain replicated module, so its weight gradient is a plain tensor the
+    critic trainer DP-all-reduces — not a DTensor grad on a plain param the
+    optimizer / grad-clip would mishandle. No-op at TP=1 (input already plain).
     """
 
     def __init__(self, hidden_size: int):
@@ -53,8 +63,8 @@ class _ValueHead(nn.Module):
     def forward(self, hidden_states):
         # Gather any TP/SP sharding (no-op for a replicated DTensor or a plain tensor).
         hidden_states = unshard_dtensor(hidden_states)
-        # The forward runs without autocast, so cast the bf16 backbone hidden to the
-        # fp32 value-head weight here.
+        # No forward autocast anymore, so align the bf16 backbone hidden to the
+        # fp32 value-head weight explicitly instead of relying on autocast.
         return self.proj(hidden_states.to(self.proj.weight.dtype))
 
 

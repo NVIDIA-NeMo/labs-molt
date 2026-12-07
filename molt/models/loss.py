@@ -22,7 +22,7 @@ import torch
 import torch.nn as nn
 
 from .score_centering import score_centering_correction
-from .utils import LOG_RATIO_LIMIT, masked_mean
+from .utils import masked_mean
 
 
 def masked_sum(values: torch.Tensor, mask: torch.Tensor, dim: int | tuple[int, ...] | None = None) -> torch.Tensor:
@@ -160,7 +160,7 @@ class ValueLoss(nn.Module):
         dp_size: int = 1,
         batch_num_tokens: Optional[torch.Tensor] = None,
         global_batch_size: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    ) -> torch.Tensor:
         values = values.float()
         returns = returns.float()
         surr_unclipped = (values - returns).pow(2)
@@ -241,8 +241,8 @@ def gspo_policy_loss(ratio, advantages, log_probs, action_mask, *, clip_eps_low,
     each token's own gradient (GSPO-token in the paper). Recommended with
     `--actor.loss_agg_mode seq-mean-token-mean`, the aggregation the objective is defined over.
     """
-    # `policy_log_ratio` is forward's sanitised log-ratio (NaN and infinities replaced, masked
-    # tokens zeroed), not its clamped one: `s` is a sequence mean and gets no clamp of its own.
+    # `policy_log_ratio` is forward's already-clamped log-ratio, so `s` inherits the same
+    # +-log_ratio_limit bound (a mean of bounded terms) and needs no clamp of its own.
     seq_log_ratio = masked_mean(policy_log_ratio, action_mask, dim=-1).detach().unsqueeze(-1)
     seq_ratio = (log_probs - log_probs.detach() + seq_log_ratio).exp()
     surr1 = seq_ratio * advantages
@@ -353,8 +353,7 @@ class PolicyLoss(nn.Module):
                     f"is_correction_gating={self.is_correction_gating} only supports mode mask, level token/seq"
                 )
             # A divergence is bounded from above only; the default ratio band [0.5, 5] would reject everything.
-            low = self.is_correction_threshold[0] if self.is_correction_threshold else 0
-            if low > 0:
+            if (self.is_correction_threshold or [0])[0] > 0:
                 raise ValueError(
                     f"is_correction_gating={self.is_correction_gating} takes an upper bound only (a single delta)"
                 )
@@ -372,14 +371,15 @@ class PolicyLoss(nn.Module):
         prompt_token_counts: Optional[torch.Tensor] = None,
         top_log_probs: Optional[torch.Tensor] = None,
         rollout_top_log_probs: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+    ) -> torch.Tensor:
         """``top_log_probs`` / ``rollout_top_log_probs`` are ``[B, T-1, k]``: the trained policy's and
         the sampler's log-probs of the sampler's top-k ids per step (score centering only)."""
+        log_ratio_limit = 30.0
         policy_log_ratio = torch.nan_to_num(
             log_probs.float() - old_log_probs.float(),
             nan=0.0,
-            posinf=LOG_RATIO_LIMIT,
-            neginf=-LOG_RATIO_LIMIT,
+            posinf=log_ratio_limit,
+            neginf=-log_ratio_limit,
         )
         advantages = torch.nan_to_num(advantages.float(), nan=0.0, posinf=0.0, neginf=0.0)
         if action_mask is not None:
@@ -387,7 +387,7 @@ class PolicyLoss(nn.Module):
             policy_log_ratio = torch.where(mask, policy_log_ratio, torch.zeros_like(policy_log_ratio))
             advantages = torch.where(mask, advantages, torch.zeros_like(advantages))
 
-        ratio = policy_log_ratio.clamp(min=-LOG_RATIO_LIMIT, max=LOG_RATIO_LIMIT).exp()
+        ratio = policy_log_ratio.clamp(min=-log_ratio_limit, max=log_ratio_limit).exp()
         loss, clip_ratio = self.policy_loss_fn(
             ratio,
             advantages,
@@ -409,9 +409,9 @@ class PolicyLoss(nn.Module):
             is_log_ratio = torch.nan_to_num(
                 old_log_probs.float() - rollout_log_probs.float(),
                 nan=0.0,
-                posinf=LOG_RATIO_LIMIT,
-                neginf=-LOG_RATIO_LIMIT,
-            ).clamp(min=-LOG_RATIO_LIMIT, max=LOG_RATIO_LIMIT)
+                posinf=log_ratio_limit,
+                neginf=-log_ratio_limit,
+            ).clamp(min=-log_ratio_limit, max=log_ratio_limit)
             token_ratio = torch.exp(is_log_ratio).detach()
 
             # (1) per-token gating statistic: the importance ratio itself (TIS) or the sampled-token
@@ -422,17 +422,21 @@ class PolicyLoss(nn.Module):
                 p = rollout_log_probs.float().exp().clamp(1e-6, 1 - 1e-6)
                 q = old_log_probs.float().exp().clamp(1e-6, 1 - 1e-6)
                 gating_stat = p * (p.log() - q.log()) + (1 - p) * ((1 - p).log() - (1 - q).log())
-            else:  # tv
+            elif self.is_correction_gating == "tv":
                 gating_stat = (rollout_log_probs.float().exp() - old_log_probs.float().exp()).abs()
+            else:
+                raise ValueError(f"unknown is_correction_gating {self.is_correction_gating}")
             # aggregated per sequence (kept at [B, 1] so the filter metric stays per-sequence) for
             # seq/geo: ratio product = exp(sum), geometric mean = exp(mean), divergence = its mean.
             if self.is_correction_level == "seq" and self.is_correction_gating == "ratio":
                 seq_log = (is_log_ratio * action_mask.float()).sum(dim=-1, keepdim=True)
-                gating_stat = torch.exp(seq_log.clamp(min=-LOG_RATIO_LIMIT, max=LOG_RATIO_LIMIT))
+                gating_stat = torch.exp(seq_log.clamp(min=-log_ratio_limit, max=log_ratio_limit))
             elif self.is_correction_level == "seq":
                 gating_stat = masked_mean(gating_stat, action_mask, dim=-1).unsqueeze(-1)
             elif self.is_correction_level == "geo":
                 gating_stat = torch.exp(masked_mean(is_log_ratio, action_mask, dim=-1).unsqueeze(-1))
+            elif self.is_correction_level != "token":
+                raise ValueError(f"unknown is_correction_level {self.is_correction_level}")
 
             # (2) gate the per-unit statistic (is_correction_mode) -> per-token coefficient
             # + per-unit filtered flag. Survivors always carry their per-token IS ratio.
@@ -444,9 +448,11 @@ class PolicyLoss(nn.Module):
                 # Keep every unit, clamp its weight into [low, high] (applied per-token).
                 coef = gating_stat.clamp(min=low, max=high).expand_as(token_ratio)
                 unit_filtered = (gating_stat < low) | (gating_stat > high)
-            else:  # trunc: cap only the upper tail; small weights unchanged.
+            elif self.is_correction_mode == "trunc":  # cap only the upper tail; small weights unchanged.
                 coef = gating_stat.clamp(max=high).expand_as(token_ratio)
                 unit_filtered = gating_stat > high
+            else:
+                raise ValueError(f"unknown is_correction_mode {self.is_correction_mode}")
 
             loss = coef * loss
             # Filter fraction at the unit's own granularity: a masked-token mean for token-level,
@@ -460,8 +466,8 @@ class PolicyLoss(nn.Module):
             vllm_logprob_diff = torch.nan_to_num(
                 rollout_log_probs.float() - old_log_probs.float(),
                 nan=0.0,
-                posinf=LOG_RATIO_LIMIT,
-                neginf=-LOG_RATIO_LIMIT,
+                posinf=log_ratio_limit,
+                neginf=-log_ratio_limit,
             )
             vllm_kl = masked_mean(vllm_logprob_diff, action_mask, dim=None)
 

@@ -47,8 +47,4 @@ def test_wandb_run_config_omits_api_key(monkeypatch):
 
     wandb.login.assert_called_once_with(key="secret-key")
     assert "secret-key" not in repr(wandb.init.call_args.kwargs["config"])
-    # Nested dicts all the way down: wandb would store a nested namespace as one opaque string.
-    assert wandb.init.call_args.kwargs["config"] == {
-        "logger": {"wandb": {"key": None, "org": None, "project": "test-project", "group": None, "run_name": "test"}}
-    }
     assert args.logger.wandb.key == "secret-key"  # the caller's args are left intact

@@ -28,13 +28,11 @@ import torch
 from tqdm import tqdm
 from vllm import SamplingParams
 
-from molt.agents.base import _first_scalar
+from molt.agents.base import _first_scalar as _to_scalar  # dedupe: same tensor/list/scalar normalizer
 from molt.trainer.algorithm.experience import Experience, get_model_parallel_size
 from molt.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
-
-_STALL_WARNING_S = 600  # generate_samples warns each time this long passes without a finished rollout
 
 
 def _build_action_token_mask(
@@ -121,15 +119,6 @@ class SamplesGenerator:
         self.prompts_dataloader = prompts_dataloader
         self.eval_dataloader = eval_dataloader
 
-        # The rollout pool, which generate_samples keeps from one call to the next. The epoch's prompt
-        # iterator, _dataloader_iter, is left unset until the first call: prompts_drained tells by it
-        # that nothing was dispatched yet.
-        self._round_exhausted = True  # the next call starts an epoch
-        self._inflight_groups: List = []  # one ref per prompt group still generating
-        self._finished_samples: List[Experience] = []  # finished groups the trainer has not taken yet
-        self._resumed_samples = None  # warm resume: the groups load_state_dict restored
-        self._warm_seq = 0  # warm resume: buffer files written so far
-
     # Warm-resume (opt-in via --ckpt.warm_resume_rollouts). At every train step, save the rollout
     # groups that finished but were NOT trained yet — the surplus kept beyond the batch just shipped
     # (self._finished_samples) — so a resumed run trains them right away instead of idling ~one
@@ -141,7 +130,8 @@ class SamplesGenerator:
 
     def state_dict(self) -> Dict:
         """Save this step's untrained rollout groups to a fresh sidecar file, return its path."""
-        if not self.args.ckpt.warm_resume_rollouts or not self._finished_samples:
+        finished = getattr(self, "_finished_samples", None)
+        if not getattr(self.args.ckpt, "warm_resume_rollouts", False) or not finished:
             return {}
         try:
             # The rollout is held as lazy Experiences whose heavy tensors (token ids / images /
@@ -151,10 +141,10 @@ class SamplesGenerator:
             # fetches the heavy tensors from the producing runner — and persist that. The reload
             # runs on the COPY (copy.copy is shallow, reload rebinds its own fields), so the
             # originals stay lazy and the current step still ships them cheaply.
-            local = [copy.copy(s).reload() for s in self._finished_samples]
+            local = [copy.copy(s).reload() for s in finished]
             d = os.path.join(os.path.dirname(self.args.ckpt.path.rstrip("/")), "rollout_warm")
             os.makedirs(d, exist_ok=True)
-            self._warm_seq += 1
+            self._warm_seq = getattr(self, "_warm_seq", 0) + 1
             path = os.path.join(d, f"{self._BUFFER}.{os.getpid()}.{self._warm_seq}")  # pid+seq: unique per step
             torch.save(local, path)
             for stale in sorted(os.scandir(d), key=lambda e: e.stat().st_mtime)[:-3]:  # keep newest 3; bound disk
@@ -175,23 +165,30 @@ class SamplesGenerator:
         except Exception as e:
             logger.warning(f"warm-resume: load skipped ({e})")
 
+    @torch.no_grad()
     def generate_eval_samples(self, **generate_kwargs) -> List[Experience]:
         """Generate evaluation samples for the entire eval dataloader."""
         # Eval concurrency is decoupled from the rollout batch; unset falls back to it.
         # The CLI rejects a non-positive --eval.batch_size, so this cannot be 0 here.
         eval_batch_size = self.args.eval.batch_size or self.args.rollout.batch_size
-        eval_iter = iter(self.eval_dataloader)
+        if getattr(self, "_eval_dataloader_iter", None) is None:
+            self._eval_dataloader_iter = iter(self.eval_dataloader)
 
         all_experiences: List[Experience] = []
-        exhausted = False
-        while not exhausted:
-            experiences, _, exhausted = self._generate_batch(
-                dataloader_iter=eval_iter,
-                num_prompts=eval_batch_size,
-                dynamic_filtering=False,
-                **generate_kwargs,
-            )
-            all_experiences.extend(experiences)
+        try:
+            while True:
+                experiences, _, exhausted = self._generate_batch(
+                    dataloader_iter=self._eval_dataloader_iter,
+                    num_prompts=eval_batch_size,
+                    dynamic_filtering=False,
+                    **generate_kwargs,
+                )
+                all_experiences.extend(experiences)
+                if exhausted:
+                    break
+        finally:
+            self._eval_dataloader_iter = None
+
         return all_experiences
 
     @property
@@ -202,34 +199,40 @@ class SamplesGenerator:
         saving the spent state would replay this episode from its first prompt on resume."""
         return hasattr(self, "_dataloader_iter") and self._dataloader_iter is None
 
+    @torch.no_grad()
     def generate_samples(self, **generate_kwargs) -> Tuple[List[Experience], Dict[str, float], int, bool]:
-        """Return one training batch: the first `rollout.batch_size` prompt groups to finish.
+        """Stream one training-sized batch out of a continuously-refilled rollout pool.
 
-        The pool keeps up to `vllm_generate_batch_size` prompt groups in flight. By default it never
-        holds more than the batch still needs, so it is empty when the batch is returned and no
-        rollout spans the weight refit that follows. With --train.partial_rollout_enable it is kept
-        full: the call returns as soon as enough groups have finished, the unfinished ones (and any
-        surplus finished groups) stay on the instance for the next call, and generating the next
-        batch overlaps training this one. The refit pauses and resumes the engines (see
-        broadcast_to_vllm), so those rollouts continue under the new weights.
+        Keeps `vllm_generate_batch_size` prompt rollouts in flight at all times and
+        returns as soon as `rollout.batch_size` prompt groups have *finished* — it
+        does not wait for the slow tail of the dispatched batch. The unfinished
+        rollouts (and any surplus finished groups) persist on the instance across
+        calls, so vLLM never drains between training steps: generation of the next
+        batch fully overlaps training of the current one. That carry-over is what
+        --train.partial_rollout_enable means: the refit pauses/resumes the engines and the
+        unfinished rollouts continue under the new weights. Without it the pool is sized
+        to the batch and drained before returning, so no rollout ever spans a refit.
 
-        Multi-turn agents emit several step-samples per rollout, so a batch is counted in GROUPS
-        (= prompts): each brings its N rollouts × K_i step-samples.
+        Multi-turn agents emit several step-samples per rollout, so we chunk by
+        GROUP (= prompt): each returned batch holds `rollout.batch_size` prompts,
+        each with its N rollouts × K_i step-samples. Safe with `partial_rollout` —
+        a weight refit pauses/resumes the engines (see broadcast_to_vllm), so the
+        in-flight rollouts survive it.
         """
         # Rebuild only on a genuinely fresh round: the first call, or a new episode after a
         # round returned exhausted=True. Keying on live pool state instead would mistake a
         # mid-stream exhausted iterator for a fresh round and drop the in-flight tail.
-        if self._round_exhausted:
+        if getattr(self, "_round_exhausted", True):
             self._dataloader_iter = iter(self.prompts_dataloader)
             # Seed from a warm-resume buffer if load_state_dict restored one, so the first
             # post-resume batch ships without waiting for a full fresh generation. Consumed once.
-            self._finished_samples = list(self._resumed_samples or [])
+            self._finished_samples: List[Experience] = list(getattr(self, "_resumed_samples", None) or [])
             self._resumed_samples = None
-            self._inflight_groups = []
+            self._inflight_rollouts: List = []
 
         groups_per_batch = self.args.rollout.batch_size
-        inflight_capacity = self.args.rollout.vllm_generate_batch_size or groups_per_batch
-        partial_rollout = self.args.train.partial_rollout_enable
+        inflight_capacity = getattr(self.args.rollout, "vllm_generate_batch_size", None) or groups_per_batch
+        partial_rollout = getattr(getattr(self.args, "train", None), "partial_rollout_enable", False)
         dynamic_filtering = self.args.algo.dynamic_filtering_enable
 
         def finished_group_count() -> int:
@@ -247,39 +250,39 @@ class SamplesGenerator:
         )
 
         while finished_group_count() < groups_per_batch:
-            # Refill so the runner pool keeps `inflight_capacity` groups in flight (engines stay saturated).
-            free_slots = inflight_capacity - len(self._inflight_groups)
+            # Refill so the runner pool keeps `inflight_capacity` rollouts in flight (engines stay saturated).
+            free_slots = inflight_capacity - len(self._inflight_rollouts)
             if not partial_rollout:  # never more outstanding than this batch still needs: the pool ends empty
-                free_slots = min(free_slots, groups_per_batch - finished_group_count() - len(self._inflight_groups))
+                free_slots = min(free_slots, groups_per_batch - finished_group_count() - len(self._inflight_rollouts))
             if free_slots > 0 and self._dataloader_iter is not None:
                 prompts, labels, images, tools, dataloader_exhausted = _collect_prompt_batch(
                     self._dataloader_iter, free_slots
                 )
                 prompts_dispatched += len(prompts)
                 if prompts:
-                    self._inflight_groups.extend(
+                    self._inflight_rollouts.extend(
                         self._dispatch_to_agent_runners(prompts, labels, images=images, tools=tools, **generate_kwargs)
                     )
                 if dataloader_exhausted:
                     self._dataloader_iter = None
                     logger.info("Prompt dataloader is exhausted.")
 
-            if not self._inflight_groups:
+            if not self._inflight_rollouts:
                 break  # dataloader drained and pool empty — emit whatever finished
 
-            # Take the first group to finish; the slow ones keep generating in vLLM. The rollout client
+            # Take the first rollout to finish; the slow ones keep generating in vLLM. The rollout client
             # has no timeout, so a wedged engine, agent or grader would wait here in silence: say so.
-            ready, self._inflight_groups = ray.wait(self._inflight_groups, num_returns=1, timeout=_STALL_WARNING_S)
-            stalled_s = 0 if ready else stalled_s + _STALL_WARNING_S
+            ready, self._inflight_rollouts = ray.wait(self._inflight_rollouts, num_returns=1, timeout=600)
+            stalled_s = 0 if ready else stalled_s + 600
             if stalled_s:
-                logger.warning(f"No rollout finished in {stalled_s} s; {len(self._inflight_groups)} in flight.")
-            for group_ref in ready:
+                logger.warning(f"No rollout finished in {stalled_s} s; {len(self._inflight_rollouts)} in flight.")
+            for finished_rollout in ready:
                 groups_completed += 1
                 # Dropped groups (filtered, or short of a rollout) come back empty; their
                 # slot is refilled with a fresh prompt on the next iteration.
                 failed_before = drop_counts.get("runner_error", 0)
                 group_samples = self._filter_group(
-                    group_ref,
+                    finished_rollout,
                     dynamic_filtering,
                     drop_counts,
                     score_stats=score_stats,
@@ -310,8 +313,8 @@ class SamplesGenerator:
         if dynamic_filtering and groups_completed:
             rollout_metrics["dynamic_filtering_pass_rate"] = groups_accepted / groups_completed * 100
         # Pre-filter stats: the model's TRUE judge pass rate over ALL scored rollouts, BEFORE DAPO
-        # drops uniform groups. (The post-filter `reward` only covers the kept MIXED groups, so it
-        # hides the real pass rate + the all-pass saturation.)
+        # drops uniform groups. (post-filter `reward`/`pivotrl_correct` only covers kept MIXED groups
+        # ~0.5-0.65 by construction, so it hides the real pass rate + the all-pass saturation.)
         if score_stats.get("score_n", 0) > 0:
             rollout_metrics["rollout/pre_filter_mean_score"] = score_stats["score_sum"] / score_stats["score_n"]
         if score_stats.get("groups", 0) > 0:
@@ -332,7 +335,7 @@ class SamplesGenerator:
         self._finished_samples = leftover_samples
 
         # Exhausted only once the dataloader is done AND nothing is buffered or in flight.
-        exhausted = self._dataloader_iter is None and not self._finished_samples and not self._inflight_groups
+        exhausted = self._dataloader_iter is None and not self._finished_samples and not self._inflight_rollouts
         self._round_exhausted = exhausted
         if exhausted and batch_samples:
             # An epoch tail with fewer samples than DP groups cannot spread across the actor
@@ -369,28 +372,28 @@ class SamplesGenerator:
 
     def _filter_group(
         self,
-        group_ref,
+        finished_rollout,
         dynamic_filtering: bool,
         drop_counts: Dict[str, int],
         score_stats: Dict[str, float] | None = None,
         whole_groups: bool = False,
         **generate_kwargs,
     ) -> List[Experience]:
-        """Turn one finished prompt group (the ref to its rollouts' results) into the Experiences to
-        keep, tallying every rollout the runners dropped into ``drop_counts`` by reason. Returns ``[]``
-        when the whole group is dropped. The one place the group-level keep/drop policy lives.
+        """Filter one finished rollout (a prompt's N responses = one group) down to
+        its kept Experiences, tallying every drop into ``drop_counts`` by reason.
 
-        Eval sets neither flag and keeps what the runners returned. Training sets ``whole_groups``,
-        and ``dynamic_filtering`` when the filter is on; with either set, in this order:
-        - under dynamic filtering the group's scores are added to ``score_stats`` (pre-filter stats);
-        - a group that lost a rollout is dropped;
-        - under dynamic filtering a group whose mean score is outside the filter range is dropped.
+        The single place the keep/drop policy lives, applying both filters:
+        per-response (unusable trajectories dropped by ``_process_response_into_experience``)
+        and the group-level DAPO dynamic-reward filter. Returns ``[]`` when the
+        whole group is dropped. Both the streaming (``generate_samples``) and
+        batch/eval (``_generate_batch``) paths call it, so the per-group filter loop
+        is never reimplemented.
         """
         # run_group already built each usable trajectory into a light Experience (heavy tensors
         # kept on the runner behind heavy_ref) or reported a drop reason — the controller only
         # tallies drops and applies the group-level DAPO filter here (both meta-only).
         group_samples: List[Experience] = []
-        for experience, drop_reason in ray.get(group_ref):
+        for experience, drop_reason in ray.get(finished_rollout):
             if experience is not None:
                 group_samples.append(experience)
             elif drop_reason is not None:
@@ -439,8 +442,7 @@ class SamplesGenerator:
 
         Dispatches num_prompts across the runner actors (which generate through the
         vllm-router), collects all results, and returns. When dynamic_filtering is
-        enabled, filtered prompts are replaced with new ones. Eval is the caller today, without
-        filtering; training streams its batches through ``generate_samples``.
+        enabled, filtered prompts are replaced with new ones.
         """
         prompts_consumed = 0
         accepted_experiences: List[Experience] = []
@@ -493,10 +495,10 @@ class SamplesGenerator:
         self, prompts: List[str], labels: List[str], *, images: List = None, tools: List = None, **generate_kwargs
     ) -> List:
         """Round-robin each ROLLOUT onto the runner actors and re-join a prompt's rollouts into
-        one ref per group, which the training loop and the eval path consume. Per-rollout (not
-        per-group) dispatch: a runner's event loop is shared by all its in-flight rollouts (grading,
-        image processing and blocking tool calls run in-process), so a group's N rollouts land on N
-        runners instead of one."""
+        one ref per group, consumed by the streaming loop / filtering / experience maker exactly
+        as before. Per-rollout (not per-group) dispatch: a runner's event loop is shared by all its
+        in-flight rollouts (grading, image processing and blocking tool calls run in-process), so
+        a group's N rollouts land on N runners instead of one."""
         sampling_params = SamplingParams(
             temperature=generate_kwargs.get("temperature", 1.0),
             top_p=generate_kwargs.get("top_p", 1.0),
@@ -586,8 +588,8 @@ class SamplesGenerator:
             logger.warning("Skipping rollout: the policy sampled an image/video placeholder token.")
             return None, "sampled_media_token"
 
-        reward_val = _first_scalar(response.reward)
-        score_val = _first_scalar(response.scores)
+        reward_val = _to_scalar(response.reward)
+        score_val = _to_scalar(response.scores)
 
         sequences = torch.tensor(trajectory_tokens, dtype=torch.long)
         attention_mask = torch.ones(len(trajectory_tokens), dtype=torch.long)
@@ -596,13 +598,13 @@ class SamplesGenerator:
         )
 
         # Truncate token-axis tensors to the configured context window.
-        sequences = sequences[:truncate_length]
-        attention_mask = attention_mask[:truncate_length]
+        sequences = sequences[:truncate_length].to("cpu")
+        attention_mask = attention_mask[:truncate_length].to("cpu")
 
         # Step-axis tensors align with next-token logprobs: token position k is predicted from position
         # k-1, so we drop token position 0. Multi-turn environment/tool feedback stays on this dense
         # axis with mask=False.
-        action_mask = action_token_mask[step_slice]
+        action_mask = action_token_mask[step_slice].to("cpu")
         raw_rollout_log_probs = response.rollout_log_probs
         if raw_rollout_log_probs is not None:
             if len(raw_rollout_log_probs) != len(trajectory_tokens):
@@ -612,7 +614,7 @@ class SamplesGenerator:
                     "skipping rollout response."
                 )
                 return None, "logprob_misalign"
-            rollout_log_probs = torch.tensor(raw_rollout_log_probs[step_slice])
+            rollout_log_probs = torch.tensor(raw_rollout_log_probs[step_slice]).to("cpu")
         else:
             rollout_log_probs = None
 
@@ -656,7 +658,7 @@ class SamplesGenerator:
         # Convert numeric logs to tensors for metrics. Keep strings available to algorithms that
         # consume textual environment feedback.
         for key, value in (response.extra_logs or {}).items():
-            value = _first_scalar(value)
+            value = _to_scalar(value)
             if isinstance(value, (int, float, bool)):
                 info[key] = torch.tensor([value])
             elif isinstance(value, str):

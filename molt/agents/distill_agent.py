@@ -48,7 +48,9 @@ from molt.agents.base import Env, Result, StepEnvRunner
 
 class DistillationEnv(Env):
     async def step(self, state) -> Result:
-        # The reward is a placeholder the estimator ignores; terminated defaults to True → single turn.
+        # One on-policy completion, no grading: the per-token reverse KL to the teacher
+        # is the whole signal (on_policy_distill estimator), so this reward is a
+        # placeholder the estimator ignores. terminated defaults to True → single turn.
         return Result(reward=0.0)
 
 

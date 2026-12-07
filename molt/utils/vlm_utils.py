@@ -169,8 +169,8 @@ def estimate_vllm_input_expansion_delta(
         count minus the media tokens already present in ``token_ids``.
       * **Pre-expanded**: ``token_ids`` already contains the full per-vit-token
         sequence. vLLM's dedup→re-expand round-trip is supposed to leave length
-        unchanged, but processor variance can add tokens (hundreds for
-        high-resolution ViT encoders) — reserve 1024/image as a margin.
+        unchanged, but processor variance can add a handful of tokens — reserve
+        1024/image as a margin.
     """
     if not pil_images or not mm_train_inputs:
         return 0
@@ -180,7 +180,7 @@ def estimate_vllm_input_expansion_delta(
     # not expose ``merge_size`` — a best-effort estimate for unknown processors.
     image_processor = getattr(processor, "image_processor", None)
     merge_size = int(getattr(image_processor, "merge_size", 1) or 1)
-    merge_area = merge_size * merge_size
+    merge_area = max(1, merge_size * merge_size)
 
     grid_total = 0
     for key in ("image_grid_thw", "video_grid_thw"):
@@ -198,11 +198,16 @@ def estimate_vllm_input_expansion_delta(
         grid_total += int((per_image_patches // merge_area).sum().item())
 
     if grid_total == 0:
-        # Pre-expanded processor (no grid_thw): the fixed per-image margin from the docstring.
+        # Pre-expanded processor (no grid_thw): tokens already include vLLM's
+        # multimodal expansion. The vllm_engine still dedups + re-expands at
+        # generate-time, and the round-trip variance can
+        # be hundreds of tokens for high-resolution ViT encoders. Use a
+        # 1024/image upper bound — safe for current generation VLMs without
+        # needing per-model tuning.
         return 1024 * len(pil_images)
 
     media_ids = media_token_ids(processor)
-    existing = sum(1 for tid in token_ids if int(tid) in media_ids)
+    existing = sum(1 for tid in token_ids if int(tid) in media_ids) if media_ids else 0
     return max(0, grid_total - existing)
 
 

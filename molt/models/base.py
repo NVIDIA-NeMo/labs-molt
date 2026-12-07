@@ -71,10 +71,11 @@ def _has_hf_flash_attn_2() -> bool:
         return find_spec("flash_attn") is not None
 
 
+_HF_ATTN_IMPLEMENTATIONS = {"eager", "sdpa", "flash_attention_2", "flash_attention_3", "te"}
 # "tilelang" drives AutoModel's DSA (DeepSeek-style sparse attention) TileLang
 # kernels — the indexer + sparse MLA path for glm_moe_dsa / deepseek_v3.2.
 _CUSTOM_ATTN_IMPLEMENTATIONS = {"te", "sdpa", "flex", "tilelang"}
-_ALL_ATTN_IMPLEMENTATIONS = _CUSTOM_ATTN_IMPLEMENTATIONS | {"eager", "flash_attention_2", "flash_attention_3"}
+_ALL_ATTN_IMPLEMENTATIONS = _HF_ATTN_IMPLEMENTATIONS | _CUSTOM_ATTN_IMPLEMENTATIONS
 
 
 def _validate_attn_implementation(attn_implementation: str) -> None:
@@ -87,13 +88,19 @@ def _validate_attn_implementation(attn_implementation: str) -> None:
 
 def _resolve_custom_backend_attn(attn_implementation: str, packing_samples: bool) -> str:
     if packing_samples:
-        # Both are THD-native: DSA's sparse indexer (glm_moe_dsa / deepseek_v3.2) even
-        # *requires* qkv_format='thd', which is exactly the packed layout.
-        if attn_implementation in {"te", "tilelang"}:
-            return attn_implementation
+        if attn_implementation == "te":
+            return "te"
+        if attn_implementation == "tilelang":
+            # DSA (glm_moe_dsa / deepseek_v3.2) is THD-native: its sparse indexer
+            # *requires* qkv_format='thd', which is exactly the packed layout.
+            return "tilelang"
+        if attn_implementation == "flash_attention_2":
+            raise ValueError(
+                "--fsdp.packing_samples with AutoModel custom models requires --fsdp.attn_implementation te. "
+                "HF fallback packing is removed in this branch."
+            )
         raise ValueError(
-            "--fsdp.packing_samples with an AutoModel custom model requires --fsdp.attn_implementation te "
-            f"or tilelang, got {attn_implementation!r}."
+            "--fsdp.packing_samples supports only --fsdp.attn_implementation te, tilelang, or flash_attention_2."
         )
 
     if attn_implementation in _CUSTOM_ATTN_IMPLEMENTATIONS:
@@ -107,9 +114,9 @@ def _will_use_hf_model(pretrain_or_model, default: bool = True) -> bool:
     """True if this model would load through the plain HF transformers path.
 
     The AutoModel (NVIDIA-NeMo/Automodel) backend is the preferred path (native
-    CP/EP/TP, custom MoE+EP parallelizer, TE fused attention). HF is the fallback for
-    models with no registered native class; ``BaseModel.__init__`` rejects EP on it
-    and allows packing only with flash_attention_2.
+    CP/EP/TP, custom MoE+EP parallelizer, TE fused attention). HF is a fallback for
+    models with no registered native class and supports only text +
+    flash_attention_2 + packing (no CP/EP/TP).
     """
     if not isinstance(pretrain_or_model, str):
         return False
@@ -124,9 +131,6 @@ def _will_use_hf_model(pretrain_or_model, default: bool = True) -> bool:
 
 
 def _class_source_supports_thd_packing(model_cls) -> bool:
-    """Heuristic, not a capability flag: True when the source *file* that defines ``model_cls``
-    mentions both THD packing kwargs (``qkv_format`` and per-sequence ``cu_seqlens``). It is a text
-    search of the whole file, comments included."""
     try:
         source_path = inspect.getsourcefile(model_cls)
     except (TypeError, OSError):
@@ -137,6 +141,7 @@ def _class_source_supports_thd_packing(model_cls) -> bool:
         source = Path(source_path).read_text(errors="ignore")
     except OSError:
         return False
+    # THD packing is signalled by qkv_format='thd' plus per-sequence cu_seqlens.
     return "qkv_format" in source and "cu_seqlens" in source
 
 
@@ -327,7 +332,7 @@ class BaseModel(nn.Module):
         is_moe = _detect_moe_arch(pretrain_or_model)
         ep_active = moe_mesh is not None
         if is_moe and not ep_active:
-            raise ValueError("MoE models require --fsdp.ep_size > 1.")
+            raise ValueError("MoE models require --fsdp.ep_size > 1 in the AutoModel custom-only branch.")
         use_hf_model = _will_use_hf_model(pretrain_or_model)
         # EP dispatch is a nemo_automodel custom-path feature; HF has no equivalent. An
         # HF-fallback model under active EP would silently mis-shard experts / train on
@@ -337,7 +342,8 @@ class BaseModel(nn.Module):
                 f"{pretrain_or_model!r}: architecture not in nemo_automodel's ModelRegistry, so molt "
                 "would fall back to HF transformers — which has no expert-parallel (EP) dispatch, but "
                 "EP is active here (ep_size>1). The HF fallback is forbidden under EP. Use a checkpoint "
-                "whose `architectures` is natively registered, or run with ep_size=1."
+                "whose `architectures` is natively registered (e.g. omni3: NemotronH_Nano_Omni_Reasoning_V3, "
+                "the official GA model — not a renamed alias), or run with ep_size=1."
             )
         if packing_samples:
             if not use_hf_model and not _automodel_arch_supports_thd_packing(pretrain_or_model):
@@ -395,11 +401,13 @@ class BaseModel(nn.Module):
             backend_attn = _resolve_custom_backend_attn(attn_implementation, packing_samples)
             using_te = backend_attn == "te"
             # Disable TE fused RoPE everywhere: VLM mRoPE position tensors don't match
-            # the simpler 4D rotary layout the fused kernel expects.
+            # the simpler 4D rotary layout the fused kernel expects (first surfaced under
+            # Qwen3.5-MoE CP; disabled unconditionally to keep RoPE correct on all paths).
             backend_cfg = {"attn": backend_attn, "rope_fusion": False}
             # Pin the MoE dispatcher (BackendConfig otherwise auto-selects on deep_ep
             # importability, silently changing the training path). Default hybridep to
-            # match AutoModel; == deepep on intra-node NVLink. Override: MOLT_MOE_DISPATCHER.
+            # match AutoModel; == deepep on intra-node NVLink. Override MOLT_MOE_DISPATCHER
+            # (d580 recipes pin deepep — cross-node hybridep/DOCA-GPUNetIO fails there).
             backend_cfg["dispatcher"] = os.environ.get("MOLT_MOE_DISPATCHER", "hybridep")
             # Linear (GEMM) + experts backend follow the attention choice by default
             # (TE attn -> TE linear/experts, else torch). Some models decouple them
@@ -518,8 +526,7 @@ class BaseModel(nn.Module):
         # Optionally freeze the MoE router/gate (keeps vLLM-vs-actor routing identical,
         # stabilizes training). Match by isinstance(Gate), NOT by name: the path varies by
         # arch and a `gate` name match would also catch the gated-MLP `gate_proj.weight`,
-        # which is not a router. requires_grad=False drops it from the optimizer; the weight sync
-        # still sends it.
+        # which is not a router. requires_grad=False drops it from the optimizer and refit.
         if freeze_moe_router:
             try:
                 from nemo_automodel.components.moe.layers import Gate
@@ -535,10 +542,10 @@ class BaseModel(nn.Module):
             if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
                 print(f"[MoE] freeze_moe_router=True: froze {n_frozen} router param tensors")
 
-        # Optionally freeze the n-gram embedding table (20.5B of Qwen4's 56B parameters), which the
-        # switch also leaves out of the weight sync (ActorWeights, trainer/fsdp/refit.py). Matched by
-        # module type: AutoModel builds the table of every model that has one (Qwen4, DeepSeek V4.1,
-        # HY V4 Flash) with this class, under a different parameter name in each.
+        # Optionally freeze the n-gram embedding table (20.5B of Qwen4's 56B parameters): lookup memory
+        # of which a step reads a fraction of a percent. Matched by module type, like the router above.
+        # AutoModel builds the table of every model that has one (Qwen4, DeepSeek V4.1, HY V4 Flash)
+        # with this class, under a different parameter name in each.
         if freeze_ngram_embedding:
             from nemo_automodel.components.models.qwen3_8_flash_next.engram import (
                 Qwen3_8_FlashNextOwnerShardedEmbedding as NGramTable,
@@ -553,9 +560,8 @@ class BaseModel(nn.Module):
             if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
                 print(f"[NGram] freeze_ngram_embedding=True: froze {n_frozen} n-gram table param tensors")
 
-        # Training never reads the key/value cache, and with it on HF FlashAttention-2 models have
-        # rejected right-padded batches as batched generation:
         # https://github.com/huggingface/transformers/issues/26877
+        # Use `model.generate(use_cache=True)` instead.
         self.model.config.use_cache = False
 
         if self.is_vlm:
@@ -654,8 +660,6 @@ class BaseModel(nn.Module):
         cp_ctx_factory = nullcontext
         cp_batch = None  # built in the packed or padded branch below; None => no CP sharding
         self._cp_sharder = None  # set below under CP; read by _restore_full_sequence / _build_routing_targets
-        # Read per forward, not in __init__: get_tokenizer() sets config.pad_token_id after the model is built.
-        pad_id = getattr(getattr(self.model, "config", None), "pad_token_id", None) or 0
         if self.packing_samples and self.cp_size == 1:
             # cp1 real-token packing. CP is incompatible with packed sequences: cp>1
             # falls through to the padded branch, where the model-owned sharder
@@ -679,6 +683,7 @@ class BaseModel(nn.Module):
             if self.packing_samples and self.cp_size > 1 and attention_mask is not None:
                 pad = -seqlen % (2 * self.cp_size)
                 if pad:
+                    pad_id = getattr(getattr(self.model, "config", None), "pad_token_id", None) or 0
                     sequences = F.pad(sequences, (0, pad), value=pad_id)
                     attention_mask = F.pad(attention_mask, (0, pad))
                     if position_ids is not None:  # None for VLMs: the CP hook builds mRoPE
@@ -691,7 +696,7 @@ class BaseModel(nn.Module):
             rolled_sequences = torch.roll(sequences, shifts=-1, dims=1)
             forward_attention_mask = attention_mask
 
-            if self.is_vlm:
+            if getattr(self, "is_vlm", False):
                 if mm_inputs:
                     image_token_id = self._image_token_id
                     video_token_id = self._video_token_id
@@ -731,7 +736,7 @@ class BaseModel(nn.Module):
                 # embeds + scatters vision and round-robin-shards the primary inside its own
                 # forward; the sharder shards only the aux streams (labels/position_ids).
                 # A VLM without the hook can't shard a vision sequence -> fail fast.
-                if self.is_vlm:
+                if getattr(self, "is_vlm", False):
                     if not hasattr(self.model, "prepare_model_inputs_for_cp"):
                         raise RuntimeError(
                             "VLM + CP requires the model's AutoModel CP hook "
@@ -787,7 +792,7 @@ class BaseModel(nn.Module):
                 self.device_mesh,
                 cp_batch,
                 invoke_pre_embed=True,
-                padding_token_id=pad_id,
+                padding_token_id=getattr(getattr(self.model, "config", None), "pad_token_id", None) or 0,
             )
             cp_ctx_factory, cp_batch = self._cp_sharder.shard(cp_batch)
             position_ids = cp_batch.pop("position_ids", None)

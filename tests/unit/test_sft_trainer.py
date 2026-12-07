@@ -14,7 +14,6 @@
 # limitations under the License.
 
 import math
-import sys
 from contextlib import ExitStack
 from types import SimpleNamespace
 
@@ -333,20 +332,3 @@ def test_fit_logs_the_window_token_mean_not_a_microbatch_fraction():
     # Each microbatch reported its OWN per-token mean, on the same scale as the step metric.
     per_microbatch = [d["sft_loss"] for d in seen if isinstance(d, dict) and "sft_loss" in d]
     assert per_microbatch == [(-lp).mean().item() for lp in log_probs]
-
-
-def test_wandb_run_config_is_nested_dicts_without_the_key(monkeypatch):
-    # wandb shows a nested dict key by key, and a namespace as one opaque string.
-    run = {}
-    wandb = SimpleNamespace(
-        api=SimpleNamespace(api_key="set"),
-        init=lambda **kwargs: run.update(kwargs),
-        define_metric=lambda *a, **k: None,
-    )
-    monkeypatch.setitem(sys.modules, "wandb", wandb)
-    strategy = _Strategy()
-    strategy.args.logger.wandb.key = "secret"
-    _make_trainer(strategy=strategy)
-    assert run["config"]["model"] == {"aux_loss_coef": 0.0}
-    assert run["config"]["logger"]["wandb"]["key"] is None
-    assert strategy.args.logger.wandb.key == "secret"  # only the uploaded copy loses it

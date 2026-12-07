@@ -45,11 +45,10 @@ class _Engine:
         self.seen_sampling_params.append(sampling_params)
         # generate() returns (RequestOutput, off_policy_len); off_policy_len=0 = no
         # mid-generation weight broadcast (on-policy), the partial_rollout-off case.
-        # The generation has the transport's shape: token-only (text == ""), every field present.
-        generation = SimpleNamespace(
-            token_ids=[65], text="", finish_reason="stop", logprobs=None, top_logprobs=None, routed_experts=None
+        return (
+            SimpleNamespace(outputs=[SimpleNamespace(token_ids=[65], text="A", finish_reason="stop", logprobs=None)]),
+            0,
         )
-        return SimpleNamespace(outputs=[generation]), 0
 
 
 def test_step_env_runner_isolates_sampling_params_per_trajectory():

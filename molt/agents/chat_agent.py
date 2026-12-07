@@ -15,12 +15,12 @@
 
 """Chat-completion agent — public face for the chat-agent path.
 
-Subclass `ChatAgent` and implement `run(ctx)`. A stock OpenAI *or* Anthropic
-client points at the session URL with `api_key=EMPTY`, and the server captures
-the token trace because the URL carries the session id as a path prefix
-(`/s/<id>`). No `extra_body`, no `logprobs=True`, no auth/session plumbing
-leaks into agent code. `ChatAgent.run` says what a request may carry and what
-the reply holds.
+Subclass `ChatAgent` and implement `run(ctx)`. The rollout is a true black
+box: any stock OpenAI *or* Anthropic client (opencode, claude code,
+AgentScope, ...) just points at the session URL with `api_key=EMPTY`. The
+server transparently captures the token trace because the URL carries the
+session id as a path prefix (`/s/<id>`). No `extra_body`, no `logprobs=True`,
+no auth/session plumbing leaks into agent code.
 
     from openai import AsyncOpenAI
     from molt.agents import ChatAgent, ChatAgentRunner, ChatContext, Result
@@ -52,9 +52,9 @@ Same server, Anthropic wire — point `AsyncAnthropic` at `ctx.session_url`
     )
     text = msg.content[0].text
 
-The server is a FastAPI forwarder on loopback (127.0.0.1) in front of the vLLM
-engines, so a third-party agent framework running on the same host reaches it
-through `ctx.base_url` / `ctx.session_url` as well.
+A FastAPI vLLM server runs on loopback under `ctx.session_url`. The same
+endpoint also serves external HTTP callers (third-party agent frameworks that
+speak either the OpenAI or the Anthropic HTTP wire protocol).
 """
 
 from __future__ import annotations
@@ -67,8 +67,6 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
-from fastapi import FastAPI
-
 from molt.agents._chat_server import (
     ChatServerState,
     mount_session_capture,
@@ -77,10 +75,9 @@ from molt.agents._chat_server import (
 )
 from molt.agents.base import Result, Runner
 from molt.utils.logging_utils import init_logger
-from molt.utils.vlm_utils import load_images
 
-# The model id agents send as ``ctx.model_name`` and get back in every reply. The chat server does
-# not read a request's ``model``; the transport names the served model to the router itself.
+# The chat server registers this as the policy model id; agents request it via
+# ``ctx.model_name`` (vLLM validates ``request.model`` against served names).
 _SERVED_MODEL_NAME = "policy"
 
 logger = init_logger(__name__)
@@ -129,20 +126,11 @@ class ChatAgent(ABC):
         """Run one episode against an OpenAI-compatible endpoint and score it.
 
         Point ``openai.AsyncOpenAI(base_url=ctx.base_url, api_key=ctx.api_key)``
-        at the session URL; every call through it is recorded as the rollout's
-        training Trajectory (several segments if the history is rewritten
-        mid-episode). Start from ``ctx.messages`` / ``ctx.tools`` (the dataset row,
-        ready to send verbatim), grade against ``ctx.label``, and respect
-        ``ctx.sampling_params`` / ``ctx.max_length`` for the generation budget.
-
-        The server answers with one non-streaming reply whose content is the
-        model's raw text, so a tool call is text to parse (see
-        examples/python/agents/chat_geo3k.py). From a request it reads
-        ``messages``, ``tools`` (rendered by the chat template), ``max_tokens``
-        (or ``max_completion_tokens``) and, on the Anthropic wire, ``system``. It
-        samples at the rollout's ``temperature`` / ``top_p`` and warns about a
-        request that asks for others; ``model``, ``stream``, ``stop`` and the
-        rest are not read.
+        at the session URL; every call through it is traced and stitched into a
+        single training Trajectory automatically. Start from ``ctx.messages`` /
+        ``ctx.tools`` (the dataset row, ready to send verbatim), grade against
+        ``ctx.label``, and respect ``ctx.sampling_params`` / ``ctx.max_length``
+        for the generation budget.
 
         Returns:
             Result with a scalar ``reward`` (required); ``score`` and ``info``
@@ -150,9 +138,7 @@ class ChatAgent(ABC):
             when your own loop cuts the episode off (a turn cap, a wall-clock
             budget, ...): the server only detects generation-length / context
             truncation by itself, and the trainer's ``truncated_rate`` metrics
-            read the OR of the two. ``observation``, ``terminated`` and
-            ``sampling_params`` are not read on this path, and ``images``
-            replaces the dataset images the sample carries.
+            read the OR of the two.
         """
         raise NotImplementedError
 
@@ -189,6 +175,8 @@ def _wire_messages(prompt, images) -> list:
     Structured (list) content and images the text never references pass through on
     ``ctx.images`` untouched."""
     messages = prompt if isinstance(prompt, list) else [{"role": "user", "content": str(prompt)}]
+    from molt.utils.vlm_utils import load_images  # lazy: PIL/vision deps only on VLM rows
+
     pil_images = list(load_images(images)) if images else []
     out = []
     for msg in messages:
@@ -212,12 +200,14 @@ def _wire_messages(prompt, images) -> list:
 
 
 # ---------------------------------------------------------------------------
-# ChatAgentRunner — drives a ChatAgent subclass; returns its token traces as the
-# list of Trajectory segments the trainer consumes.
+# ChatAgentRunner — drives a ChatAgent subclass; stitches its chat traces into
+# a list of Trajectory step-samples the trainer consumes.
 # ---------------------------------------------------------------------------
 class ChatAgentRunner(Runner):
-    # The chat server renders the raw messages (see Runner.PRERENDER_PROMPT);
-    # --data.apply_chat_template is still required, asserted at startup.
+    # The dataset hands the chat messages through raw (--data.apply_chat_template is required —
+    # asserted at startup); the chat server renders them exactly once via the model's own chat
+    # template. A dataset pre-render would double-template and drop the image on
+    # structured-content VLMs.
     PRERENDER_PROMPT = False
 
     def __init__(self, agent_cls: type[ChatAgent]):
@@ -237,6 +227,8 @@ class ChatAgentRunner(Runner):
         async with self._boot_lock:
             if self._state is not None:
                 return
+            from fastapi import FastAPI
+
             app = FastAPI()
 
             @app.get("/health")
@@ -261,7 +253,8 @@ class ChatAgentRunner(Runner):
         # Scalar view of the task for grading/logging (and Trajectory.prompt): the last user
         # turn's text — taken from the RAW row (wire messages may have inlined its images).
         prompt_text = _extract_prompt_text(prompt)
-        # The session samples at THIS call's sampling_params (train or eval), whatever the agent sends.
+        # Pass THIS call's sampling_params so the server defaults each turn to the right train-vs-eval
+        # temperature/max_tokens even if the agent doesn't re-send them (see _Session.sampling_params).
         self._state.open(session_id, prompt_text, label, images, sampling_params)
         session_root = f"{self._server_root}/s/{session_id}"
         ctx = ChatContext(

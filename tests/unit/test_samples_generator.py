@@ -69,11 +69,6 @@ from molt.trainer.rollout import samples_generator
 from molt.trainer.rollout.samples_generator import SamplesGenerator
 
 
-def _new_generator():
-    """A SamplesGenerator from its constructor; a test then sets the args and collaborators it uses."""
-    return SamplesGenerator(SimpleNamespace(args=None), None, None, None, None)
-
-
 def _sample(group_id):
     return SimpleNamespace(group_ids=[group_id])
 
@@ -101,7 +96,7 @@ def _wire_fake_vllm(generator, monkeypatch, to_sample):
 
 
 def test_generate_samples_returns_batch_as_rollouts_finish_and_keeps_pool_saturated(monkeypatch):
-    generator = _new_generator()
+    generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=3, n_samples_per_prompt=1, vllm_generate_batch_size=5),
         algo=SimpleNamespace(dynamic_filtering_enable=False),
@@ -120,7 +115,7 @@ def test_generate_samples_returns_batch_as_rollouts_finish_and_keeps_pool_satura
     # Pool stays saturated: 5 dispatched up front, then one refill per completion →
     # 7 dispatched total, the 4 unclaimed rollouts stay in flight for the next call.
     assert prompts_dispatched == 7
-    assert [handle.group_id for handle in generator._inflight_groups] == ["p3", "p4", "p5", "p6"]
+    assert [handle.group_id for handle in generator._inflight_rollouts] == ["p3", "p4", "p5", "p6"]
     assert generator._finished_samples == []
     # No drops and no dynamic filtering → no rollout metrics emitted.
     assert rollout_metrics == {}
@@ -128,11 +123,10 @@ def test_generate_samples_returns_batch_as_rollouts_finish_and_keeps_pool_satura
 
 
 def test_generate_samples_emits_short_batch_when_dataloader_exhausted(monkeypatch):
-    generator = _new_generator()
+    generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=4, n_samples_per_prompt=1, vllm_generate_batch_size=5),
         algo=SimpleNamespace(dynamic_filtering_enable=False),
-        train=SimpleNamespace(partial_rollout_enable=False),
         ckpt=SimpleNamespace(warm_resume_rollouts=False),
         actor=SimpleNamespace(num_nodes=1, num_gpus_per_node=1),
         fsdp=SimpleNamespace(cp_size=1, tp_size=1),
@@ -145,7 +139,7 @@ def test_generate_samples_emits_short_batch_when_dataloader_exhausted(monkeypatc
     assert [sample.group_ids[0] for sample in samples] == ["p0", "p1"]
     assert prompts_dispatched == 2
     assert exhausted is True
-    assert generator._inflight_groups == []
+    assert generator._inflight_rollouts == []
 
 
 def _wire_eval_generator(generator, monkeypatch, num_prompts):
@@ -165,7 +159,7 @@ def _wire_eval_generator(generator, monkeypatch, num_prompts):
 
 
 def test_generate_eval_samples_uses_independent_eval_batch_size(monkeypatch):
-    generator = _new_generator()
+    generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=1, n_samples_per_prompt=1),
         eval=SimpleNamespace(batch_size=4),
@@ -180,7 +174,7 @@ def test_generate_eval_samples_uses_independent_eval_batch_size(monkeypatch):
 
 
 def test_generate_eval_samples_defaults_to_rollout_batch_size(monkeypatch):
-    generator = _new_generator()
+    generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=2, n_samples_per_prompt=1),
         eval=SimpleNamespace(batch_size=None),
@@ -195,7 +189,7 @@ def test_generate_eval_samples_defaults_to_rollout_batch_size(monkeypatch):
 
 
 def test_generate_samples_pool_persists_across_calls(monkeypatch):
-    generator = _new_generator()
+    generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=3, n_samples_per_prompt=1, vllm_generate_batch_size=5),
         algo=SimpleNamespace(dynamic_filtering_enable=False),
@@ -215,7 +209,7 @@ def test_generate_samples_pool_persists_across_calls(monkeypatch):
     # (p3-p5) — vLLM never drained between steps — and the pool is topped back up.
     assert [sample.group_ids[0] for sample in second] == ["p3", "p4", "p5"]
     assert prompts_dispatched == 3  # only the 3 refills, not a fresh batch of 5
-    assert [handle.group_id for handle in generator._inflight_groups] == ["p6", "p7", "p8", "p9"]
+    assert [handle.group_id for handle in generator._inflight_rollouts] == ["p6", "p7", "p8", "p9"]
 
 
 def test_generate_samples_terminates_when_dataset_not_divisible_by_batch(monkeypatch):
@@ -225,11 +219,10 @@ def test_generate_samples_terminates_when_dataset_not_divisible_by_batch(monkeyp
     iterator (None) with a non-empty pool must NOT be mistaken for a fresh round, which
     used to rebuild the iterator, drop the in-flight tail, and restart the epoch forever.
     """
-    generator = _new_generator()
+    generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=3, n_samples_per_prompt=1, vllm_generate_batch_size=5),
         algo=SimpleNamespace(dynamic_filtering_enable=False),
-        train=SimpleNamespace(partial_rollout_enable=False),
         ckpt=SimpleNamespace(warm_resume_rollouts=False),
         actor=SimpleNamespace(num_nodes=1, num_gpus_per_node=1),
         fsdp=SimpleNamespace(cp_size=1, tp_size=1),
@@ -249,7 +242,7 @@ def test_generate_samples_terminates_when_dataset_not_divisible_by_batch(monkeyp
     assert [s.group_ids[0] for s in third] == ["p6"]
     assert exhausted1 is False and exhausted2 is False
     assert exhausted3 is True
-    assert generator._inflight_groups == [] and generator._finished_samples == []
+    assert generator._inflight_rollouts == [] and generator._finished_samples == []
 
 
 def test_generate_samples_drops_epoch_tail_smaller_than_dp_groups(monkeypatch):
@@ -258,11 +251,10 @@ def test_generate_samples_drops_epoch_tail_smaller_than_dp_groups(monkeypatch):
     balance_experiences raises when a batch cannot give every DP rank at least one
     sample, so shipping such a tail would kill the run at the end of every epoch.
     """
-    generator = _new_generator()
+    generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=3, n_samples_per_prompt=1, vllm_generate_batch_size=5),
         algo=SimpleNamespace(dynamic_filtering_enable=False),
-        train=SimpleNamespace(partial_rollout_enable=False),
         ckpt=SimpleNamespace(warm_resume_rollouts=False),
         actor=SimpleNamespace(num_nodes=1, num_gpus_per_node=2),
         fsdp=SimpleNamespace(cp_size=1, tp_size=1),
@@ -288,7 +280,7 @@ def test_generator_keeps_no_checkpoint_state_and_resumes_from_dataloader(monkeyp
     in-flight prefetch, so on resume those few prompts are skipped (a bounded loss,
     negligible for multi-epoch RL) rather than redispatched.
     """
-    generator = _new_generator()
+    generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=3, n_samples_per_prompt=1, vllm_generate_batch_size=5),
         algo=SimpleNamespace(dynamic_filtering_enable=False),
@@ -305,7 +297,7 @@ def test_generator_keeps_no_checkpoint_state_and_resumes_from_dataloader(monkeyp
     # p3-p6 are in flight at the checkpoint; the generator carries no state for them.
     assert generator.state_dict() == {}
 
-    restored = _new_generator()
+    restored = object.__new__(SamplesGenerator)
     restored.args = generator.args
     # The StatefulDataLoader cursor in the checkpoint already points past the
     # prefetched prompts (p0-p6 were read), so resume starts at p7.
@@ -321,11 +313,10 @@ def test_generator_keeps_no_checkpoint_state_and_resumes_from_dataloader(monkeyp
 
 
 def test_generate_samples_drops_filtered_groups_and_refills_their_slots(monkeypatch):
-    generator = _new_generator()
+    generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=2, n_samples_per_prompt=1, vllm_generate_batch_size=2),
         algo=SimpleNamespace(dynamic_filtering_enable=True, dynamic_filtering_range=(0.0, 1.0)),
-        train=SimpleNamespace(partial_rollout_enable=False),
     )
     generator.prompts_dataloader = _prompt_loader(10)
 
@@ -350,11 +341,10 @@ def test_generate_samples_drops_filtered_groups_and_refills_their_slots(monkeypa
 
 
 def test_generate_samples_stops_once_a_whole_pool_of_rollouts_failed(monkeypatch):
-    generator = _new_generator()
+    generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=3, n_samples_per_prompt=2, vllm_generate_batch_size=3),
         algo=SimpleNamespace(dynamic_filtering_enable=False),
-        train=SimpleNamespace(partial_rollout_enable=False),
     )
     generator.prompts_dataloader = _prompt_loader(10)
     _wire_fake_vllm(generator, monkeypatch, _sample)
@@ -373,7 +363,7 @@ def test_generate_samples_stops_once_a_whole_pool_of_rollouts_failed(monkeypatch
 def test_generate_samples_stops_once_a_whole_pool_fails_after_an_accepted_group(monkeypatch):
     """An outage that starts in the middle of a batch stops the run as well, instead of spending the
     rest of the dataset on rollouts that fail."""
-    generator = _new_generator()
+    generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=3, n_samples_per_prompt=1, vllm_generate_batch_size=3),
         algo=SimpleNamespace(dynamic_filtering_enable=False),
@@ -395,7 +385,7 @@ def test_generate_samples_stops_once_a_whole_pool_fails_after_an_accepted_group(
 
 def test_generate_samples_goes_on_while_rollouts_work_between_failed_ones(monkeypatch):
     """The guard counts rollouts that fail in a row, not all of them: an accepted group ends the streak."""
-    generator = _new_generator()
+    generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=4, n_samples_per_prompt=1, vllm_generate_batch_size=2),
         algo=SimpleNamespace(dynamic_filtering_enable=False),
@@ -420,7 +410,7 @@ def test_generate_samples_goes_on_while_rollouts_work_between_failed_ones(monkey
 def test_generate_samples_goes_on_while_working_rollouts_are_dropped_between_failed_ones(monkeypatch):
     """A group that ran without a failure and was dropped for another reason ends the streak too: the
     environment works, even though no group is accepted."""
-    generator = _new_generator()
+    generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=3, n_samples_per_prompt=1, vllm_generate_batch_size=2),
         algo=SimpleNamespace(dynamic_filtering_enable=False),
@@ -444,7 +434,7 @@ def test_generate_samples_goes_on_while_working_rollouts_are_dropped_between_fai
 def test_generate_samples_stops_when_every_group_loses_a_rollout(monkeypatch):
     """Half the runners broken: every group is short of a rollout, so none is accepted and none runs
     without a failure. The failures add up to a pool and the run stops."""
-    generator = _new_generator()
+    generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=3, n_samples_per_prompt=2, vllm_generate_batch_size=3),
         algo=SimpleNamespace(dynamic_filtering_enable=False),
@@ -461,7 +451,7 @@ def test_generate_samples_stops_when_every_group_loses_a_rollout(monkeypatch):
 
 
 def test_dynamic_filtering_counts_compaction_segments_once_per_rollout(monkeypatch):
-    generator = _new_generator()
+    generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(n_samples_per_prompt=2),
         algo=SimpleNamespace(dynamic_filtering_range=(0.4, 0.6)),
@@ -482,7 +472,7 @@ def test_dynamic_filtering_counts_compaction_segments_once_per_rollout(monkeypat
 
 
 def test_training_drops_a_group_that_lost_a_rollout_and_eval_keeps_it(monkeypatch):
-    generator = _new_generator()
+    generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(rollout=SimpleNamespace(n_samples_per_prompt=2))
     kept_rollout = SimpleNamespace(rollout_ids=["a"], scores=torch.tensor([1.0]))
     monkeypatch.setattr(samples_generator.ray, "get", lambda _: [(kept_rollout, None), (None, "runner_error")])
@@ -626,7 +616,7 @@ def test_warm_resume_state_dict_materializes_lazy_samples(tmp_path, monkeypatch)
     e.offload()
     assert e.heavy_ref is not None and e.sequences is None  # lazy: heavy tensors in the store
 
-    gen = _new_generator()
+    gen = object.__new__(SamplesGenerator)
     gen.args = SimpleNamespace(ckpt=SimpleNamespace(warm_resume_rollouts=True, path=str(tmp_path / "ckpt")))
     gen._finished_samples = [e]
 
@@ -636,7 +626,7 @@ def test_warm_resume_state_dict_materializes_lazy_samples(tmp_path, monkeypatch)
     assert e.heavy_ref is not None and e.sequences is None
 
     # A fresh generator (post-restart) restores the untrained tail as fully-local Experiences.
-    gen2 = _new_generator()
+    gen2 = object.__new__(SamplesGenerator)
     gen2.load_state_dict(sd)
     restored = gen2._resumed_samples
     assert len(restored) == 1
@@ -647,14 +637,14 @@ def test_warm_resume_state_dict_materializes_lazy_samples(tmp_path, monkeypatch)
 
 def test_warm_resume_state_dict_noop_when_disabled(tmp_path):
     """The flag gates the whole feature: with warm_resume_rollouts off, no file is written."""
-    gen = _new_generator()
+    gen = object.__new__(SamplesGenerator)
     gen.args = SimpleNamespace(ckpt=SimpleNamespace(warm_resume_rollouts=False, path=str(tmp_path / "ckpt")))
     gen._finished_samples = [SimpleNamespace(group_ids=["g0"], heavy_ref=None)]
     assert gen.state_dict() == {}
 
 
 def test_dispatch_spreads_each_groups_rollouts_over_runners_and_rejoins_them(monkeypatch):
-    generator = _new_generator()
+    generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(n_samples_per_prompt=4),
         algo=SimpleNamespace(advantage=SimpleNamespace(is_correction_level="off")),
@@ -686,11 +676,10 @@ def test_dispatch_spreads_each_groups_rollouts_over_runners_and_rejoins_them(mon
 def test_without_partial_rollout_the_pool_holds_one_batch_and_drains(monkeypatch):
     """partial_rollout_enable off (the default): the pool never holds more rollouts than the batch still
     needs, so nothing is in flight when the trainer refits vLLM between batches."""
-    generator = _new_generator()
+    generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=3, n_samples_per_prompt=1, vllm_generate_batch_size=5),
         algo=SimpleNamespace(dynamic_filtering_enable=False),
-        train=SimpleNamespace(partial_rollout_enable=False),
     )
     generator.prompts_dataloader = _prompt_loader(10)
     _wire_fake_vllm(generator, monkeypatch, _sample)
@@ -699,7 +688,7 @@ def test_without_partial_rollout_the_pool_holds_one_batch_and_drains(monkeypatch
 
     assert [sample.group_ids[0] for sample in samples] == ["p0", "p1", "p2"]
     assert prompts_dispatched == 3  # capacity 5, but only the batch's 3 prompts go out
-    assert generator._inflight_groups == []  # pool drained: the refit sees no in-flight rollout
+    assert generator._inflight_rollouts == []  # pool drained: the refit sees no in-flight rollout
 
 
 def test_prompts_drained_flags_the_spent_epoch_while_rollouts_are_still_in_flight(monkeypatch):
@@ -707,7 +696,7 @@ def test_prompts_drained_flags_the_spent_epoch_while_rollouts_are_still_in_fligh
     # spent several batches before the episode ends. From the batch that dispatches the last prompt
     # on, the checkpoint must point at the next episode (prompts_drained) even though rollouts are
     # still in the pool; before that it is mid-epoch.
-    generator = _new_generator()
+    generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=4, n_samples_per_prompt=1, vllm_generate_batch_size=8),
         algo=SimpleNamespace(dynamic_filtering_enable=False),
@@ -725,7 +714,7 @@ def test_prompts_drained_flags_the_spent_epoch_while_rollouts_are_still_in_fligh
         _, _, dispatched, exhausted = generator.generate_samples()
         dispatched_total += dispatched
         assert generator.prompts_drained is (dispatched_total == 20)
-        if generator.prompts_drained and generator._inflight_groups:
+        if generator.prompts_drained and generator._inflight_rollouts:
             drained_with_pool = True  # the spent-loader / non-empty-pool state the fix is about
         if exhausted:
             break
@@ -784,7 +773,7 @@ def test_dispatch_always_asks_for_the_sampled_tokens_logprob(monkeypatch):
     sent = []
     runner = SimpleNamespace(run_group=SimpleNamespace(remote=lambda *args, **kwargs: sent.append(args[3])))
     monkeypatch.setattr(samples_generator, "_gather_group", SimpleNamespace(remote=lambda *parts: None))
-    generator = _new_generator()
+    generator = object.__new__(SamplesGenerator)
     generator.agent_runners, generator._rr = [runner], 0
     generator.args = SimpleNamespace(rollout=SimpleNamespace(n_samples_per_prompt=1))
 
@@ -794,11 +783,10 @@ def test_dispatch_always_asks_for_the_sampled_tokens_logprob(monkeypatch):
 
 
 def test_generate_samples_warns_while_no_rollout_finishes(monkeypatch):
-    generator = _new_generator()
+    generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=1, n_samples_per_prompt=1, vllm_generate_batch_size=1),
         algo=SimpleNamespace(dynamic_filtering_enable=False),
-        train=SimpleNamespace(partial_rollout_enable=False),
     )
     generator.prompts_dataloader = _prompt_loader(3)
     _wire_fake_vllm(generator, monkeypatch, _sample)

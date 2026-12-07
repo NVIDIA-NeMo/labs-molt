@@ -15,8 +15,9 @@
 
 """Shared argparse blocks used by ``train_sft`` and ``train_rl_ray``.
 
-Keeping these knobs in one place avoids two-CLI drift, where the RL launcher
-adds a flag and the SFT launcher silently keeps a stale default.
+Keeping these knobs in one place avoids two-CLI drift where the RL launcher
+adds a flag and the SFT launcher silently keeps a stale default — exactly the
+``--adam.lr`` vs ``--actor.adam.lr`` default skew this module now pins down.
 """
 
 from datetime import datetime
@@ -25,7 +26,7 @@ from datetime import datetime
 def add_fsdp_args(parser) -> None:
     """FSDP2 / AutoModel backend args. Identical surface for SFT + RL."""
     parser.add_argument("--fsdp.tp_size", type=int, default=1, help="Tensor parallel size")
-    parser.add_argument("--fsdp.cp_size", type=int, default=1, help="Context parallel size")
+    parser.add_argument("--fsdp.cp_size", type=int, default=1, help="Context parallel size (replaces ring-attn)")
     parser.add_argument("--fsdp.ep_size", type=int, default=1, help="Expert parallel size (MoE)")
     parser.add_argument("--fsdp.pp_size", type=int, default=1, help="Pipeline parallel size")
     parser.add_argument(

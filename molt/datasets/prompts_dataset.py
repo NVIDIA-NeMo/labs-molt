@@ -44,16 +44,25 @@ def preprocess_data(
 
     chat = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else prompt
     if not prerender:
-        # Chat-agent path: the chat server renders the messages (see Runner.PRERENDER_PROMPT).
+        # Chat-agent path: hand the messages through untouched. The chat server renders them
+        # exactly once with the model's own template (ChatAgentRunner attaches this row's
+        # images/tools at the OpenAI wire), so step and chat runners consume the SAME dataset.
         return chat, label
 
     if expand_image_placeholder:
-        # Datasets store user content as one string `"<image>\nproblem"`. Templates that iterate
-        # structured content (Qwen-VL) need it split into `[{"type": "image"}, {"type": "text", ...}]`;
-        # the others match on the literal `<image>`, so their content passes through verbatim.
+        # Qwen2.5-VL / Qwen3.6-VL chat templates iterate over structured
+        # content lists `[{"type": "image"}, {"type": "text", "text": ...}]`
+        # and emit a model-specific placeholder (e.g. `<|image_pad|>`) that
+        # vLLM's multimodal processor recognizes for prompt replacement.
+        # Datasets store user content as a single string `"<image>\nproblem"`,
+        # so split on each `<image>` and convert to the structured form.
         chat = [split_image_placeholder(msg) for msg in chat]
-    # The chat template renders `tools` (OpenAI function-call schemas) into the preamble that
-    # teaches the model its native tool-call format.
+    # Otherwise: pass content through verbatim. Chat templates that emit
+    # `message.content | string` won't iterate structured content; the
+    # literal `<image>` in the text is what the processor matches on.
+    # `tools` (OpenAI function-call schemas) are rendered by Qwen / Llama
+    # chat templates into a system-side preamble that teaches the model
+    # the `<tool_call>{...}</tool_call>` emission format natively.
     kwargs = {"tools": tools} if tools else {}
     prompt = apply_chat_template(chat, tokenize=False, add_generation_prompt=True, **kwargs)
     return prompt, label
@@ -84,21 +93,27 @@ class PromptDataset(Dataset):
         self.tokenizer = tokenizer
         self.prerender = prerender
 
-        # Rows are rendered on demand in __getitem__: the Arrow dataset stays memory-mapped, so a
-        # multi-million-row multimodal corpus costs no RAM here and only sampled rows are rendered.
+        # LAZY rendering: keep the (memory-mapped Arrow) dataset and apply_chat_template each row
+        # ON DEMAND in __getitem__, instead of eagerly rendering EVERY row into Python lists here.
+        # Eager preprocessing held the entire rendered corpus in RAM (self.prompts/labels/images),
+        # which OOMs and stalls __init__ on large datasets (e.g. multi-million-row, ~100KB/prompt
+        # multimodal corpora). Lazy keeps init O(1) memory + near-instant; the dataloader workers
+        # render only the rows actually sampled. __getitem__'s return value is unchanged.
         self.dataset = dataset
-        data_args = self.strategy.args.data
-        self.input_key = data_args.input_key
-        self.label_key = data_args.label_key
-        self.tools_key = data_args.tools_key
-        self.image_key = data_args.image_key
-        self.apply_chat_template = self.tokenizer.apply_chat_template if data_args.apply_chat_template else None
+        self.input_key = getattr(self.strategy.args.data, "input_key", None)
+        self.label_key = getattr(self.strategy.args.data, "label_key", None)
+        self.tools_key = getattr(self.strategy.args.data, "tools_key", None)
+        self.image_key = getattr(self.strategy.args.data, "image_key", "images")
+        apply_chat_template = getattr(self.strategy.args.data, "apply_chat_template", False)
+        self.apply_chat_template = self.tokenizer.apply_chat_template if apply_chat_template else None
         self.expand_image_placeholder = should_expand_image_placeholder(self.tokenizer)
 
     def __len__(self):
         return len(self.dataset)
 
     def __getitem__(self, idx):
+        # Render this row's prompt on demand (lazy). The Arrow-backed dataset is memory-mapped,
+        # so indexing reads a single row without materializing the corpus.
         data = self.dataset[idx]
         tools = data.get(self.tools_key) if self.tools_key else None
         prompt, label = preprocess_data(
@@ -113,5 +128,16 @@ class PromptDataset(Dataset):
         return data.get("datasource", "default"), prompt, label, data.get(self.image_key, None), tools
 
     def collate_fn(self, item_list):
-        datasources, prompts, labels, images, tools = map(list, zip(*item_list))
+        datasources = []
+        prompts = []
+        labels = []
+        images = []
+        tools = []
+        for datasource, prompt, label, img, tool in item_list:
+            datasources.append(datasource)
+            prompts.append(prompt)
+            labels.append(label)
+            images.append(img)
+            tools.append(tool)
+
         return datasources, prompts, labels, images, tools

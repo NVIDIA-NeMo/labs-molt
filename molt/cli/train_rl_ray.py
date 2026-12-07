@@ -62,16 +62,17 @@ def train(args):
     )
     from molt.trainer.vllm import create_vllm_engines
     from molt.trainer.workers.actor_group import RayActorGroup, ReferenceModelActor
-    from molt.trainer.workers.critic_actor import CriticModelActor
     from molt.trainer.workers.policy_actor import PolicyModelActor
     from molt.utils import get_strategy
 
+    # initialize ray if not initialized
     if not ray.is_initialized():
         # Defaults respect user overrides (e.g. NCCL_DEBUG=INFO via
         # `ray job submit --runtime-env-json`); the listed names are
         # cache/workspace knobs vLLM and HF read inside Ray actors.
         ray.init(runtime_env={"env_vars": _ray_runtime_env_vars()})
 
+    # configure strategy
     strategy = get_strategy(args)
     printed_args = copy.deepcopy(args)
     printed_args.logger.wandb.key = None  # driver logs are often shared; never echo the W&B key
@@ -84,22 +85,23 @@ def train(args):
     # they time-slice the actor's placement group. --train.colocate_all_models implies it.
     has_ref = args.algo.kl.init_coef > 0 and args.algo.kl.ref == "model"
     has_critic = args.algo.advantage.estimator == "gae"
-    fsdp_models_share_gpus = args.train.colocate_fsdp_models and (has_ref or has_critic)
+    colocate_fsdp_models = args.train.colocate_fsdp_models and (has_ref or has_critic)
 
-    # Check the GPU budget before anything is placed: a placement group that asks for more GPUs than
-    # the cluster has never becomes ready, and the run would wait on it forever. FSDP models that
-    # share GPUs take the actor's; otherwise the actor, the reference and the critic each take their
-    # own. The engines take num_engines x TP x PP x DP more, unless they are colocated.
+    # Fail-fast on GPU over-subscription, before anything is placed: a placement group that asks for
+    # more GPUs than the cluster has never becomes ready, and the run would wait on it FOREVER
+    # (e.g. a 6-node run left at the 8-node VLLM_NUM_ENGINES=24). vLLM holds num_engines*TP GPUs,
+    # unless it is colocated with the actor. Colocated FSDP models time-slice ONE actor-sized group;
+    # otherwise the actor, ref and critic each claim their own GPUs. Error, don't hang.
     actor_gpus = args.actor.num_nodes * args.actor.num_gpus_per_node
     if args.eval.eval_only:
         model_gpus = 0
-    elif fsdp_models_share_gpus:
+    elif colocate_fsdp_models:
         model_gpus = actor_gpus
     else:
         ref_gpus = args.ref.num_nodes * args.ref.num_gpus_per_node if has_ref else 0
         model_gpus = actor_gpus + ref_gpus + (actor_gpus if has_critic else 0)
-    vllm_pp = args.vllm.pipeline_parallel_size
-    vllm_dp = args.vllm.data_parallel_size
+    vllm_pp = getattr(args.vllm, "pipeline_parallel_size", 1)
+    vllm_dp = getattr(args.vllm, "data_parallel_size", 1)
     vllm_gpus = 0 if colocated else args.vllm.num_engines * args.vllm.tensor_parallel_size * vllm_pp * vllm_dp
     total_gpus = int(ray.cluster_resources().get("GPU", 0))
     if total_gpus and model_gpus + vllm_gpus > total_gpus:
@@ -110,6 +112,11 @@ def train(args):
             f"(Otherwise placement deadlocks forever.)"
         )
 
+    # Init vLLM before actor/ref placement. vLLM's mp backend asks Ray for
+    # whole-node bundles (for example 8 GPUs); if actor/ref one-GPU bundles are
+    # spread first, they fragment every node and the vLLM placement group can
+    # remain pending forever.
+    vllm_engines = None
     # data.max_len is the shared total-context budget (prompt + generation),
     # so vLLM's max_model_len reads it directly. For VLM (image-tokenized
     # prompts) or multi-turn agents, set --data.max_len high enough to fit
@@ -122,70 +129,67 @@ def train(args):
     if colocated:
         pg = placement_group(actor_bundles, strategy=model_placement_strategy())
         ray.get(pg.ready())
-    # The IS correction, score centering and a KL to the rollout policy compare the rollout log-probs
-    # with the trainer's, which are taken after temperature scaling: vLLM's "processed" log-probs.
-    needs_rollout_logprobs = (
-        args.algo.advantage.is_correction_level != "off"
-        or args.algo.advantage.score_centering_top_k
-        or (args.algo.kl.init_coef > 0 and args.algo.kl.ref == "rollout")
-    )
-    # Init vLLM before actor/ref placement. vLLM's mp backend asks Ray for
-    # whole-node bundles (for example 8 GPUs); if actor/ref one-GPU bundles are
-    # spread first, they fragment every node and the vLLM placement group can
-    # remain pending forever.
-    vllm_engines = create_vllm_engines(
-        num_engines=args.vllm.num_engines,
-        tensor_parallel_size=args.vllm.tensor_parallel_size,
-        pretrain=args.actor.model_name_or_path,
-        seed=args.train.seed,
-        full_determinism=args.train.full_determinism_enable,
-        enforce_eager=args.vllm.enforce_eager,
-        max_model_len=max_len,
-        gpu_memory_utilization=args.vllm.gpu_memory_utilization,
-        logprobs_mode="processed_logprobs" if needs_rollout_logprobs else None,
-        max_images_per_prompt=args.data.max_images_per_prompt,
-        mm_encoder_attn_backend=args.vllm.mm_encoder_attn_backend,
-        gdn_prefill_backend=args.vllm.gdn_prefill_backend,
-        attention_backend=args.vllm.attention_backend,
-        moe_backend=args.vllm.moe_backend,
-        mamba_ssm_cache_dtype=args.vllm.mamba_ssm_cache_dtype,
-        distributed_executor_backend=args.vllm.distributed_executor_backend,
-        enable_expert_parallel=args.vllm.enable_expert_parallel,
-        disable_custom_all_reduce=args.vllm.disable_custom_all_reduce,
-        enable_prefix_caching=args.vllm.enable_prefix_caching,
-        enable_chunked_prefill=args.vllm.enable_chunked_prefill,
-        max_num_batched_tokens=args.vllm.max_num_batched_tokens,
-        async_scheduling=args.vllm.async_scheduling,
-        decode_context_parallel_size=args.vllm.decode_context_parallel_size,
-        dtype=args.vllm.dtype,
-        block_size=args.vllm.block_size,
-        mtp_num_speculative_tokens=args.vllm.mtp_num_speculative_tokens,
-        enable_return_routed_experts=args.train.routing_replay,
-        pipeline_parallel_size=args.vllm.pipeline_parallel_size,
-        data_parallel_size=args.vllm.data_parallel_size,
-        max_logprobs=args.algo.advantage.score_centering_top_k,
-        reload_mode=args.vllm.reload_mode,
-        shared_pg=pg,
-    )
+    if args.vllm.num_engines is not None and args.vllm.num_engines > 0:
+        vllm_engines = create_vllm_engines(
+            args.vllm.num_engines,
+            args.vllm.tensor_parallel_size,
+            args.actor.model_name_or_path,
+            args.train.seed,
+            args.train.full_determinism_enable,
+            args.vllm.enforce_eager,
+            max_len,
+            args.vllm.gpu_memory_utilization,
+            "processed_logprobs"
+            if args.algo.advantage.is_correction_level != "off"
+            or args.algo.advantage.score_centering_top_k
+            or (args.algo.kl.init_coef > 0 and args.algo.kl.ref == "rollout")
+            else None,
+            max_images_per_prompt=getattr(args.data, "max_images_per_prompt", 0),
+            mm_encoder_attn_backend=args.vllm.mm_encoder_attn_backend,
+            gdn_prefill_backend=args.vllm.gdn_prefill_backend,
+            attention_backend=args.vllm.attention_backend,
+            moe_backend=args.vllm.moe_backend,
+            mamba_ssm_cache_dtype=args.vllm.mamba_ssm_cache_dtype,
+            distributed_executor_backend=args.vllm.distributed_executor_backend,
+            enable_expert_parallel=args.vllm.enable_expert_parallel,
+            disable_custom_all_reduce=args.vllm.disable_custom_all_reduce,
+            enable_prefix_caching=args.vllm.enable_prefix_caching,
+            enable_chunked_prefill=args.vllm.enable_chunked_prefill,
+            max_num_batched_tokens=args.vllm.max_num_batched_tokens,
+            async_scheduling=args.vllm.async_scheduling,
+            decode_context_parallel_size=args.vllm.decode_context_parallel_size,
+            dtype=args.vllm.dtype,
+            block_size=args.vllm.block_size,
+            mtp_num_speculative_tokens=args.vllm.mtp_num_speculative_tokens,
+            enable_return_routed_experts=args.train.routing_replay,
+            pipeline_parallel_size=getattr(args.vllm, "pipeline_parallel_size", 1),
+            data_parallel_size=getattr(args.vllm, "data_parallel_size", 1),
+            max_logprobs=args.algo.advantage.score_centering_top_k,
+            reload_mode=args.vllm.reload_mode,
+            shared_pg=pg,
+        )
 
-    # Rollout gateway: serve each engine's OpenAI API + the vllm-router in front of them.
+    # Rollout gateway: serve each engine's OpenAI API + the real vllm-router in front of them.
     # Rollouts run through a runner pool -> gateway (generation); weight sync still goes straight to
     # the engine workers (bypasses the gateway). Built before the FSDP models so --eval.eval_only can
     # score a checkpoint and return here without ever creating a policy actor.
-    from molt.trainer.rollout.router import create_vllm_router
+    router_url = None
+    vllm_router = None  # MUST stay in scope for the whole run — the router actor dies if GC'd
+    if vllm_engines:
+        from molt.trainer.rollout.router import create_vllm_router
 
-    # vllm_router MUST stay in scope for the whole run — the router actor dies if GC'd
-    vllm_router, router_url = create_vllm_router(
-        vllm_engines,
-        policy=args.vllm.router_policy,
-        balance=(args.vllm.router_balance_abs, args.vllm.router_balance_rel),
-    )
-    print(f"[rollout] gateway up at {router_url} fronting {len(vllm_engines)} engines", flush=True)
+        vllm_router, router_url = create_vllm_router(
+            vllm_engines,
+            policy=args.vllm.router_policy,
+            balance=(args.vllm.router_balance_abs, args.vllm.router_balance_rel),
+        )
+        print(f"[rollout] gateway up at {router_url} fronting {len(vllm_engines)} engines", flush=True)
 
     from molt.trainer.rl_trainer import RLTrainer
 
     # Rollout sampling kwargs shared by the eval-only and training controllers.
     gen_kwargs = {
+        "do_sample": True,
         "max_len": max_len,
         "max_new_tokens": args.rollout.max_new_tokens,
         "temperature": args.rollout.temperature,
@@ -198,13 +202,15 @@ def train(args):
     # weights, so passing None actors keeps the whole training side unbuilt inside RLTrainer — the
     # policy/ref/critic FSDP models never load and their GPUs go to the eval.
     if args.eval.eval_only:
+        assert args.eval.dataset, "--eval.eval_only requires --eval.dataset."
         eval_trainer = RLTrainer.remote(
             args.actor.model_name_or_path, strategy, None, None, vllm_engines, router_url=router_url, **gen_kwargs
         )
         print(f"[eval-only] {ray.get(eval_trainer.run_eval_only.remote())}", flush=True)
         return
 
-    if fsdp_models_share_gpus:
+    # init actor / reference / critic models
+    if colocate_fsdp_models:
         if has_ref:
             assert (
                 args.actor.num_nodes == args.ref.num_nodes
@@ -215,34 +221,58 @@ def train(args):
             pg = placement_group(actor_bundles, strategy=model_placement_strategy())
             ray.get(pg.ready())
 
-    group_kwargs = {
-        "pg": pg,
-        "num_gpus_per_actor": COLOCATED_GPU_SHARE if pg else 1,
-        "duplicate_actors": get_model_parallel_size(args),
-    }
-    actor_group = RayActorGroup(args.actor.num_nodes, args.actor.num_gpus_per_node, PolicyModelActor, **group_kwargs)
-    ref_group = None
+    fsdp_mp_size = get_model_parallel_size(args)
+
+    actor_model = RayActorGroup(
+        args.actor.num_nodes,
+        args.actor.num_gpus_per_node,
+        PolicyModelActor,
+        pg=pg,
+        num_gpus_per_actor=COLOCATED_GPU_SHARE if pg else 1,
+        duplicate_actors=fsdp_mp_size,
+    )
+
     if has_ref:
-        ref_group = RayActorGroup(args.ref.num_nodes, args.ref.num_gpus_per_node, ReferenceModelActor, **group_kwargs)
+        ref_model = RayActorGroup(
+            args.ref.num_nodes,
+            args.ref.num_gpus_per_node,
+            ReferenceModelActor,
+            pg=pg,
+            num_gpus_per_actor=COLOCATED_GPU_SHARE if pg else 1,
+            duplicate_actors=fsdp_mp_size,
+        )
+    else:
+        ref_model = None
+
     # PPO critic: its own group with the actor's world size / mesh, on the actor's GPUs (shared
     # placement group) under --train.colocate_fsdp_models and on its own otherwise. Only for gae.
-    critic_group = None
     if has_critic:
-        critic_group = RayActorGroup(
-            args.actor.num_nodes, args.actor.num_gpus_per_node, CriticModelActor, **group_kwargs
-        )
+        from molt.trainer.workers.critic_actor import CriticModelActor
 
+        critic_model = RayActorGroup(
+            args.actor.num_nodes,
+            args.actor.num_gpus_per_node,
+            CriticModelActor,
+            pg=pg,
+            num_gpus_per_actor=COLOCATED_GPU_SHARE if pg else 1,
+            duplicate_actors=fsdp_mp_size,
+        )
+    else:
+        critic_model = None
+
+    # init RL trainer (single controller)
     policy_trainer = RLTrainer.remote(
         args.actor.model_name_or_path,
         strategy,
-        actor_group,
-        ref_group,
+        actor_model,
+        ref_model,
         vllm_engines,
-        critic_model_group=critic_group,
+        critic_model_group=critic_model,
         router_url=router_url,
         **gen_kwargs,
     )
 
+    # training update steps
     max_steps = ray.get(policy_trainer.get_max_steps.remote())
     # The actor's LR scheduler must be sized to the optimizer steps it ACTUALLY takes.
     # With a PPO critic, the actor is frozen for the first `freezing_steps` (critic
@@ -251,40 +281,41 @@ def train(args):
     actor_max_steps = max(1, max_steps - (args.actor.freezing_steps if has_critic else 0))
 
     # Colocated, the engines are offloaded for everything the FSDP models do on the GPUs: their load
-    # and the final export here, the training steps and checkpoint saves in the trainer. For the load
-    # they keep a CPU copy of the checkpoint, which the weight check at the end of it compares against.
-    fsdp_groups = [group for group in (actor_group, ref_group, critic_group) if group]
+    # and the final export here, the training steps and checkpoint saves in the trainer.
+    fsdp_groups = [group for group in (actor_model, ref_model, critic_model) if group]
     if colocated:
         offload_vllm_reload_fsdp(vllm_engines, fsdp_groups)
 
+    # init actor/reference models
     refs = []
     refs.extend(
-        actor_group.async_init_model_from_pretrained(
+        actor_model.async_init_model_from_pretrained(
             strategy, args.actor.model_name_or_path, actor_max_steps, vllm_engines
         )
     )
-    if ref_group is not None:
+    if ref_model is not None:
         ref_path = args.ref.model_name_or_path or args.actor.model_name_or_path
-        refs.extend(ref_group.async_init_model_from_pretrained(strategy, ref_path))
-    if critic_group is not None:
-        # The critic trains on every rollout batch, with --critic.max_epochs passes where the actor
-        # makes --train.max_epochs, and max_steps counts the actor's passes: scale its schedule.
+        refs.extend(ref_model.async_init_model_from_pretrained(strategy, ref_path))
+    if critic_model is not None:
+        # The critic trains every step, with --critic.max_epochs passes where the actor makes
+        # --train.max_epochs, and max_steps counts the actor's passes: scale its schedule.
         critic_epochs = args.critic.max_epochs or args.train.max_epochs
         critic_max_steps = max_steps // args.train.max_epochs * critic_epochs
-        # The critic's worker resolves its checkpoint: --critic.model_name_or_path, else this path.
         refs.extend(
-            critic_group.async_init_model_from_pretrained(strategy, args.actor.model_name_or_path, critic_max_steps)
+            critic_model.async_init_model_from_pretrained(strategy, args.actor.model_name_or_path, critic_max_steps)
         )
     ray.get(refs)
     if colocated:
         offload_fsdp_reload_vllm(vllm_engines, fsdp_groups)
 
+    # train actor model
     ray.get(policy_trainer.fit.remote())
 
+    # save model
     if not args.ckpt.disable_final_save:
         if colocated:
             offload_vllm_reload_fsdp(vllm_engines, fsdp_groups)  # the export gathers the full weights; rollout is over
-        ray.get(actor_group.async_export_hf_model())
+        ray.get(actor_model.async_export_hf_model())
 
 
 if __name__ == "__main__":
@@ -298,8 +329,11 @@ if __name__ == "__main__":
     )
 
     # ====================== Shared blocks (same surface as train_sft) ======================
+    # FSDP2 / AutoModel backend.
     add_fsdp_args(parser)
+    # Optimizer + scheduler + grad clip for the actor ("actor." prefix + lr default 1e-6).
     add_optimizer_args(parser, prefix="actor.", default_adam_lr=1e-6)
+    # Checkpoints; RL disables eval when --eval.steps is -1 and adds best-ckpt selection.
     add_ckpt_args(parser, default_ckpt_path="./ckpt/checkpoints_rl_ray")
     parser.add_argument(
         "--ckpt.best_metric_key",
@@ -316,6 +350,7 @@ if __name__ == "__main__":
         "the pipeline refills. Opt-in/experimental; best-effort — a failed save or missing file "
         "falls back to a normal resume.",
     )
+    # wandb + TensorBoard + logging cadence.
     add_logger_args(parser, default_wandb_project="molt_train_rl", run_name_prefix="rl")
 
     # ====================== RL-specific arguments ======================
@@ -400,8 +435,8 @@ if __name__ == "__main__":
         "--critic.freeze_moe_router",
         action="store_true",
         default=False,
-        help="Freeze the critic's MoE router/gate weights. They are frozen as well whenever "
-        "--actor.freeze_moe_router is set; this flag freezes the critic's alone.",
+        help="Freeze the critic's MoE router/gate weights, independently of --actor.freeze_moe_router "
+        "(also inherited when the actor's flag is set).",
     )
     parser.add_argument(
         "--critic.max_epochs",
@@ -555,11 +590,7 @@ if __name__ == "__main__":
         "pi_train/pi_rollout; a single HIGH is an upper bound only (no lower bound, e.g. a trust-region delta).",
     )
     parser.add_argument(
-        "--algo.kl.use_loss",
-        action="store_true",
-        default=False,
-        help="Add the KL term to the loss, as GRPO does. Off: reinforce, gae and on_policy_distill subtract "
-        "coef * KL from the per-token reward instead, and the other estimators have no KL term.",
+        "--algo.kl.use_loss", action="store_true", default=False, help="whether to use KL loss from GRPO"
     )
     parser.add_argument(
         "--algo.kl.estimator",
@@ -575,7 +606,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--algo.kl.ref",
         type=str,
-        default="rollout",
+        default=None,
         choices=["model", "rollout"],
         help=(
             "What the KL term compares the policy to. rollout (default): the policy that generated the samples, "
@@ -617,12 +648,7 @@ if __name__ == "__main__":
         "--algo.dynamic_filtering_range", nargs=2, default=(0, 1), type=float, help="Dynamic filtering rewards range"
     )
     parser.add_argument(
-        "--actor.eps_clip_low_high",
-        type=float,
-        nargs=2,
-        default=(0.2, 0.2),
-        help="Policy clip LOW HIGH. ppo and gspo clamp the ratio to [1 - LOW, 1 + HIGH]; cispo ignores LOW and "
-        "reads HIGH as the absolute ratio ceiling (e.g. 1.2).",
+        "--actor.eps_clip_low_high", type=float, nargs=2, default=None, help="policy clip low and high"
     )
     parser.add_argument("--actor.dual_clip", type=float, default=None, help="Dual-clip policy objective")
     parser.add_argument(
@@ -767,7 +793,7 @@ if __name__ == "__main__":
         "--vllm.gpu_memory_utilization",
         type=float,
         default=None,
-        help="vLLM gpu_memory_utilization: the engines' share of each GPU. Defaults to 0.95, and to 0.9 under "
+        help="vLLM gpu_memory_utilization: the engines' share of each GPU. Defaults to 0.95, and to 0.85 under "
         "--train.colocate_all_models, where the FSDP models' processes keep their CUDA and NCCL state on the "
         "GPU while the engines generate.",
     )
@@ -813,7 +839,7 @@ if __name__ == "__main__":
         help="vLLM Mamba SSM state-cache dtype. Force 'float32' for hybrid Mamba2 models "
         "(NemotronH/omni3): vLLM defaults NemotronH to float16, so the recurrent SSM scan "
         "accumulates error over the rollout and rollout log-probs drift from the fp32 training "
-        "recompute (inflates vllm_kl / seq-mask-TIS filtering).",
+        "recompute (inflates vllm_kl / seq-mask-TIS filtering). Matches opd-rl/nemo-rl.",
     )
     parser.add_argument(
         "--vllm.distributed_executor_backend",
@@ -1080,10 +1106,9 @@ if __name__ == "__main__":
     resolve_ckpt_retention(args.ckpt)
 
     # ============================ Validate / derive arguments ============================
-    # NOTE: ordering matters where a branch derives state a later check reads: colocate_all_models
-    # fills in vllm.num_engines, on_policy_distill fills in agent_path / kl.*, a rollout pool larger
-    # than the batch turns on partial_rollout_enable, the VLM branch turns off fsdp.packing_samples and
-    # routing_replay turns on vllm.enable_prefix_caching, each before the checks that read it.
+    # NOTE: ordering matters where a check derives state a later check reads — the
+    # on_policy_distill branch fills in agent_path / kl.* before they are validated,
+    # and the VLM branch flips fsdp.packing_samples before the FSDP checks read it.
 
     # --- Required inputs ---
     if not args.actor.model_name_or_path:
@@ -1112,11 +1137,16 @@ if __name__ == "__main__":
             # CPU copy). The check proves, before the first step, which engine weights a sync rewrites.
             print("[colocate_all_models] enabling --train.check_weight_update_equal: the engines rely on the sync.")
             args.train.check_weight_update_equal = True
+        if args.vllm.gpu_memory_utilization is None:
+            args.vllm.gpu_memory_utilization = 0.85
     if args.vllm.gpu_memory_utilization is None:
-        args.vllm.gpu_memory_utilization = 0.9 if args.train.colocate_all_models else 0.95
+        args.vllm.gpu_memory_utilization = 0.95
 
     if not args.vllm.num_engines or args.vllm.num_engines <= 0:
-        raise NotImplementedError("RL rollout requires vLLM: set --vllm.num_engines > 0.")
+        raise NotImplementedError(
+            "RL rollout currently requires vLLM. Set --vllm.num_engines > 0; "
+            "actor-side generation fallback is not wired in this AutoModel path."
+        )
 
     # --- Length penalties (DAPO overlong / ProRL stop-properly) ---
     factor = args.reward.overlong_penalty_factor
@@ -1142,6 +1172,11 @@ if __name__ == "__main__":
     elif len(threshold) != 2:
         raise ValueError("--algo.advantage.is_correction_threshold takes HIGH or LOW HIGH")
 
+    if args.actor.eps_clip_low_high is None:
+        # Default to the standard symmetric PPO clip; every launch script passes
+        # --actor.eps_clip_low_high explicitly, so this is just the bare-CLI default.
+        args.actor.eps_clip_low_high = (0.2, 0.2)
+
     if args.algo.advantage.estimator == "on_policy_distill":
         # On-policy distillation is a single switch. The reference model IS the teacher and the
         # per-token reverse KL to it is the whole training signal, so the rest is derived here —
@@ -1160,14 +1195,18 @@ if __name__ == "__main__":
 
             args.train.agent_path = distill_agent.__file__
 
-    # No KL term by default (on_policy_distill set its own coefficient above).
+    # No KL term by default (on_policy_distill set its own coefficient above); when one is asked for,
+    # the rollout policy is the reference unless --algo.kl.ref model is given.
     if args.algo.kl.init_coef is None:
         args.algo.kl.init_coef = 0.0
+    if args.algo.kl.ref is None:
+        args.algo.kl.ref = "rollout"
 
     # --- Agent / rollout ---
     if not args.train.agent_path:
-        raise ValueError("--train.agent_path is required")
+        raise ValueError("--train.agent_path is required for non-critic RL")
 
+    # Set vLLM generate_batch_size to rollout_batch_size if not specified
     if not args.rollout.vllm_generate_batch_size:
         args.rollout.vllm_generate_batch_size = args.rollout.batch_size
     if args.rollout.vllm_generate_batch_size > args.rollout.batch_size and not args.train.partial_rollout_enable:
@@ -1206,12 +1245,12 @@ if __name__ == "__main__":
         assert args.algo.dynamic_filtering_range[0] < args.algo.dynamic_filtering_range[1], (
             "dynamic_filtering_range[0] must be less than dynamic_filtering_range[1]"
         )
+        assert args.train.agent_path, "--train.agent_path must be specified when using dynamic filtering"
         assert args.rollout.n_samples_per_prompt > 1, (
             "n_samples_per_prompt must be greater than 1 when using dynamic filtering"
         )
 
-    # Which IS correction score centering composes with is checked where the loss is built (PolicyLoss).
-    if args.algo.advantage.score_centering_top_k:
+    if args.algo.advantage.score_centering_top_k:  # the IS-composition constraint is PolicyLoss's
         if args.train.max_epochs != 1:
             # The centered term is the REINFORCE score; a second epoch over the same batch moves the
             # policy ratio off 1 and the clipped surrogate no longer is that score.
@@ -1286,9 +1325,11 @@ if __name__ == "__main__":
         args.vllm.enable_prefix_caching = True
 
     if args.train.routing_replay and args.vllm.mtp_num_speculative_tokens > 0:
-        # The engine's routed-experts capture misaligns under speculative decoding, and replaying
-        # misaligned rows routes the training forward wrong: R3 then raises vllm_kl instead of
-        # lowering it. Refuse the combination until the engine capture is spec-decode aware.
+        # The engine's routed-experts capture misaligns under speculative decoding:
+        # replaying those rows routes the training forward WRONG, so R3 raises
+        # vllm_kl several-fold instead of lowering it (and the seq-mask-tis band
+        # then drops the affected data). Refuse the combination until the engine
+        # capture is spec-decode aware.
         raise ValueError(
             "--vllm.mtp_num_speculative_tokens is incompatible with --train.routing_replay: "
             "the rollout engine's routed-experts capture misaligns under speculative "
@@ -1296,15 +1337,32 @@ if __name__ == "__main__":
         )
 
     if args.vllm.enable_prefix_caching and args.vllm.mtp_num_speculative_tokens > 0:
-        # Each feature alone leaves the rollout log-probs clean; together they inflate vllm_kl
-        # (spec-decode KV rollback vs cached-block reuse). Engine-side issue; refuse the combination.
+        # Isolation-tested: each feature alone is logprob-clean, together they
+        # inflate vllm_kl ~10x (spec-decode KV rollback vs cached-block reuse),
+        # and the seq-mask-tis band then drops half the batch. Engine-side issue;
+        # refuse the combination.
         raise ValueError(
             "--vllm.mtp_num_speculative_tokens is incompatible with --vllm.enable_prefix_caching: "
             "speculative decoding corrupts rollout logprobs when prefix-cached blocks are "
             "reused. Enable at most one of the two."
         )
 
+    if args.train.routing_replay:
+        # Fail in seconds (not 2+ min into vLLM/model init) if the runtime's AutoModel
+        # predates Rollout Routing Replay (PR #2797). The vLLM side only needs
+        # enable_return_routed_experts; the training side needs this module + the Gate hooks.
+        try:
+            import nemo_automodel.components.moe.router_replay  # noqa: F401
+        except ImportError as exc:
+            raise RuntimeError(
+                "--train.routing_replay needs AutoModel Rollout Routing Replay "
+                "(nemo_automodel.components.moe.router_replay, PR #2797). The installed nemo_automodel "
+                "predates it — rebuild the container with nemo-automodel >= 98e772cf0 (the requirements.txt "
+                "pin already includes it)."
+            ) from exc
+
     if args.fsdp.packing_samples:
+        assert args.vllm.num_engines > 0, "Only support `--fsdp.packing_samples` with vLLM."
         # tilelang joins te/fa2: DSA (glm_moe_dsa) is THD-native and *requires* packing.
         if args.fsdp.attn_implementation not in {"te", "flash_attention_2", "tilelang"}:
             raise ValueError(
@@ -1329,16 +1387,14 @@ if __name__ == "__main__":
             "after the first trains on data the (now updated) weights did not generate."
         )
 
-    # A rollout batch is spread over the actor's data-parallel ranks; eval-only builds no actor.
-    if not args.eval.eval_only:
-        assert (
-            args.rollout.n_samples_per_prompt * args.rollout.batch_size // args.rollout.micro_batch_size
-            >= args.actor.num_nodes * args.actor.num_gpus_per_node // get_model_parallel_size(args)
-        ), "The number of sample batches must be greater than or equal to the effective number of actor processes."
+    assert (
+        args.rollout.n_samples_per_prompt * args.rollout.batch_size // args.rollout.micro_batch_size
+        >= args.actor.num_nodes * args.actor.num_gpus_per_node // get_model_parallel_size(args)
+    ), "The number of sample batches must be greater than or equal to the effective number of actor processes."
 
     # --- Eval ---
-    if args.eval.eval_only:
-        assert args.eval.dataset, "--eval.eval_only requires --eval.dataset."
+    if args.eval.dataset:
+        assert args.train.agent_path, "`--eval.dataset` requires `--train.agent_path`."
 
     if args.eval.batch_size is not None and args.eval.batch_size <= 0:
         raise ValueError(f"--eval.batch_size must be greater than zero, got {args.eval.batch_size}.")
@@ -1347,6 +1403,7 @@ if __name__ == "__main__":
     if args.use_ms:
         from modelscope.utils.hf_util import patch_hub
 
+        # Patch hub to download models from modelscope to speed up.
         patch_hub()
 
     train(args)

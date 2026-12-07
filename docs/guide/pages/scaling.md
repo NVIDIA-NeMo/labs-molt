@@ -73,7 +73,7 @@ Each side has the whole GPU in its turn, or nearly:
   module for it, once, which takes minutes.
 - **The idle FSDP processes keep their CUDA and NCCL state**: from 1.5 GiB (one rank) to 5 GiB
   (eight expert-parallel ranks) per GPU. `--vllm.gpu_memory_utilization` therefore defaults to
-  `0.9` here; lower it if they need more.
+  `0.85` here; lower it if they need more.
 
 What else the flag changes:
 

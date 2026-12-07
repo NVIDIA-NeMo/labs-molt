@@ -23,15 +23,14 @@ prompt) into per-token advantages and returns, one tensor per experience:
         groups      list[list[int]]      rollout rows sharing a prompt (the GRPO group)
         ctx         AdvantageContext     sample/mask/kl/gamma tensors + flags
         advantages  list[(B, L) tensor]  per experience, ready for the policy loss
-        returns     list[(B, L) tensor]  per experience (advantages before whitening; gae: the value target)
+        returns     list[(B, L) tensor]  per experience (advantages before whitening)
 
 Estimators call the helpers `broadcast_advantages` (scalar advantage -> token-level
 `advantage * action_mask`) and `normalize_advantages` (cross-batch whitening), both
 operating on plain tensors — estimators never see `Experience`. The outcome-reward
 estimators broadcast flat; `reinforce` is REINFORCE++ (per-token KL reward +
 discounted cumulative returns). The trainer clips rewards, builds the context, and
-assembles the results back onto the experiences. An estimator that does not whiten
-returns a clone of its returns as the advantages, so that the two are separate tensors.
+assembles the results back onto the experiences.
 
 Register a custom estimator without editing this file::
 
@@ -306,13 +305,19 @@ def gae(
                 1, last[has_action], reward[has_action, None].to(token_reward.dtype)
             )
         token_reward = token_reward * mask
-        # Zero V(s) off the action span: the value target below (returns = A + V) then carries no
-        # critic output there, and the recursion carries the next action token's value across it.
+        # Zero V(s) off the action span so the value-regression target below
+        # (returns = A + V) carries no critic output on masked positions; the
+        # recursion itself never reads these (they are carried over, see below).
         values = values * mask
 
-        # A_t = (r_t + gamma * V_{t+1} - V_t) + gamma * lam * A_{t+1}, run twice side by side, each
-        # row with its own lambda: row 0 gives the policy's advantage, row 1 the value target.
+        # GAE reverse recursion: A_t = (r_t + gamma * V_{t+1} - V_t) + gamma * lam * A_{t+1}.
+        # Masked (padding / multi-turn observation) tokens are transparent: carry the
+        # bootstrap value and the running GAE across them so an action token before a
+        # gap bootstraps from the next action token's value, not a spurious terminal
+        # V = 0 (matters at lam < 1, a no-op at lam = 1).
         m = mask.float()
+        # The recursion runs twice side by side, each row with its own lambda: row 0 gives the
+        # policy's advantage, row 1 the value target.
         if ctx.lam == "length_adaptive":
             horizon = m.sum(dim=1).clamp(min=1)  # H: the sample's action tokens
             policy_lam = (1 - 1 / (ctx.length_adaptive_alpha * horizon)).clamp(min=0)
@@ -324,16 +329,19 @@ def gae(
         next_value = torch.zeros(token_reward.size(0), device=token_reward.device)  # V(s_{T+1}) = 0
         reward_steps = token_reward.unbind(1)
         value_steps = values.unbind(1)
+        masked_value_steps = (values * m).unbind(1)
         mask_steps = m.unbind(1)
         inverse_mask_steps = (1 - m).unbind(1)
         for t in reversed(range(token_reward.size(1))):
             delta = reward_steps[t] + ctx.gamma * next_value - value_steps[t]
             running_t = delta + ctx.gamma * lam * running
-            next_value = value_steps[t] + inverse_mask_steps[t] * next_value
+            next_value = masked_value_steps[t] + inverse_mask_steps[t] * next_value
             running = running_t * mask_steps[t] + inverse_mask_steps[t] * running
             adv[..., t] = running
         advantages.append(adv[0] * mask)
         returns.append((adv[1] + values) * mask)  # value-regression target: returns = A + V(s)
-    # Whitening moves the off-action positions away from 0: mask them again.
+    # Advantages must be whitened (mean/std over action tokens, unless no_whiten),
+    # re-masked so off-action positions stay 0; returns are left un-whitened (they
+    # remain the value-regression target A + V(s)).
     advantages = [a * m for a, m in zip(normalize_advantages(advantages, ctx), ctx.action_masks)]
     return advantages, returns

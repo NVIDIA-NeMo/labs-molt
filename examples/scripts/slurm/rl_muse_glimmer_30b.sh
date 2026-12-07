@@ -76,6 +76,7 @@ HF_CACHE_DIR="${HF_CACHE_DIR:-$REPO_ROOT/.tmp/hf-cache}"
 mkdir -p "$HF_CACHE_DIR"
 export CONTAINER_MOUNTS="${CONTAINER_MOUNTS:-$REPO_ROOT:/molt,/lustre:/lustre,$HF_CACHE_DIR:/root/.cache/huggingface,/dev/shm:/dev/shm}"
 
+# The base recipe keeps vllm_kl enabled and logged.
 # Slurm executes a spool copy of this wrapper, so resolve the shared launcher
 # from the submitted repository rather than from this file's runtime directory.
 exec bash "$REPO_ROOT/examples/scripts/slurm/rl_qwen3_6_35b.sh" "$@"
