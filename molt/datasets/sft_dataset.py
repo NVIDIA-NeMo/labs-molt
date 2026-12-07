@@ -158,7 +158,9 @@ class SFTDataset(Dataset):
                 "or tokenizer (checked image/video *_token_id attributes); "
                 "truncation cannot protect image placeholders."
             )
-        self.pad_token_id = self.text_tokenizer.pad_token_id  # get_tokenizer sets it to eos when a model has none
+        self.pad_token_id = self.text_tokenizer.pad_token_id
+        if self.pad_token_id is None:  # not `or`: a real pad id can be 0
+            self.pad_token_id = self.text_tokenizer.eos_token_id
         if image_key and self.processor is None:
             raise ValueError("--data.image_key needs an AutoProcessor (must expose .image_processor).")
 

@@ -27,6 +27,7 @@ def blending_datasets(
     strategy=None,
     seed=42,
     max_count=int(1e8),
+    stopping_strategy="all_exhausted",
     dataset_split="train",
 ):
     """Blend multiple datasets with optional probability sampling.
@@ -104,7 +105,7 @@ def blending_datasets(
             data_list,
             probabilities=probabilities,
             seed=seed,
-            stopping_strategy="all_exhausted",
+            stopping_strategy=stopping_strategy,
         )
 
     return dataset

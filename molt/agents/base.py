@@ -184,16 +184,19 @@ class Trajectory:
     def absorb_routing(self, request_output):
         """Place this turn's rollout MoE routing onto ``routed_experts`` (R3).
 
-        The rollout engine returns, on the completion, the per-token expert ids for all the
-        tokens it processed (prompt and generation), indexed from absolute position 0.
+        The rollout engine returns the per-token expert ids for the tokens it processed,
+        indexed from absolute position 0: all of them on the completion, or the generated
+        tokens' there and the prompt's on the request, which are then concatenated.
         We lay it down first-writer-wins so each token keeps the routing from the turn
         that first produced it, leaving positions the engine gave no routing for as None
         (a sentinel downstream, so the training forward routes them naturally). No-op when
         capture is off. Call AFTER :meth:`append_action` so the generated positions exist.
         """
-        routed = getattr(request_output.outputs[0], "routed_experts", None)
-        if routed is None:
+        gen = getattr(request_output.outputs[0], "routed_experts", None)
+        if gen is None:
             return
+        prompt = getattr(request_output, "prompt_routed_experts", None)
+        routed = (list(prompt) + list(gen)) if prompt is not None else list(gen)
         if self.routed_experts is None:
             self.routed_experts = [None] * len(self.observation_tokens)
         for i in range(min(len(routed), len(self.routed_experts))):
@@ -390,10 +393,12 @@ class StepEnvRunner(Runner):
                 )
                 generation = request_output.outputs[0]
                 action_tokens = generation.token_ids
-                # /inference/v1/generate is token-only; decode from the ids so Env.step sees the action
-                # text. skip_special_tokens=False keeps answer markers (<answer>, \boxed, tool tags) —
-                # matches observation_text decoding above.
-                action_text = hf_tokenizer.decode(action_tokens, skip_special_tokens=False) if action_tokens else ""
+                # /inference/v1/generate is token-only (generation.text == ""); decode from the ids so
+                # Env.step sees the action text. skip_special_tokens=False keeps answer markers (<answer>,
+                # \boxed, tool tags) — matches observation_text decoding above.
+                action_text = generation.text or (
+                    hf_tokenizer.decode(action_tokens, skip_special_tokens=False) if action_tokens else ""
+                )
                 trajectory.truncated = trajectory.truncated or generation.finish_reason == "length"
 
                 result: Result = await env.step(
@@ -423,7 +428,7 @@ class StepEnvRunner(Runner):
                     action_tokens,
                     action_logprobs,
                     off_policy_len=off_policy_len,
-                    action_top_logprobs=generation.top_logprobs,
+                    action_top_logprobs=getattr(generation, "top_logprobs", None),
                 )
                 trajectory.absorb_routing(request_output)  # fills routing by absolute position (R3)
 

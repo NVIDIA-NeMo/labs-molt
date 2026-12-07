@@ -41,6 +41,8 @@ class SFTTrainer:
         train_dataloader (DataLoader): The dataloader for the training dataset.
         eval_dataloader (DataLoader): The dataloader for the evaluation dataset.
         scheduler (Scheduler): The learning rate scheduler to adjust training rates.
+        max_norm (float, defaults to 1): Maximum gradient norm for clipping to prevent exploding gradients.
+        batch_size (int, defaults to 1): Batch size for training.
         max_epochs (int, defaults to 2): The maximum number of training epochs.
         tokenizer (Tokenizer, optional): The tokenizer for processing input data.
         save_hf_ckpt (bool): Whether to save huggingface-format model weight.
@@ -54,12 +56,16 @@ class SFTTrainer:
         train_dataloader,
         eval_dataloader,
         scheduler,
+        max_norm: float = 1,
+        batch_size: int = 1,
         max_epochs: int = 2,
         tokenizer=None,
         save_hf_ckpt: bool = False,
     ) -> None:
         self.strategy = strategy
         self.epochs = max_epochs
+        self.batch_size = batch_size
+        self.max_norm = max_norm
         self.train_dataloader = train_dataloader
         self.eval_dataloader = eval_dataloader
         self.scheduler = scheduler
@@ -207,7 +213,10 @@ class SFTTrainer:
             logs_dict["aux_loss"] = aux_loss_log.item() if torch.is_tensor(aux_loss_log) else float(aux_loss_log)
         return logs_dict, sft_loss.detach().item()
 
-    def fit(self, args, consumed_samples, num_update_steps_per_epoch):
+    def fit(self, args, consumed_samples=0, num_update_steps_per_epoch=None):
+        # Infer num_update_steps_per_epoch from dataloader if not provided
+        if num_update_steps_per_epoch is None:
+            num_update_steps_per_epoch = len(self.train_dataloader)
         if num_update_steps_per_epoch <= 0:
             raise ValueError(
                 f"num_update_steps_per_epoch must be positive, got {num_update_steps_per_epoch}. "
@@ -280,7 +289,7 @@ class SFTTrainer:
                         loss_sum = 0
                         global_step = step // self.strategy.accumulated_gradient
                         client_states = {"consumed_samples": global_step * args.train.batch_size}
-                        self.save_logs_and_checkpoints(args, global_step, logs_dict, client_states)
+                        self.save_logs_and_checkpoints(args, global_step, step_bar, logs_dict, client_states)
 
                     step += 1
 
@@ -302,7 +311,9 @@ class SFTTrainer:
             self._tensorboard.close()
 
     # logs/checkpoints/evaluation
-    def save_logs_and_checkpoints(self, args, global_step, logs_dict, client_states):
+    def save_logs_and_checkpoints(self, args, global_step, step_bar, logs_dict=None, client_states=None):
+        logs_dict = logs_dict or {}
+        client_states = client_states or {}
         if global_step % args.logger.logging_steps == 0:
             # wandb
             if self._wandb is not None and self.strategy.is_rank_0():

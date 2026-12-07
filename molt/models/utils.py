@@ -202,8 +202,13 @@ def split_moe_aux_loss(output, enabled: bool):
     if not enabled:
         return 0.0, 0.0
 
-    aux_loss = output.get("aux_loss", 0.0)
-    in_backward = bool(output.get("_molt_aux_loss_in_backward", False))
+    if isinstance(output, dict):
+        aux_loss = output.get("aux_loss", 0.0)
+        in_backward = bool(output.get("_molt_aux_loss_in_backward", False))
+    else:
+        aux_loss = getattr(output, "aux_loss", 0.0)
+        in_backward = bool(getattr(output, "_molt_aux_loss_in_backward", False))
+
     if aux_loss is None:
         aux_loss = 0.0
     return (0.0 if in_backward else aux_loss), aux_loss
@@ -229,12 +234,12 @@ def _iter_nemo_moe_gates(model: nn.Module):
             yield module
 
 
-def configure_nemo_moe_aux_loss(model: nn.Module, aux_loss_coef: float) -> None:
+def configure_nemo_moe_aux_loss(model: nn.Module, aux_loss_coef: float) -> bool:
     """Use NeMo's MoE aux-loss autograd path with Molt's CLI coefficient."""
     coef = float(aux_loss_coef or 0.0)
     gates = list(_iter_nemo_moe_gates(model))
     if not gates:
-        return
+        return False
 
     for gate in gates:
         gate.aux_loss_coeff = coef
@@ -249,7 +254,9 @@ def configure_nemo_moe_aux_loss(model: nn.Module, aux_loss_coef: float) -> None:
         if moe_config is not None and hasattr(moe_config, "aux_loss_coeff"):
             moe_config.aux_loss_coeff = coef
 
-    model._molt_aux_loss_in_backward = coef > 0
+    active = coef > 0
+    model._molt_aux_loss_in_backward = active
+    return active
 
 
 def attach_nemo_moe_aux_loss(output, model: nn.Module):
@@ -267,6 +274,11 @@ def attach_nemo_moe_aux_loss(output, model: nn.Module):
     if not aux_losses:
         return output
 
-    output["aux_loss"] = torch.stack(aux_losses).sum()
-    output["_molt_aux_loss_in_backward"] = True
+    aux_loss = torch.stack(aux_losses).sum()
+    if isinstance(output, dict):
+        output["aux_loss"] = aux_loss
+        output["_molt_aux_loss_in_backward"] = True
+    else:
+        output.aux_loss = aux_loss
+        output._molt_aux_loss_in_backward = True
     return output

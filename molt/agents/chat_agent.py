@@ -228,7 +228,7 @@ class ChatAgentRunner(Runner):
         self._server_task: asyncio.Task | None = None
         self._boot_lock = asyncio.Lock()  # serialize first-call server bring-up
 
-    async def _ensure_server(self, llm_engine, hf_tokenizer, max_length):
+    async def _ensure_server(self, llm_engine, hf_tokenizer, max_length, sampling_params):
         """Bring the loopback chat forwarder up once, on the actor's OWN event loop.
         It forwards each turn over HTTP to the router (via the transport's shared aiohttp
         session). Concurrent first calls are serialized; later return at once."""
@@ -245,7 +245,7 @@ class ChatAgentRunner(Runner):
 
             # transport = the shared RouterGenerateClient; the forwarder renders each turn client-side
             # and generates token-in via the transport (/inference/v1/generate) — see _chat_server.
-            state = ChatServerState(llm_engine, hf_tokenizer, _SERVED_MODEL_NAME, max_length)
+            state = ChatServerState(llm_engine, hf_tokenizer, _SERVED_MODEL_NAME, max_length, sampling_params)
             mount_session_capture(app, state)
             port, self._server_task = await serve_on_current_loop(app)
             self._server_root = f"http://127.0.0.1:{port}"
@@ -255,7 +255,7 @@ class ChatAgentRunner(Runner):
     async def execute(
         self, prompt, label, sampling_params, max_length, hf_tokenizer, llm_engine, images=None, tools=None
     ):
-        await self._ensure_server(llm_engine, hf_tokenizer, max_length)
+        await self._ensure_server(llm_engine, hf_tokenizer, max_length, sampling_params)
         session_id = uuid4().hex
         messages = await asyncio.to_thread(_wire_messages, prompt, images)
         # Scalar view of the task for grading/logging (and Trajectory.prompt): the last user

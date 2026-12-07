@@ -81,8 +81,9 @@ def absorb_routing(self, request_output)
 ```text
 Place this turn's rollout MoE routing onto ``routed_experts`` (R3).
 
-The rollout engine returns, on the completion, the per-token expert ids for all the
-tokens it processed (prompt and generation), indexed from absolute position 0.
+The rollout engine returns the per-token expert ids for the tokens it processed,
+indexed from absolute position 0: all of them on the completion, or the generated
+tokens' there and the prompt's on the request, which are then concatenated.
 We lay it down first-writer-wins so each token keeps the routing from the turn
 that first produced it, leaving positions the engine gave no routing for as None
 (a sentinel downstream, so the training forward routes them naturally). No-op when

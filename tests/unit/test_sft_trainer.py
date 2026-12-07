@@ -313,7 +313,7 @@ def test_fit_logs_the_window_token_mean_not_a_microbatch_fraction():
     trainer.train_dataloader = _Loader([(ones, ones, torch.ones(batch_size, seqlen), {})] * accum)
     trainer.epochs = 1
     logged = []
-    trainer.save_logs_and_checkpoints = lambda a, gs, logs, states: logged.append(dict(logs))
+    trainer.save_logs_and_checkpoints = lambda a, gs, bar, logs=None, states=None: logged.append(dict(logs))
 
     trainer.fit(
         SimpleNamespace(

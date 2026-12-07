@@ -28,7 +28,9 @@ logger = init_logger(__name__)
 
 
 def tensor_field(role: str, **kwargs):
-    return field(metadata={"tensor_role": role}, **kwargs)
+    metadata = dict(kwargs.pop("metadata", {}))
+    metadata["tensor_role"] = role
+    return field(metadata=metadata, **kwargs)
 
 
 def to(tensor: Union[torch.Tensor, list[torch.Tensor]], device):

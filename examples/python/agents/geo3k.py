@@ -160,6 +160,12 @@ class GeoEnv(Env):
         self.assistant_history: list[str] = []
         self.tool_call_count = 0
 
+    async def reset(self, state):
+        self.turn = 0
+        self.assistant_history = []
+        self.tool_call_count = 0
+        return {"observation": state["observation"]}
+
     def _final_reward(self, label) -> tuple[torch.Tensor, str]:
         joined = "\n".join(self.assistant_history)
         score, parsed = _grade_answer(joined, label)

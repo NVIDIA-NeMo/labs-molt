@@ -203,7 +203,9 @@ class _Session:
     # default cache_aware pins by token prefix) — see ``RouterGenerateClient.generate``.
     session_id: str | None = None
     # This rollout's SamplingParams (train or eval temperature / top_p / max_tokens). Every turn
-    # samples at these; a request may only change max_tokens (see _build_sampling_params).
+    # samples at these; a request may only change max_tokens (see _build_sampling_params). Without
+    # them a session falls back to ChatServerState.default_sampling, the first rollout's: an eval
+    # rollout would then sample at the training temperature.
     sampling_params: Any = None
     last_action_text: str = ""  # the last reply as generated (end-of-turn token included), for the TITO boundary
     # This episode's segments (usually one; the module docstring says when a new one starts).
@@ -218,11 +220,12 @@ class ChatServerState:
     live session accumulators. ``transport`` is the shared ``RouterGenerateClient``
     (``.generate(token_ids, sp, mm)`` + the shared ``.http`` session, base-URL'd to the router)."""
 
-    def __init__(self, transport, processor, model_name: str, max_length: int):
+    def __init__(self, transport, processor, model_name: str, max_length: int, default_sampling=None):
         self.transport = transport  # RouterGenerateClient: .generate(token_ids, sp, mm) over /inference/v1/generate
         self.processor = processor
         self.model_name = model_name
         self.max_length = max_length
+        self.default_sampling = default_sampling
         # Render history as the policy generated it. Nemotron 3 templates default truncate_history_thinking=True,
         # which rewrites earlier assistant turns to "<think></think>" + action: the policy never sees its own
         # reasoning and every turn starts a new segment (see _run_turn). A template with that knob gets it off.
@@ -238,7 +241,7 @@ class ChatServerState:
         self.expand_image_placeholder = should_expand_image_placeholder(processor)
         self.sessions: dict[str, _Session] = {}
 
-    def open(self, session_id: str, prompt, label, images, sampling_params):
+    def open(self, session_id: str, prompt, label, images, sampling_params=None):
         self.sessions[session_id] = _Session(
             prompt=prompt,
             label=label,
@@ -280,7 +283,7 @@ async def _run_turn(state: ChatServerState, session: _Session, body: dict, gone=
     messages = body.get("messages") or []
     if not messages:
         raise HTTPException(status_code=400, detail="No messages provided")
-    sp = _build_sampling_params(session.sampling_params, body)
+    sp = _build_sampling_params(session.sampling_params or state.default_sampling, body)
     kwargs = {**state.chat_template_kwargs, **({"tools": body["tools"]} if body.get("tools") else {})}
     loop = asyncio.get_running_loop()
 
@@ -397,8 +400,12 @@ async def _run_turn(state: ChatServerState, session: _Session, body: dict, gone=
         end = len(action_ids)
         while end and action_ids[end - 1] in special_ids:
             end -= 1
-        raw_action_text = state.processor.decode(action_ids, skip_special_tokens=False) if action_ids else ""
-        action_text = state.processor.decode(action_ids[:end], skip_special_tokens=False) if end else ""
+        raw_action_text = generation.text or (
+            state.processor.decode(action_ids, skip_special_tokens=False) if action_ids else ""
+        )
+        action_text = generation.text or (
+            state.processor.decode(action_ids[:end], skip_special_tokens=False) if end else ""
+        )
         finish_reason = generation.finish_reason or "stop"
         # a non-empty completion MUST carry aligned per-token logprobs — fails fast otherwise (IS correction).
         action_logprobs = _extract_generation_logprobs(action_ids, generation.logprobs) if action_ids else []
@@ -421,7 +428,7 @@ async def _run_turn(state: ChatServerState, session: _Session, body: dict, gone=
         action_ids,
         action_logprobs,
         off_policy_len=off_policy_len,
-        action_top_logprobs=generation.top_logprobs,
+        action_top_logprobs=getattr(generation, "top_logprobs", None),
     )
     # R3: absorb this turn's prefill+gen routing by absolute position (first-writer-wins). The full
     # prefill covers the prior action's trailing token too, so the turn-boundary backfills naturally.
@@ -466,8 +473,10 @@ class _AutoPortServer(uvicorn.Server):
     async def startup(self, sockets=None) -> None:
         try:
             await super().startup(sockets=sockets)
-            if self.servers:
+            if self.servers and self.config.port == 0:
                 self.actual_port = self.servers[0].sockets[0].getsockname()[1]
+            else:
+                self.actual_port = self.config.port
         finally:
             self._ready.set()
 
@@ -476,9 +485,9 @@ class _AutoPortServer(uvicorn.Server):
         return self.actual_port
 
 
-async def serve_on_current_loop(app) -> tuple[int, asyncio.Task]:
-    """Start uvicorn on loopback as a task on the CURRENT event loop. Returns ``(port, task)``."""
-    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
+async def serve_on_current_loop(app, host: str = "127.0.0.1") -> tuple[int, asyncio.Task]:
+    """Start uvicorn as a task on the CURRENT event loop. Returns ``(port, task)``."""
+    config = uvicorn.Config(app, host=host, port=0, log_level="warning")
     server = _AutoPortServer(config)
     task = asyncio.create_task(server.serve())
     port = await server.get_port()

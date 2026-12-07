@@ -294,6 +294,7 @@ if __name__ == "__main__":
         add_fsdp_args,
         add_logger_args,
         add_optimizer_args,
+        resolve_ckpt_retention,
     )
 
     # ====================== Shared blocks (same surface as train_sft) ======================
@@ -1076,8 +1077,7 @@ if __name__ == "__main__":
     from molt.utils.config import hierarchize
 
     args = hierarchize(args)
-    if args.ckpt.dcp_max_num is None:  # unset: the DCP checkpoints follow --ckpt.max_num
-        args.ckpt.dcp_max_num = args.ckpt.max_num
+    resolve_ckpt_retention(args.ckpt)
 
     # ============================ Validate / derive arguments ============================
     # NOTE: ordering matters where a branch derives state a later check reads: colocate_all_models

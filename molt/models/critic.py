@@ -133,6 +133,7 @@ class Critic(BaseModel):
         sequences: torch.LongTensor,
         action_mask: Optional[torch.Tensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.Tensor] = None,
         cp_context_stack=None,
         **mm_inputs,
     ) -> _AttrDict:
@@ -143,7 +144,7 @@ class Critic(BaseModel):
                              only when ``action_mask`` is given.
         """
         output, _rolled, cp_forward, indices, batch, seqlen = self._forward_backbone(
-            sequences, attention_mask, cp_context_stack, mm_inputs
+            sequences, attention_mask, position_ids, cp_context_stack, mm_inputs
         )
         # Head is one-wide, so the model's "logits" are per-token values [B, S, 1].
         values = unshard_dtensor(output["logits"]).squeeze(-1).float()

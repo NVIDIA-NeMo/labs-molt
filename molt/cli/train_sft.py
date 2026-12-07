@@ -139,6 +139,8 @@ def train(args):
         train_dataloader=train_dataloader,
         eval_dataloader=eval_dataloader,
         scheduler=scheduler,
+        max_norm=args.max_norm,
+        batch_size=args.train.batch_size,
         max_epochs=args.train.max_epochs,
         tokenizer=tokenizer,
         save_hf_ckpt=args.ckpt.save_hf,
@@ -156,6 +158,7 @@ if __name__ == "__main__":
         add_fsdp_args,
         add_logger_args,
         add_optimizer_args,
+        resolve_ckpt_retention,
     )
 
     # ====================== Shared blocks (same surface as train_rl_ray) ======================
@@ -267,8 +270,7 @@ if __name__ == "__main__":
     from molt.utils.config import hierarchize
 
     args = hierarchize(args)
-    if args.ckpt.dcp_max_num is None:  # unset: the DCP checkpoints follow --ckpt.max_num
-        args.ckpt.dcp_max_num = args.ckpt.max_num
+    resolve_ckpt_retention(args.ckpt)
 
     # ============================ Validate arguments ============================
     # --- Required inputs ---

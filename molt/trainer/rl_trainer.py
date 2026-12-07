@@ -37,6 +37,7 @@ from molt.trainer.rollout.experience_maker import RemoteExperienceMaker, rollout
 from molt.trainer.rollout.samples_generator import SamplesGenerator
 from molt.trainer.vllm.vllm_engine import batch_vllm_engine_call
 from molt.trainer.workers.actor_group import RayActorGroup
+from molt.utils.distributed_sampler import DistributedSampler
 from molt.utils.logging_utils import TensorboardLogger, WandbLogger, init_logger
 from molt.utils.utils import get_tokenizer
 
@@ -314,6 +315,9 @@ class BaseRLTrainer:
         if self.args.algo.kl.target and "kl_coef" in checkpoint_states:
             self.kl_ctl.value = checkpoint_states["kl_coef"]
 
+    def fit(self, global_step: int = 0) -> None:
+        raise NotImplementedError("fit method is not implemented")
+
     def train_step(self, rollout_samples, global_step: int) -> Tuple[Dict, int]:
         # One RL step: balance, make experience, compute advantages, push, optimize. The samples are
         # lazy (see Experience.heavy_ref): the controller works on their light fields.
@@ -461,7 +465,7 @@ class BaseRLTrainer:
         # caches around the broadcast, so a request that straddled the update re-prefills
         # under the new weights.
 
-    def save_best_checkpoint(self, eval_metrics, global_step, client_states):
+    def save_best_checkpoint(self, eval_metrics, global_step, client_states=None):
         """Save checkpoint if eval metric is the best so far.
 
         When best_metric_key is 'none' or no eval_*_pass1 metric is present,
@@ -491,14 +495,18 @@ class BaseRLTrainer:
                 f"(previous best: {prev_best if prev_best > float('-inf') else 'N/A'})"
             )
 
+            client_states = client_states or {}
             client_states["best_eval_metric_key"] = metric_key
             client_states["best_eval_metric_value"] = current_value
+            client_states["checkpoint_metric_key"] = metric_key
 
             tag = f"best_global_step{global_step}"
             self._save_checkpoint(tag, client_states, current_value, metric_key)
             logger.info(f"Saved best checkpoint: {tag} ({metric_key}={current_value:.4f})")
 
-    def save_logs_and_checkpoints(self, global_step: int, logs_dict, client_states) -> None:
+    def save_logs_and_checkpoints(self, global_step: int, logs_dict=None, client_states=None) -> None:
+        logs_dict = logs_dict or {}
+        client_states = client_states or {}
         if global_step % self.args.logger.logging_steps == 0:
             if self.wandb_logger:
                 self.wandb_logger.log_train(global_step, logs_dict)
@@ -546,7 +554,12 @@ class BaseRLTrainer:
                 {k: v for k, v in checkpoint_states.items() if not isinstance(v, (dict, list))},
             )
             return checkpoint_states
-        return {}
+        return {
+            "episode": 0,
+            "global_step": 0,
+            "total_consumed_prompts": 0,
+            "data_loader_state_dict": {},
+        }
 
 
 @ray.remote(num_cpus=0)
@@ -630,6 +643,10 @@ class GenerateSamplesActor:
         fresh_start = total_consumed_prompts == 0
         eval_synced = fresh_start
         for ep in range(episode, self.args.train.num_episodes):
+            # A DistributedSampler replays the same order every epoch unless it is told the epoch. The
+            # prompt loader of this actor has none (it shuffles by itself): this serves a loader that does.
+            if isinstance(self.prompts_dataloader.sampler, DistributedSampler):
+                self.prompts_dataloader.sampler.set_epoch(ep)
             dataset_length = len(self.prompts_dataloader)
             pbar = tqdm(
                 range(dataset_length),

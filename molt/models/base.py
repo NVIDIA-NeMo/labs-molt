@@ -44,6 +44,8 @@ from .utils import (
 
 def _detect_moe_arch(pretrain_or_model) -> bool:
     """Lightweight MoE detection from HF config (no model load)."""
+    if not isinstance(pretrain_or_model, str):
+        return False
     try:
         from transformers import AutoConfig
 
@@ -61,9 +63,12 @@ def _detect_moe_arch(pretrain_or_model) -> bool:
 
 
 def _has_hf_flash_attn_2() -> bool:
-    from transformers.utils import is_flash_attn_2_available
+    try:
+        from transformers.utils import is_flash_attn_2_available
 
-    return bool(is_flash_attn_2_available())
+        return bool(is_flash_attn_2_available())
+    except Exception:
+        return find_spec("flash_attn") is not None
 
 
 # "tilelang" drives AutoModel's DSA (DeepSeek-style sparse attention) TileLang
@@ -98,7 +103,7 @@ def _resolve_custom_backend_attn(attn_implementation: str, packing_samples: bool
     return "sdpa"
 
 
-def _will_use_hf_model(pretrain_or_model) -> bool:
+def _will_use_hf_model(pretrain_or_model, default: bool = True) -> bool:
     """True if this model would load through the plain HF transformers path.
 
     The AutoModel (NVIDIA-NeMo/Automodel) backend is the preferred path (native
@@ -106,6 +111,8 @@ def _will_use_hf_model(pretrain_or_model) -> bool:
     models with no registered native class; ``BaseModel.__init__`` rejects EP on it
     and allows packing only with flash_attention_2.
     """
+    if not isinstance(pretrain_or_model, str):
+        return False
     try:
         from nemo_automodel._transformers.model_init import get_is_hf_model
         from transformers import AutoConfig
@@ -113,7 +120,7 @@ def _will_use_hf_model(pretrain_or_model) -> bool:
         cfg = AutoConfig.from_pretrained(pretrain_or_model, trust_remote_code=True)
         return get_is_hf_model(cfg, force_hf=False)
     except Exception:
-        return True
+        return default
 
 
 def _class_source_supports_thd_packing(model_cls) -> bool:
@@ -201,6 +208,8 @@ def _mtp_off_kwargs(pretrain_or_model) -> dict:
     ``text_config={...}`` patches just that field (same mechanism as the recipe yaml's
     ``text_config.mtp_num_hidden_layers: 0``). Returns ``{}`` when MTP is absent or the
     path can't be introspected."""
+    if not isinstance(pretrain_or_model, str):
+        return {}
     try:
         from transformers import AutoConfig
 
@@ -251,8 +260,12 @@ class BaseModel(nn.Module):
         lora_dim: int = 0,
         lora_alpha: int = 32,
         lora_target_modules: list[str] | None = None,
+        **kwargs,
     ) -> None:
         super().__init__()
+        if kwargs:
+            unexpected = ", ".join(sorted(kwargs))
+            raise TypeError(f"Unexpected {type(self).__name__} keyword argument(s): {unexpected}")
         self.temperature = temperature
         self.packing_samples = packing_samples
         self.device_mesh = device_mesh
@@ -615,9 +628,11 @@ class BaseModel(nn.Module):
     def _forward_backbone(
         self,
         sequences: torch.LongTensor,
-        attention_mask: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
+        position_ids: Optional[torch.Tensor],
         cp_context_stack,
         mm_inputs: dict,
+        output_hidden_states: bool = False,
         routed_experts: Optional[torch.Tensor] = None,
     ):
         """Input prep (packing / VLM token-type ids / CP sharding) + model call.
@@ -627,6 +642,9 @@ class BaseModel(nn.Module):
         for custom MoE, ``aux_loss``); the rest is the state ``_restore_full_sequence``
         needs to map a per-token tensor back onto the dense ``[B, seqlen]`` axis.
         ``Actor`` turns this into log-probs; ``Critic`` into per-token values.
+
+        ``position_ids`` is normally recomputed internally; it stays an input for
+        callers that precompute it (packed sequences / VLM mRoPE).
         """
         batch, seqlen = sequences.size()
         attn_kwargs: dict = {}
@@ -658,11 +676,13 @@ class BaseModel(nn.Module):
             # derives from it — labels, VLM token-type ids, positions and the R3 ids must
             # describe the same rows — with the pad id the sharder masks by; the restore trims
             # the tail back off. round_robin needs none of this: its sharder pads the stream itself.
-            if self.packing_samples and self.cp_size > 1:
+            if self.packing_samples and self.cp_size > 1 and attention_mask is not None:
                 pad = -seqlen % (2 * self.cp_size)
                 if pad:
                     sequences = F.pad(sequences, (0, pad), value=pad_id)
                     attention_mask = F.pad(attention_mask, (0, pad))
+                    if position_ids is not None:  # None for VLMs: the CP hook builds mRoPE
+                        position_ids = F.pad(position_ids, (0, pad))
                     if routed_experts is not None:
                         # -1 = "no captured routing", so RouterReplay keeps the live choice
                         routed_experts = F.pad(routed_experts, (0, pad), value=-1)
@@ -672,7 +692,6 @@ class BaseModel(nn.Module):
             forward_attention_mask = attention_mask
 
             if self.is_vlm:
-                position_ids = None  # the model (or its CP hook) builds the mRoPE positions
                 if mm_inputs:
                     image_token_id = self._image_token_id
                     video_token_id = self._video_token_id
@@ -700,11 +719,14 @@ class BaseModel(nn.Module):
                             self._warned_no_image_tokens = True
                     key = "mm_token_type_ids" if "image_grid_thw" in mm_inputs else "token_type_ids"
                     mm_inputs[key] = token_type_ids
-            else:
-                position_ids = attention_mask.long().cumsum(-1) - 1
-                position_ids.masked_fill_(attention_mask == 0, 1)
+            elif position_ids is None:
+                if attention_mask is None:
+                    position_ids = torch.arange(seqlen, device=sequences.device).unsqueeze(0).expand(batch, -1)
+                else:
+                    position_ids = attention_mask.long().cumsum(-1) - 1
+                    position_ids.masked_fill_(attention_mask == 0, 1)
 
-            if self.cp_size > 1:
+            if self.cp_size > 1 and attention_mask is not None:
                 # VLM + CP is model-owned: the model's `prepare_model_inputs_for_cp` hook
                 # embeds + scatters vision and round-robin-shards the primary inside its own
                 # forward; the sharder shards only the aux streams (labels/position_ids).
@@ -815,14 +837,17 @@ class BaseModel(nn.Module):
             # declare `pixel_values` first positional, so a bare positional would
             # collide with it. Under CP the model embeds/scatters/shards input_ids
             # in its own forward (no caller-side pre-embed).
+            forward_kwargs = dict(
+                attention_mask=forward_attention_mask,
+                position_ids=position_ids,
+                input_ids=sequences,
+                **attn_kwargs,
+                **mm_inputs,
+            )
+            if output_hidden_states:
+                forward_kwargs["output_hidden_states"] = True
             with replay_ctx:
-                output = self.model(
-                    attention_mask=forward_attention_mask,
-                    position_ids=position_ids,
-                    input_ids=sequences,
-                    **attn_kwargs,
-                    **mm_inputs,
-                )
+                output = self.model(**forward_kwargs)
         # AutoModel's custom MoE/LLM models (e.g. Qwen3MoeForCausalLM) return a
         # raw logits Tensor; HF returns a ModelOutput with `.logits`. Normalize.
         output = _normalize_output(output)

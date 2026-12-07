@@ -132,6 +132,15 @@ def add_ckpt_args(parser, default_ckpt_path: str) -> None:
     )
 
 
+def resolve_ckpt_retention(ckpt) -> None:
+    """Fill the per-kind checkpoint counts from --ckpt.max_num when left unset.
+
+    Call once after ``hierarchize`` so callers can read ``ckpt.dcp_max_num`` directly.
+    """
+    if ckpt.dcp_max_num is None:
+        ckpt.dcp_max_num = ckpt.max_num
+
+
 def add_optimizer_args(parser, prefix: str = "", default_adam_lr: float = 5e-6) -> None:
     """Optimizer + LR-scheduler + grad-clip block.
 

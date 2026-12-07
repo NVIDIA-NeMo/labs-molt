@@ -144,21 +144,20 @@ class _DriftyEngine:
         self.prompts.append(list(prompt_token_ids))
         aids, lps, finish, tag = self.actions.pop(0)
         logprobs = [{t: SimpleNamespace(logprob=lp)} for t, lp in zip(aids, lps)]
-        # tag!=None: routing per turn, one array for prompt + generation. It stops before the LAST
-        # action token (a trailing sampled token has no routing at gen time), so the next turn's
-        # prefill backfills that boundary position first-writer-wins.
-        routed = None
-        if tag is not None:
-            routed = np.asarray([[[tag]]] * (len(prompt_token_ids) + len(aids) - 1), dtype=np.int16)
+        # tag!=None: routing per turn. gen omits the LAST action token (a trailing sampled token has
+        # no routing at gen time); the prefill (prompt routing) covers the whole prefix, so the next
+        # turn backfills that boundary position first-writer-wins.
+        gen_re = np.asarray([[[tag]]] * (len(aids) - 1), dtype=np.int16) if tag is not None else None
+        prompt_re = np.asarray([[[tag]]] * len(prompt_token_ids), dtype=np.int16) if tag is not None else None
         gen = SimpleNamespace(
             token_ids=list(aids),
             text="",
             finish_reason=finish,
             logprobs=logprobs,
             top_logprobs=None,
-            routed_experts=routed,
+            routed_experts=gen_re,
         )
-        return SimpleNamespace(outputs=[gen], prompt_routed_experts=None), 0
+        return SimpleNamespace(outputs=[gen], prompt_routed_experts=prompt_re), 0
 
 
 def _dact(action_ids, logprobs, *, finish="stop", tag=None):
