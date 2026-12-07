@@ -91,6 +91,9 @@ the variance.
 Start from `0.05`, which works well in most settings. `examples/scripts/quick_start/rl_flash_reinforce_r1d_1p5b.sh`
 runs it on one node with the tighter `5e-3` that the FlashREINFORCE paper uses for that model.
 
+With several rollouts per prompt, keep the loss and take the group mean as the baseline: replace
+the estimator with `dr_grpo`, as `examples/scripts/slurm/rl_qwen4_35b.sh` does.
+
 ## REINFORCE Zero
 
 [REINFORCE Zero](https://github.com/hijkzzz/REINFORCE-Zero) is the asynchronous recipe built on

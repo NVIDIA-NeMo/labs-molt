@@ -49,13 +49,11 @@ export MAX_AGENT_TURNS="${MAX_AGENT_TURNS:-1}"
 # all-reduce ("custom_all_reduce.cuh: invalid argument"), hence --vllm.disable_custom_all_reduce below.
 export VLLM_ENFORCE_EAGER="${VLLM_ENFORCE_EAGER:-0}"
 
-# FlashREINFORCE: one rollout per prompt with the reward minus the batch mean as its advantage, the
-# exact importance ratio on every token, and a response dropped when its rollout / trainer mismatch
-# (the mean binary KL) exceeds the gate.
-export ESTIMATOR="${ESTIMATOR:-flash_reinforce}"
-export N_SAMPLES_PER_PROMPT="${N_SAMPLES_PER_PROMPT:-1}"
-export ROLLOUT_BATCH_SIZE="${ROLLOUT_BATCH_SIZE:-32}"
-export TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-32}"
+# The FlashREINFORCE loss on group-mean sampling. The batch is the launcher's: 8 prompts with 8
+# rollouts each, and a rollout's advantage is its reward minus the mean of its prompt's group, not
+# whitened (dr_grpo). The loss puts the exact importance ratio on every token and drops a response
+# whose rollout / trainer mismatch (the mean binary KL) exceeds the gate.
+export ESTIMATOR="${ESTIMATOR:-dr_grpo}"
 
 export SAVE_ROOT="${SAVE_ROOT:-$REPO_ROOT/outputs/async-visual-rl-qwen4/run}"
 export WANDB_PROJECT="${WANDB_PROJECT:-molt_visual_rl_qwen4}"
