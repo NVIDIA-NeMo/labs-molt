@@ -15,6 +15,7 @@
 
 import math
 import sys
+from collections import defaultdict
 from contextlib import ExitStack
 from types import SimpleNamespace
 
@@ -275,6 +276,35 @@ def test_optimizer_step_skips_the_update_when_the_gradient_norm_is_not_finite(ca
         torch.testing.assert_close(model.weight, before)  # no NaN written into the weights
         assert scheduler.last_epoch == 1 and model.weight.grad is None  # the schedule still advances
     assert capsys.readouterr().out.count("[actor] gradient norm is nan") == 2
+
+
+def test_optimizer_step_synchronizes_tp_replica_gradients_once_per_update_before_the_clip(monkeypatch):
+    """AutoModel leaves the gradients of TP-replicated parameters to the training loop (Qwen3's q_norm
+    and k_norm hold one partial gradient per TP rank): one sync per optimizer update, after the
+    accumulation window and before the norm and the clip, as in AutoModel's train_ft."""
+    import nemo_automodel.components.distributed.tp_replicas as tp_replicas
+    import nemo_automodel.components.training.utils as training_utils
+
+    calls = []
+    monkeypatch.setattr(
+        tp_replicas, "synchronize_tp_replica_gradients", lambda parts, mesh: calls.append(("sync", parts, mesh))
+    )
+    monkeypatch.setattr(
+        training_utils, "scale_grads_and_clip_grad_norm", lambda *args, **kwargs: calls.append(("clip",)) or 0.5
+    )
+    model = torch.nn.Linear(2, 1, bias=False)
+    optimizer = torch.optim.SGD(model.parameters(), lr=1.0)
+    strat = _bare_strategy(cp_size=1, accumulated_gradient=2)
+    strat.max_norm, strat._max_norm_by_optimizer = 1.0, {}
+    strat.device_mesh, strat._optimizer_offloader = "mesh", None
+    strat.time_steps = defaultdict(int)
+
+    for _ in range(4):  # two accumulation windows of two microbatches each
+        model.weight.grad = torch.ones(1, 2)
+        strat.optimizer_step(optimizer, model, None, name="actor")
+
+    assert [call[0] for call in calls] == ["sync", "clip", "sync", "clip"]
+    assert calls[0][1:] == ([model], "mesh")
 
 
 def test_fit_logs_the_window_token_mean_not_a_microbatch_fraction():

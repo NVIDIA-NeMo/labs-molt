@@ -457,6 +457,13 @@ class FsdpStrategy:
                 return
 
         model = self._unwrap_model(model)
+        # AutoModel leaves the gradients of TP-replicated parameters to the training loop, as its own
+        # train_ft does: one sync per update, after accumulation and before the norm and the clip.
+        # Qwen3's q_norm / k_norm act on head-sharded Q / K, so each TP rank holds a partial gradient
+        # and they are summed; the other replicas are averaged. A no-op without tensor parallelism.
+        from nemo_automodel.components.distributed.tp_replicas import synchronize_tp_replica_gradients
+
+        synchronize_tp_replica_gradients([model], self.device_mesh)
         params = [p for p in model.parameters() if p.grad is not None]
         self._last_grad_norm = 0.0
         # Clip/scale only when there are grads; the optimizer tail runs either way.
