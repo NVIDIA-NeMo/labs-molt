@@ -47,7 +47,7 @@ pip install -e ".[vllm]" --extra-index-url https://wheels.vllm.ai/8a2b2f0de14ca4
 - The `molt-rl` package on PyPI is not a supported install path, because it cannot carry the
   git-pinned AutoModel.
 
-## Optional backend: AutoModel-Slim
+## Optional backend: AutoModel-Slim (deprecated)
 
 The default trainer is upstream NeMo AutoModel, pinned in `setup.py`. Everything above installs it.
 

@@ -131,7 +131,7 @@ automatically.
 The `molt-rl` package on PyPI cannot carry the git-pinned AutoModel, so it lags the pin and is not a
 supported install path. Use the container or the local install.
 
-### 🪶 Optional backend: AutoModel-Slim
+### 🪶 Optional backend: AutoModel-Slim (deprecated)
 
 The default is upstream NeMo AutoModel, pinned in `setup.py`.
 [`automodel-slim`](https://github.com/NVIDIA-NeMo/labs-molt/tree/automodel-slim) is Molt's own trimmed copy

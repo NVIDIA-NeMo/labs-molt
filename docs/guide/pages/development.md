@@ -41,7 +41,8 @@ External contributions are welcome. See
 `git commit -s`, per the [Developer Certificate of Origin](https://developercertificate.org/).
 
 Model and parallel-stack changes to AutoModel-Slim go to the `automodel-slim` branch as PRs, with
-the same `cicd` label check as this repository.
+the same `cicd` label check as this repository. AutoModel-Slim is deprecated for now (see
+[Installation](installation.md)).
 
 ## Cite
 
