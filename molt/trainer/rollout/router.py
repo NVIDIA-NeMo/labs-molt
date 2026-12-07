@@ -17,7 +17,7 @@
 
 The router load-balances the engines' OpenAI API (default cache_aware: each request follows its token
 prefix to the engine already serving that rollout while load is even, else the shortest queue); weight
-sync bypasses it (NCCL to the engines). Everything the runners generate goes over HTTP through the router via
+sync bypasses it. Everything the runners generate goes over HTTP through the router via
 one client, ``RouterGenerateClient.generate(token_ids, sp, mm) -> (RequestOutput, off_policy_len)``:
 token-in / token-out over vLLM's ``/inference/v1/generate`` (VLM images are rendered server-side
 first, over ``/v1/chat/completions/render``, for their mm features). Both the StepEnvRunner and the
@@ -25,7 +25,7 @@ chat server (``_chat_server``) share it. These custom routes survive the router 
 OpenAI ``/v1/*`` routes whose token_ids the router schema-strips.
 
 ``AgentRunnerActor`` is the rollout driver process running those runners against the router; the
-trainer round-robins prompts across a list of them (``--rollout.num_runners``).
+trainer round-robins rollouts across a list of them (``--rollout.num_runners``).
 """
 
 import asyncio
@@ -41,6 +41,8 @@ import aiohttp
 import numpy as np
 import ray
 
+_POST_ATTEMPTS = 20  # tries of one request to the router before its rollout is dropped
+
 
 @ray.remote(num_cpus=1)
 class VllmRouterActor:
@@ -50,12 +52,13 @@ class VllmRouterActor:
     this actor: the daemon thread never gives the GIL back, the actor's MainThread can't finish
     ``Thread.start()``, ``__init__`` never returns, and the actor hangs forever in PENDING_CREATION.
     So it gets its own process (own GIL, blocks freely); the actor just supervises it and reports the
-    URL. Weight sync bypasses the router (NCCL straight to the engines).
+    URL.
 
     Both listen ports are taken from the kernel rather than left at the router's defaults (30000 /
     29000): a router leaked by a killed job keeps those bound, and every later job landing on that
     node then dies at startup — the metrics listener panics first, which kills the whole subprocess.
-    Callers discover the address through ``url()``, so nothing depends on a fixed number."""
+    Callers discover the address through ``ready()`` or ``url()``, so nothing depends on a fixed
+    number (``port`` pins the router's own port for a caller that wants one)."""
 
     @staticmethod
     def _free_port(host: str) -> int:
@@ -86,7 +89,7 @@ class VllmRouterActor:
                 policy,
                 # cache_aware keeps its prefix placement until (max - min) > abs AND max > rel * min.
                 # The router's 64 / 1.5 are sized for a serving fleet: one rollout batch puts only
-                # `rollout.generate_batch_size` requests in flight across the engines, so a gap above 64
+                # `--rollout.vllm_generate_batch_size` requests in flight across the engines, so a gap above 64
                 # is unreachable and one slow engine kept filling until its KV cache thrashed. vime
                 # runs the same workload at 10 / 1.2 (vime/backends/vllm_utils/arguments.py).
                 "--balance-abs-threshold",
@@ -129,8 +132,9 @@ def _decode_routed_experts(blob):
 
 def _inference_sampling_params(sp) -> dict:
     """The ``sampling_params`` object for vLLM's ``/inference/v1/generate`` (vime's shape). Every
-    sampling knob is sent explicitly, defaults included, because the server fills an omitted one
-    from the checkpoint's generation_config; only min_tokens, seed and the stop lists are sent when set."""
+    sampling knob is sent explicitly, defaults included: the server fills an omitted one from the
+    checkpoint's generation_config (Qwen ships top_k=20), which changes the sampling and renormalizes
+    the returned log-probs. Only min_tokens, seed and the stop lists are sent when set."""
     fields = {
         "max_tokens": sp.max_tokens,
         "logprobs": getattr(sp, "logprobs", None) or 1,
@@ -138,18 +142,12 @@ def _inference_sampling_params(sp) -> dict:
         "top_p": sp.top_p,
         "skip_special_tokens": getattr(sp, "skip_special_tokens", True),
     }
-    # ALWAYS send top_k: when omitted the server silently falls back to the model's
-    # generation_config (Qwen ships top_k=20), diverging sampling from the training
-    # config AND renormalizing returned logprobs over the truncated support.
     tk = getattr(sp, "top_k", -1)
     fields["top_k"] = tk if tk not in (0, None) else -1
     if getattr(sp, "min_tokens", 0):
         fields["min_tokens"] = sp.min_tokens
     if getattr(sp, "seed", None) is not None:
         fields["seed"] = sp.seed
-    # Penalties and min_p are ALSO sent unconditionally: any field omitted from the
-    # request is silently filled from the checkpoint's generation_config, decoupling
-    # rollout sampling from the training configuration.
     for name, default in (
         ("repetition_penalty", 1.0),
         ("frequency_penalty", 0.0),
@@ -215,17 +213,14 @@ def _align_features_to_canonical(features: dict, canonical: list, image_token_id
 
 
 class RouterGenerateClient:
-    """The unified rollout transport over the router.
+    """The rollout transport over the router that the module docstring describes.
 
-    ``generate(token_ids, sp, mm) -> (RequestOutput, off_policy_len)`` is the token-in / token-out
-    path for BOTH the StepEnvRunner and the chat server, over vLLM's ``/inference/v1/generate`` (vime's
-    transport). It carries token_ids + vLLM-shaped logprobs + R3 routed_experts (base64 npy, unified
-    prompt+gen array). VLM: it first ``/v1/chat/completions/render``s the image(s) SERVER-SIDE to get
-    vLLM's mm ``features`` (pixel tensors), realigns those placeholders onto our canonical HF prompt
-    ids, and sends them with the generate — the image is embedded by STOCK server-side mm processing
-    (no vLLM source patch). Both routes are custom, so the vllm-router forwards them VERBATIM (unlike
-    the OpenAI ``/v1/*`` routes, whose token_ids the router schema-strips). It also carries the shared
-    aiohttp session (``.http``)."""
+    ``generate(token_ids, sp, mm) -> (RequestOutput, off_policy_len)`` carries token_ids + vLLM-shaped
+    logprobs + R3 routed_experts (base64 npy, unified prompt+gen array). VLM: it first has the server
+    render the image(s) into vLLM's mm ``features`` (pixel tensors), realigns those placeholders onto
+    our canonical HF prompt ids, and sends them with the generate — the image is embedded by STOCK
+    server-side mm processing (no vLLM source patch). It also carries the shared aiohttp session
+    (``.http``)."""
 
     def __init__(self, http_client, *, model_name="policy", image_token_id=None):
         self.http = http_client
@@ -251,21 +246,21 @@ class RouterGenerateClient:
     async def _post(self, path, payload, session_id):
         """POST to a router route (``model`` + the routing-affinity header injected), return parsed JSON.
 
-        Tries a transient failure 20 times, a second apart — a 5xx or a refused/dropped connection while
-        the router or an engine is still warming up (its port binds before its workers pass health
+        Tries a transient failure ``_POST_ATTEMPTS`` times, a second apart — a 5xx or a refused/dropped
+        connection while the router or an engine is still warming up (its port binds before its workers pass health
         checks) or is briefly overloaded — so a hiccup costs a retry, not a dropped rollout (vime/slime
         retry the same way). A 4xx is a real client bug, so it fails fast rather than burn the retry
         budget. The session sets no read timeout, so a slow generation never lands here at all."""
         headers = {"x-session-id": session_id} if session_id else None
         body = {"model": self.model_name, **payload}
-        for attempt in range(20):
+        for attempt in range(_POST_ATTEMPTS):
             try:
                 async with self.http.post(path, json=body, headers=headers) as resp:
                     resp.raise_for_status()
                     return await resp.json()
             except (aiohttp.ClientResponseError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError) as e:
                 fatal = isinstance(e, aiohttp.ClientResponseError) and e.status < 500  # 4xx = real bug
-                if fatal or attempt == 19:
+                if fatal or attempt == _POST_ATTEMPTS - 1:
                     raise
             await asyncio.sleep(1)
 
@@ -273,7 +268,7 @@ class RouterGenerateClient:
         """POST the image(s) to the stock ``/v1/chat/completions/render`` route (server-side chat
         template + mm processing) and return its ``{token_ids, features}``. We use ONLY ``features``
         (vLLM's mm pixel tensors -> N vision embeds); the placeholder ranges are realigned to our
-        canonical prompt by the caller. The router forwards this custom route verbatim."""
+        canonical prompt by the caller."""
         urls = [await asyncio.to_thread(_image_data_uri, image) for image in images]
         content = [{"type": "image_url", "image_url": {"url": url}} for url in urls]
         body = {"messages": [{"role": "user", "content": content}]}
@@ -319,7 +314,7 @@ class RouterGenerateClient:
         fr = c.get("finish_reason")
         finish_reason = fr.get("type") if isinstance(fr, dict) else (fr or "stop")
         # routed_experts is the UNIFIED full-sequence [tokens,layer,topk] npy (prompt+gen); absorb_routing
-        # lays it down by absolute position from 0 (base64 npy is faithful, unlike the old JSON lists).
+        # lays it down by absolute position from 0.
         re_blob = c.get("routed_experts")
         routed_experts = (
             await asyncio.to_thread(_decode_routed_experts, re_blob) if (re_blob is not None and ids) else None
@@ -340,19 +335,17 @@ class RouterGenerateClient:
 
 @ray.remote(num_cpus=1)  # MUST reserve a CPU: with num_cpus=0 the SPREAD strategy can't balance
 # placement (every node looks empty), so runners pile onto a few nodes and their desktop-env VMs
-# starve/OOM (18204 connection refused). 1 CPU/runner lets Ray spread them evenly across nodes.
+# starve/OOM. 1 CPU/runner lets Ray spread them evenly across nodes.
 class AgentRunnerActor:
     """One rollout driver process: runs the user's agent runner against the router.
 
     Loads the agent runner + tokenizer, holds one aiohttp session to the router + a
-    ``RouterGenerateClient`` over it, and runs N rollouts of a prompt concurrently. Grading
+    ``RouterGenerateClient`` over it, and runs the rollouts it is given concurrently. Grading
     and VLM image processing run in-process (GIL-bound), so a fleet of these actors
     (``--rollout.num_runners``) parallelizes that work; the trainer round-robins rollouts
     across them (no pool wrapper — just a list + an index)."""
 
     def __init__(self, agent_path, router_url, *, model_path=None, model_name="policy"):
-        import aiohttp
-
         from molt.agents.base import load_agent_runner  # lazy: router.py is imported by _chat_server
         from molt.utils import get_tokenizer
         from molt.utils.vlm_utils import media_token_ids
@@ -385,9 +378,9 @@ class AgentRunnerActor:
     async def run_group(
         self, prompt, label, images, sampling_params, max_length, n_samples, tools=None, group_id=None
     ):
-        """N rollouts of one prompt (unchanged runner) -> per step-sample ``(experience, drop_reason)``.
+        """``n_samples`` rollouts of one prompt -> per step-sample ``(experience, drop_reason)``.
 
-        The trainer dispatches one rollout per call and passes the prompt's ``group_id`` so the
+        The trainer asks for one rollout per call and passes the prompt's ``group_id``, so the
         rollouts it spreads over several runners still form one group (see _gather_group).
 
         Each usable trajectory is built into a train-ready Experience HERE, on the producing runner,
