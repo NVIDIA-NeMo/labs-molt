@@ -116,6 +116,8 @@ def test_eval_only_builds_the_eval_loader_without_a_training_set(tmp_path):
             prompt_dataset=None,
             input_key="prompt",
             label_key="answer",
+            tools_key=None,
+            image_key="images",
             apply_chat_template=False,
             dataloader_num_workers=0,
         ),

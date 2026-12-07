@@ -37,10 +37,11 @@ from molt.trainer.algorithm.experience import (
 L, K = 3, 2  # MoE layers, top-k
 
 
-def _request_output(action_tokens, gen_routed, prompt_routed):
-    """Mimic a vLLM RequestOutput carrying R3 routing (None when capture is off)."""
-    completion = SimpleNamespace(token_ids=list(action_tokens), routed_experts=gen_routed)
-    return SimpleNamespace(outputs=[completion], prompt_routed_experts=prompt_routed)
+def _request_output(action_tokens, routed):
+    """Mimic the transport's output: one R3 routing array for prompt + generation on the
+    completion (None when capture is off)."""
+    completion = SimpleNamespace(token_ids=list(action_tokens), routed_experts=routed)
+    return SimpleNamespace(outputs=[completion], prompt_routed_experts=None)
 
 
 def _routing(base, n):
@@ -56,7 +57,7 @@ def test_absorb_routing_single_turn_aligns_by_absolute_position():
     gen_routed = _routing(1000, 3)  # 3 generated tokens
 
     traj.append_action([20, 21, 22])
-    traj.absorb_routing(_request_output([20, 21, 22], gen_routed, prompt_routed))
+    traj.absorb_routing(_request_output([20, 21, 22], np.concatenate([prompt_routed, gen_routed])))
 
     assert len(traj.routed_experts) == len(traj.observation_tokens) == 5
     assert np.array_equal(np.stack(traj.routed_experts[:2]), prompt_routed)  # positions 0-1: prompt
@@ -66,7 +67,7 @@ def test_absorb_routing_single_turn_aligns_by_absolute_position():
 def test_absorb_routing_disabled_is_noop():
     traj = Trajectory(prompt="p", label="l", images=None, observation_text="", observation_tokens=[10, 11])
     # capture off -> CompletionOutput.routed_experts is None
-    assert traj.absorb_routing(_request_output([20], None, None)) is None
+    assert traj.absorb_routing(_request_output([20], None)) is None
     assert traj.routed_experts is None
 
 
@@ -75,12 +76,12 @@ def test_absorb_routing_multi_turn_first_writer_wins():
 
     # turn 1: prompt [10], action [20, 21]
     traj.append_action([20, 21])
-    traj.absorb_routing(_request_output([20, 21], _routing(1000, 2), _routing(0, 1)))
+    traj.absorb_routing(_request_output([20, 21], np.concatenate([_routing(0, 1), _routing(1000, 2)])))
     traj.append_feedback("", "fb", [30])  # feedback token -> placeholder
 
     # turn 2 re-prefills [10, 20, 21, 30]; only the new feedback pos (idx 3) is still unfilled
     traj.append_action([40])
-    traj.absorb_routing(_request_output([40], _routing(2000, 1), _routing(50, 4)))
+    traj.absorb_routing(_request_output([40], np.concatenate([_routing(50, 4), _routing(2000, 1)])))
 
     assert len(traj.routed_experts) == len(traj.observation_tokens) == 5
     # feedback token (idx 3) got its row from turn-2 prefill (base 50, row 3)
@@ -91,13 +92,13 @@ def test_absorb_routing_multi_turn_first_writer_wins():
 
 
 def test_absorb_routing_partial_coverage_leaves_tail_unfilled():
-    # Engines that don't split out a prompt array hand back one position-0-indexed array on
-    # the completion; if it is shorter than the full sequence, absorb places what it has by
-    # absolute position and leaves the tail None (-> natural routing), never offsetting it.
+    # The engine hands back one position-0-indexed array on the completion; if it is shorter
+    # than the full sequence, absorb places what it has by absolute position and leaves the
+    # tail None (-> natural routing), never offsetting it.
     traj = Trajectory(prompt="p", label="l", images=None, observation_text="", observation_tokens=[10, 11, 12])
     full_seq_routed = _routing(0, 4)  # covers absolute positions 0..3 only
     traj.append_action([20, 21])  # sequence is now 5 tokens
-    traj.absorb_routing(_request_output([20, 21], full_seq_routed, None))  # prompt_routed=None
+    traj.absorb_routing(_request_output([20, 21], full_seq_routed))
 
     assert len(traj.routed_experts) == 5
     assert np.array_equal(np.stack(traj.routed_experts[:4]), full_seq_routed)  # positions 0-3 aligned

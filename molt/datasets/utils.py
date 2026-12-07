@@ -18,7 +18,7 @@
 
 import os
 
-from datasets import interleave_datasets, load_dataset, load_from_disk
+from datasets import concatenate_datasets, interleave_datasets, load_dataset, load_from_disk
 
 
 def blending_datasets(
@@ -26,14 +26,13 @@ def blending_datasets(
     probabilities=None,
     strategy=None,
     seed=42,
-    max_count=1e8,
-    stopping_strategy="all_exhausted",
+    max_count=int(1e8),
     dataset_split="train",
 ):
     """Blend multiple datasets with optional probability sampling.
 
     Args:
-        datasets (str): Comma-separated list of dataset paths
+        datasets (str): Comma-separated list of dataset paths; "path@data_dir" passes data_dir to load_dataset
         probabilities (str, optional): Comma-separated list of probabilities for sampling.
             If None, datasets will be concatenated without probability sampling.
         strategy: Training strategy object
@@ -92,26 +91,20 @@ def blending_datasets(
         # to __iter__ and scan every row (30+ min hang on a large dataset).
         if dataset_split and isinstance(data, dict) and dataset_split in data:
             data = data[dataset_split]
-        # int(): max_count defaults to the float 1e8, and range() rejects a
-        # float, so a dataset larger than max_count would crash here.
-        data = data.select(range(min(int(max_count), len(data))))
+        data = data.select(range(min(max_count, len(data))))
         data_list.append(data)
 
-    # merge datasets
-    if strategy.is_rank_0():
-        print(data_list)
+    strategy.print(data_list)
 
     # If probabilities is None, concatenate datasets directly
     if probabilities is None:
-        from datasets import concatenate_datasets
-
         dataset = concatenate_datasets(data_list)
     else:
         dataset = interleave_datasets(
             data_list,
             probabilities=probabilities,
             seed=seed,
-            stopping_strategy=stopping_strategy,
+            stopping_strategy="all_exhausted",
         )
 
     return dataset

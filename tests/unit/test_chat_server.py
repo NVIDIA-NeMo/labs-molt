@@ -51,9 +51,10 @@ class _FakeTransport:
         logprobs = [{t: SimpleNamespace(logprob=lp)} for t, lp in zip(aids, lps)]
         gen = SimpleNamespace(
             token_ids=list(aids),
-            text="ACT",
+            text="",  # token-only, like the transport: the server decodes the action from the ids
             finish_reason=finish,
             logprobs=logprobs,
+            top_logprobs=None,
             routed_experts=np.asarray(routed) if routed is not None else None,
         )
         return SimpleNamespace(outputs=[gen], prompt_routed_experts=None), 0
@@ -62,7 +63,12 @@ class _FakeTransport:
 def _proc():
     # apply_chat_template output is fed to the monkeypatched _tokenize_observation, so its value is
     # irrelevant; image_token == "<image>" -> should_expand is False (no structured-content split).
-    return SimpleNamespace(apply_chat_template=lambda chat, **k: "TEXT", image_token="<image>")
+    # Every action decodes to "ACT".
+    return SimpleNamespace(
+        apply_chat_template=lambda chat, **k: "TEXT",
+        decode=lambda ids, skip_special_tokens=False: "ACT",
+        image_token="<image>",
+    )
 
 
 def _sampling(max_tokens=8):
@@ -70,7 +76,7 @@ def _sampling(max_tokens=8):
 
 
 def _state(actions, *, max_length=1000):
-    st = ChatServerState(_FakeTransport(actions), _proc(), "policy", max_length, _sampling())
+    st = ChatServerState(_FakeTransport(actions), _proc(), "policy", max_length)
     return st, st.transport
 
 
@@ -138,15 +144,21 @@ class _DriftyEngine:
         self.prompts.append(list(prompt_token_ids))
         aids, lps, finish, tag = self.actions.pop(0)
         logprobs = [{t: SimpleNamespace(logprob=lp)} for t, lp in zip(aids, lps)]
-        # tag!=None: routing per turn. gen omits the LAST action token (a trailing sampled token has
-        # no routing at gen time); the prefill (prompt routing) covers the whole prefix, so the next
-        # turn backfills that boundary position first-writer-wins.
-        gen_re = np.asarray([[[tag]]] * (len(aids) - 1), dtype=np.int16) if tag is not None else None
-        prompt_re = np.asarray([[[tag]]] * len(prompt_token_ids), dtype=np.int16) if tag is not None else None
+        # tag!=None: routing per turn, one array for prompt + generation. It stops before the LAST
+        # action token (a trailing sampled token has no routing at gen time), so the next turn's
+        # prefill backfills that boundary position first-writer-wins.
+        routed = None
+        if tag is not None:
+            routed = np.asarray([[[tag]]] * (len(prompt_token_ids) + len(aids) - 1), dtype=np.int16)
         gen = SimpleNamespace(
-            token_ids=list(aids), text="", finish_reason=finish, logprobs=logprobs, routed_experts=gen_re
+            token_ids=list(aids),
+            text="",
+            finish_reason=finish,
+            logprobs=logprobs,
+            top_logprobs=None,
+            routed_experts=routed,
         )
-        return SimpleNamespace(outputs=[gen], prompt_routed_experts=prompt_re), 0
+        return SimpleNamespace(outputs=[gen], prompt_routed_experts=None), 0
 
 
 def _dact(action_ids, logprobs, *, finish="stop", tag=None):
@@ -168,7 +180,7 @@ def _drive(state, session, messages):
 def test_run_turn_records_exact_tokens(monkeypatch):
     _patch_prompts(monkeypatch, [[1, 2, 3]])
     state, tp = _state([_act([90, 91], [-0.3, -0.4])])
-    state.open("sid", "P", "lab", None)
+    state.open("sid", "P", "lab", None, _sampling())
     session = state.sessions["sid"]
 
     action, finish = asyncio.run(_run_turn(state, session, _MSG))
@@ -190,8 +202,8 @@ def test_multiturn_trajectory_is_token_exact_and_unfragmented():
     engine = _DriftyEngine(
         [_dact(_ids(a1), [-0.1] * len(a1)), _dact(_ids(a2), [-0.2] * len(a2)), _dact(_ids(a3), [-0.3] * len(a3))]
     )
-    state = ChatServerState(engine, _DriftyProc(), "policy", 10000, _sampling())
-    state.open("sid", "P", "lab", None)
+    state = ChatServerState(engine, _DriftyProc(), "policy", 10000)
+    state.open("sid", "P", "lab", None, _sampling())
     session = state.sessions["sid"]
 
     msgs = [{"role": "user", "content": "Q0"}]
@@ -237,8 +249,8 @@ def test_multiturn_routing_backfills_turn_boundary():
     # 1:1 with tokens and that a prior action's trailing token — unrouted at gen time — is backfilled
     # by the next turn's prefill, exactly like the old merge did explicitly.
     engine = _DriftyEngine([_dact(_ids("X1"), [-0.1, -0.1], tag=11), _dact(_ids("Y2"), [-0.2, -0.2], tag=22)])
-    state = ChatServerState(engine, _DriftyProc(), "policy", 10000, _sampling())
-    state.open("sid", "P", "l", None)
+    state = ChatServerState(engine, _DriftyProc(), "policy", 10000)
+    state.open("sid", "P", "l", None, _sampling())
     session = state.sessions["sid"]
     msgs = [{"role": "user", "content": "Q0"}]
     act1, _ = _drive(state, session, msgs)
@@ -267,8 +279,8 @@ def test_compaction_starts_a_fresh_segment():
     engine = _DriftyEngine(
         [_dact(_ids(a1), [-0.1] * len(a1)), _dact(_ids(a2), [-0.2] * len(a2)), _dact(_ids(a3), [-0.3] * len(a3))]
     )
-    state = ChatServerState(engine, _DriftyProc(), "policy", 10000, _sampling())
-    state.open("sid", "P", "lab", None)
+    state = ChatServerState(engine, _DriftyProc(), "policy", 10000)
+    state.open("sid", "P", "lab", None, _sampling())
     session = state.sessions["sid"]
 
     msgs = [{"role": "user", "content": "Q0"}]
@@ -303,8 +315,8 @@ def test_template_rewritten_history_starts_fresh_segment():
         [_dact(_ids(a1), [-0.1] * len(a1)), _dact(_ids(a2), [-0.2] * len(a2)), _dact(_ids(a3), [-0.3] * len(a3))]
     )
     proc = _PositionalThinkProc()
-    state = ChatServerState(engine, proc, "policy", 10000, _sampling())
-    state.open("sid", "P", "lab", None)
+    state = ChatServerState(engine, proc, "policy", 10000)
+    state.open("sid", "P", "lab", None, _sampling())
     session = state.sessions["sid"]
 
     msgs = [{"role": "user", "content": "Q0"}]
@@ -343,8 +355,8 @@ def test_continuation_delta_covers_every_message_after_the_reply(new_messages):
     a1, a2 = "A1", "A2"
     engine = _DriftyEngine([_dact(_ids(a1), [-0.1] * len(a1)), _dact(_ids(a2), [-0.2] * len(a2))])
     proc = _DriftyProc()
-    state = ChatServerState(engine, proc, "policy", 10000, _sampling())
-    state.open("sid", "P", "lab", None)
+    state = ChatServerState(engine, proc, "policy", 10000)
+    state.open("sid", "P", "lab", None, _sampling())
     session = state.sessions["sid"]
 
     msgs = [{"role": "user", "content": "Q0"}]
@@ -364,8 +376,8 @@ def test_turn_without_the_reply_starts_fresh_segment():
     # segment holds (the reply is in it), so it seals the segment like a compaction, never slices a delta.
     engine = _DriftyEngine([_dact(_ids("A1"), [-0.1, -0.1]), _dact(_ids("A2"), [-0.2, -0.2])])
     proc = _DriftyProc()
-    state = ChatServerState(engine, proc, "policy", 10000, _sampling())
-    state.open("sid", "P", "lab", None)
+    state = ChatServerState(engine, proc, "policy", 10000)
+    state.open("sid", "P", "lab", None, _sampling())
     session = state.sessions["sid"]
 
     msgs = [{"role": "user", "content": "Q0"}]
@@ -382,7 +394,7 @@ def test_resent_turn_is_sampled_again_and_the_reply_it_replaces_stays(monkeypatc
     # re-send it, in a fresh segment; the replies it replaces stay in the rollout as generated.
     _patch_prompts(monkeypatch, [[1, 2]] * 3)
     state, tp = _state([_act([90], [-0.1], finish="length"), _act([91], [-0.2]), _act([92], [-0.3])])
-    state.open("sid", "P", "l", None)
+    state.open("sid", "P", "l", None, _sampling())
     session = state.sessions["sid"]
     assert asyncio.run(_run_turn(state, session, _MSG)) == ("ACT", "length")
     assert asyncio.run(_run_turn(state, session, _MSG)) == ("ACT", "stop")  # the truncated reply, asked again
@@ -395,7 +407,7 @@ def test_reply_whose_client_hung_up_is_not_recorded(monkeypatch):
     # The client hung up while the turn generated and asks again: only the reply it receives is recorded.
     _patch_prompts(monkeypatch, [[1, 2]] * 2)
     state, tp = _state([_act([90], [-0.1]), _act([91], [-0.2])])
-    state.open("sid", "P", "l", None)
+    state.open("sid", "P", "l", None, _sampling())
     session = state.sessions["sid"]
 
     async def gone():
@@ -429,8 +441,8 @@ def test_turn1_generate_failure_then_retry_is_clean(monkeypatch):
     # cleanly — no half-built segment (which on turn 1 would crash the extends check on len(None)).
     _patch_prompts(monkeypatch, [[1, 2, 3], [1, 2, 3]])  # turn 1 tokenizes on the failed try AND the retry
     tp = _FlakyTransport([_act([90], [-0.1])], fail_calls={0})
-    state = ChatServerState(tp, _proc(), "policy", 1000, _sampling())
-    state.open("sid", "P", "lab", None)
+    state = ChatServerState(tp, _proc(), "policy", 1000)
+    state.open("sid", "P", "lab", None, _sampling())
     session = state.sessions["sid"]
     with pytest.raises(RuntimeError):
         asyncio.run(_run_turn(state, session, _MSG))
@@ -446,8 +458,8 @@ def test_continuation_generate_failure_then_retry_no_double_append(monkeypatch):
     _patch_prompts(monkeypatch, [[1, 2, 3]])
     monkeypatch.setattr(cs, "_tokenize_feedback", lambda proc, text, imgs, traj, ml: [50, 51])
     tp = _FlakyTransport([_act([90], [-0.1]), _act([91], [-0.2])], fail_calls={1})  # turn-2 first generate fails
-    state = ChatServerState(tp, _proc(), "policy", 1000, _sampling())
-    state.open("sid", "P", "lab", None)
+    state = ChatServerState(tp, _proc(), "policy", 1000)
+    state.open("sid", "P", "lab", None, _sampling())
     session = state.sessions["sid"]
     asyncio.run(_run_turn(state, session, _MSG))  # turn 1 ok
     traj = session.trajectories[0]
@@ -469,7 +481,7 @@ def test_continuation_generate_failure_then_retry_no_double_append(monkeypatch):
 def test_run_turn_ends_truncated_on_context_overflow(monkeypatch):
     _patch_prompts(monkeypatch, [list(range(5000))])
     state, tp = _state([_act([90], [-0.1])], max_length=100)
-    state.open("sid", "P", "l", None)
+    state.open("sid", "P", "l", None, _sampling())
     action, finish = asyncio.run(_run_turn(state, state.sessions["sid"], _MSG))
     assert (action, finish) == ("", "length")
     assert state.sessions["sid"].trajectories == [] and tp.calls == []
@@ -478,7 +490,7 @@ def test_run_turn_ends_truncated_on_context_overflow(monkeypatch):
 def test_run_turn_marks_truncated_on_length_finish(monkeypatch):
     _patch_prompts(monkeypatch, [[1]])
     state, _ = _state([_act([90, 91], [-0.1, -0.2], finish="length")])
-    state.open("sid", "P", "l", None)
+    state.open("sid", "P", "l", None, _sampling())
     _, finish = asyncio.run(_run_turn(state, state.sessions["sid"], _MSG))
     assert finish == "length" and state.sessions["sid"].trajectories[0].truncated is True
 
@@ -486,8 +498,7 @@ def test_run_turn_marks_truncated_on_length_finish(monkeypatch):
 def test_run_turn_clamps_max_tokens_to_remaining(monkeypatch):
     _patch_prompts(monkeypatch, [[1, 2, 3, 4]])
     state, tp = _state([_act([90], [-0.1])], max_length=10)
-    state.default_sampling = SimpleNamespace(max_tokens=None, temperature=1.0, top_p=1.0, logprobs=1, min_tokens=0)
-    state.open("sid", "P", "l", None)
+    state.open("sid", "P", "l", None, _sampling(max_tokens=None))
     asyncio.run(_run_turn(state, state.sessions["sid"], _MSG))
     assert tp.calls[0][2] == 6  # 10 - 4 prompt tokens
 
@@ -495,7 +506,7 @@ def test_run_turn_clamps_max_tokens_to_remaining(monkeypatch):
 def test_run_turn_raises_on_logprobs_count_mismatch(monkeypatch):
     _patch_prompts(monkeypatch, [[1, 2]])
     state, _ = _state([_act([90, 91], [-0.1])])  # 2 action tokens, 1 logprob
-    state.open("sid", "P", "l", None)
+    state.open("sid", "P", "l", None, _sampling())
     with pytest.raises(RuntimeError, match="logprob"):
         asyncio.run(_run_turn(state, state.sessions["sid"], _MSG))
 
@@ -504,7 +515,7 @@ def test_run_turn_vlm_carries_pixel_values(monkeypatch):
     _patch_prompts(monkeypatch, [[999, 999, 7]], mm={"pixel_values": np.ones((1, 3, 4, 4))}, pil=["PIL"])
     monkeypatch.setattr(cs, "estimate_vllm_input_expansion_delta", lambda *a, **k: 5)
     state, tp = _state([_act([90], [-0.1])])
-    state.open("sid", "P", "l", None)
+    state.open("sid", "P", "l", None, _sampling())
     msg = {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "u"}}]}]}
     asyncio.run(_run_turn(state, state.sessions["sid"], msg))
     traj = state.sessions["sid"].trajectories[0]
@@ -527,7 +538,7 @@ def test_run_turn_loads_images_without_blocking_event_loop(monkeypatch):
     monkeypatch.setattr(cs, "load_images", slow_load_images)
     _patch_prompts(monkeypatch, [[1, 2, 3]])
     state, _ = _state([_act([90], [-0.1])])
-    state.open("sid", "P", "l", None)
+    state.open("sid", "P", "l", None, _sampling())
     body = {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "u"}}]}]}
 
     async def run_turn():
@@ -566,7 +577,7 @@ def test_multiturn_vlm_carries_image_and_absorbs_a_new_one(monkeypatch):
 
     monkeypatch.setattr(cs, "_tokenize_feedback", fake_feedback)
     state, tp = _state([_act([90], [-0.1]), _act([91], [-0.2]), _act([92], [-0.3])])
-    state.open("sid", "P", "lab", None)
+    state.open("sid", "P", "lab", None, _sampling())
     session = state.sessions["sid"]
 
     img = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "u"}}]}]
@@ -624,7 +635,7 @@ def test_run_turn_absorbs_unified_routing_by_position(monkeypatch):
     _patch_prompts(monkeypatch, [[1, 2, 3]])
     routed = [[10], [11], [12], [20], [21]]  # unified [tokens,layer,topk]: 3 prompt + 2 action rows
     state, _ = _state([_act([90, 91], [-0.1, -0.2], routed=routed)])
-    state.open("sid", "P", "l", None)
+    state.open("sid", "P", "l", None, _sampling())
     asyncio.run(_run_turn(state, state.sessions["sid"], _MSG))
     assert [r[0] for r in state.sessions["sid"].trajectories[0].routed_experts] == [10, 11, 12, 20, 21]
 
@@ -651,7 +662,7 @@ def test_stitch_drops_stepless_session():
     # Opened but never generated (e.g. the first prompt alone exceeded max_length) -> no trajectories
     # rather than an error; run_group then drops the rollout.
     state, _ = _state([])
-    state.open("sid", "p", "l", None)
+    state.open("sid", "p", "l", None, _sampling())
     assert stitch_session(state, "sid", Result(reward=0.0)) == []
 
 
@@ -665,8 +676,8 @@ def test_stitch_returns_one_trajectory_stamped_with_reward():
     # A multi-turn episode is ONE trajectory (an action range per turn), stamped with the terminal
     # reward/score — not one sample per turn.
     engine = _DriftyEngine([_dact(_ids("A1"), [-0.1, -0.1]), _dact(_ids("A2"), [-0.2, -0.2])])
-    state = ChatServerState(engine, _DriftyProc(), "policy", 10000, _sampling())
-    state.open("sid", "P", "l", None)
+    state = ChatServerState(engine, _DriftyProc(), "policy", 10000)
+    state.open("sid", "P", "l", None, _sampling())
     session = state.sessions["sid"]
     msgs = [{"role": "user", "content": "Q0"}]
     act1, _ = _drive(state, session, msgs)
@@ -771,8 +782,8 @@ class _ChatMLProc:
 
 def _chatml_turns(action_ids_per_turn):
     engine = _DriftyEngine([_dact(ids, [-0.1] * len(ids)) for ids in action_ids_per_turn])
-    state = ChatServerState(engine, _ChatMLProc(), "policy", 10000, _sampling())
-    state.open("sid", "P", "lab", None)
+    state = ChatServerState(engine, _ChatMLProc(), "policy", 10000)
+    state.open("sid", "P", "lab", None, _sampling())
     return state, state.sessions["sid"]
 
 
@@ -802,8 +813,8 @@ def test_chatml_turn_cut_by_length_gets_the_template_end_of_turn_in_the_feedback
     engine = _DriftyEngine(
         [_dact(proc.encode("A1 cut"), [-0.1] * 6, finish="length"), _dact(proc.encode("A2" + proc.EOT), [-0.1] * 3)]
     )
-    state = ChatServerState(engine, proc, "policy", 10000, _sampling())
-    state.open("sid", "P", "lab", None)
+    state = ChatServerState(engine, proc, "policy", 10000)
+    state.open("sid", "P", "lab", None, _sampling())
     session = state.sessions["sid"]
     msgs = [{"role": "user", "content": "Q0"}]
     act1, finish = _drive(state, session, msgs)
@@ -820,8 +831,8 @@ def test_rollout_goes_on_past_a_truncated_reply_the_agent_acted_on():
     proc = _ChatMLProc()
     cut = _dact(proc.encode("A1 cut"), [-0.1] * 6, finish="length")
     engine = _DriftyEngine([cut, cut, _dact(proc.encode("A2" + proc.EOT), [-0.1] * 3)])
-    state = ChatServerState(engine, proc, "policy", 10000, _sampling())
-    state.open("sid", "P", "lab", None)
+    state = ChatServerState(engine, proc, "policy", 10000)
+    state.open("sid", "P", "lab", None, _sampling())
     session = state.sessions["sid"]
     msgs = [{"role": "user", "content": "Q0"}]
     assert _drive(state, session, msgs) == ("A1 cut", "length")
@@ -856,8 +867,8 @@ def test_history_thinking_kept_when_the_template_has_the_knob():
     a1, a2 = "<think>T</think>ANS", "A2"
     engine = _DriftyEngine([_dact(_ids(a1), [-0.1] * len(a1)), _dact(_ids(a2), [-0.2] * len(a2))])
     proc = _KnobThinkProc()  # chat_template mentions the knob -> rendered with it off
-    state = ChatServerState(engine, proc, "policy", 10000, _sampling())
-    state.open("sid", "P", "lab", None)
+    state = ChatServerState(engine, proc, "policy", 10000)
+    state.open("sid", "P", "lab", None, _sampling())
     session = state.sessions["sid"]
 
     msgs = [{"role": "user", "content": "Q0"}]
@@ -893,8 +904,8 @@ def test_vlm_continuation_failure_or_disconnect_rolls_back_staged_images(monkeyp
 
     monkeypatch.setattr(cs, "_tokenize_feedback", fake_feedback)
     tp = _FlakyTransport([_act([90], [-0.1]), _act([91], [-0.2]), _act([92], [-0.3])], fail_calls={1})
-    state = ChatServerState(tp, _proc(), "policy", 1000, _sampling())
-    state.open("sid", "P", "lab", None)
+    state = ChatServerState(tp, _proc(), "policy", 1000)
+    state.open("sid", "P", "lab", None, _sampling())
     session = state.sessions["sid"]
 
     turn1 = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "u1"}}]}]
@@ -952,7 +963,7 @@ def test_vlm_continuation_overflow_keeps_committed_images_aligned_with_tokens(mo
     monkeypatch.setattr(cs, "_tokenize_feedback", fake_feedback)
     # Turn 1: 3 prompt + 1 action + 5 budget = 9 (< 16). Turn 2: +2 feedback + 5 budget = 16 -> remaining == 0.
     state, _ = _state([_act([90], [-0.1])], max_length=16)
-    state.open("sid", "P", "lab", None)
+    state.open("sid", "P", "lab", None, _sampling())
     session = state.sessions["sid"]
 
     turn1 = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "u1"}}]}]
@@ -984,8 +995,8 @@ def test_overflow_turn_keeps_last_messages_at_committed_turn():
         _ids(proc.apply_chat_template([{"role": "user", "content": "OK"}], add_generation_prompt=True))
     )
 
-    state = ChatServerState(engine, proc, "policy", turn1_len + short_delta_len + 8, _sampling())
-    state.open("sid", "P", "lab", None)
+    state = ChatServerState(engine, proc, "policy", turn1_len + short_delta_len + 8)
+    state.open("sid", "P", "lab", None, _sampling())
     session = state.sessions["sid"]
 
     act1, _ = _drive(state, session, turn1_msgs)

@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from molt.agents.base import Env, Result, StepEnvRunner, _extract_generation_logprobs
+from molt.agents.base import Env, Result, StepEnvRunner, _extract_generation_logprobs, load_agent_runner
 
 
 class _Tokenizer:
@@ -44,10 +44,11 @@ class _Engine:
         self.seen_sampling_params.append(sampling_params)
         # generate() returns (RequestOutput, off_policy_len); off_policy_len=0 = no
         # mid-generation weight broadcast (on-policy), the partial_rollout-off case.
-        return (
-            SimpleNamespace(outputs=[SimpleNamespace(token_ids=[65], text="A", finish_reason="stop", logprobs=None)]),
-            0,
+        # The generation has the transport's shape: token-only (text == ""), every field present.
+        generation = SimpleNamespace(
+            token_ids=[65], text="", finish_reason="stop", logprobs=None, top_logprobs=None, routed_experts=None
         )
+        return SimpleNamespace(outputs=[generation]), 0
 
 
 def test_step_env_runner_isolates_sampling_params_per_trajectory():
@@ -146,3 +147,24 @@ def test_step_env_runner_caps_feedback_at_max_length():
     trajectory = _execute(_NeverEndsEnv, max_length=32)
     assert len(trajectory.observation_tokens) == 32
     assert trajectory.truncated is True
+
+
+def test_agent_file_with_postponed_annotations_and_a_dataclass_loads(tmp_path):
+    """dataclasses resolves string annotations through sys.modules[cls.__module__], so the
+    loader has to register the agent module before running it."""
+    agent = tmp_path / "agent.py"
+    agent.write_text(
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n"
+        "from molt.agents import Env, Result, StepEnvRunner\n"
+        "@dataclass\n"
+        "class State:\n"
+        "    turn: int = 0\n"
+        "class MyEnv(Env):\n"
+        "    async def step(self, state):\n"
+        "        return Result(reward=float(State().turn))\n"
+        "class AgentRunner(StepEnvRunner):\n"
+        "    def __init__(self):\n"
+        "        super().__init__(MyEnv)\n"
+    )
+    assert isinstance(load_agent_runner(str(agent)), StepEnvRunner)
