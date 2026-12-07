@@ -45,7 +45,7 @@ SAVE_ROOT="${SAVE_ROOT:-$REPO_ROOT/outputs/sft-qwen3-4b/$SLURM_JOB_ID}"
 GPUS_PER_NODE="${GPUS_PER_NODE:-8}"
 MASTER_PORT="${MASTER_PORT:-29500}"
 
-# Dense 8B: no expert parallelism. Default FSDP-only.
+# Dense 4B: no expert parallelism. Default FSDP-only.
 TP_SIZE="${TP_SIZE:-1}"
 EP_SIZE="${EP_SIZE:-1}"
 CP_SIZE="${CP_SIZE:-1}"

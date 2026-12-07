@@ -16,7 +16,8 @@
 """Internal chat forwarder over the vllm-router (imported by ``chat_agent.py``).
 
 The agent talks plain **chat messages** to a loopback endpoint with a stock OpenAI or
-Anthropic client. This server accumulates token-exact ``Trajectory`` segments per session (TITO),
+Anthropic client. This server accumulates token-exact ``Trajectory`` segments per session (TITO:
+token in, token out — vLLM generates over the very token ids we train on),
 exactly like the Env step runner: a segment renders its first prompt CLIENT-SIDE (the same
 ``apply_chat_template`` -> ``process_prompt_with_images`` path the RL dataset uses, so the
 image-placeholder count is self-consistent with the vision encoder); each continuation turn appends
@@ -30,11 +31,12 @@ prior turns non-prefix (e.g. Qwen3 drops a prior turn's <think> block once a new
 follows; a template with a knob for that, like Nemotron 3's ``truncate_history_thinking``, is rendered with it
 off). All segments share the one ``rollout_id`` + reward the trainer assigns (``stitch_session``).
 
-Three concerns, each a section below:
+Four sections below:
   1. WIRE CODECS — OpenAI is canonical (identity decode); Anthropic is translated
      to the same shape (``_decode_anthropic``) and the reply re-encoded per wire.
-  2. FORWARD — ``_run_turn`` grows the session trajectory by one turn and generates.
-  3. HTTP SERVER — uvicorn on the actor's OWN event loop + the session routes.
+  2. SESSION STATE — one ``_Session`` per rollout, holding its segments.
+  3. FORWARD — ``_run_turn`` grows the session's current segment by one turn and generates.
+  4. HTTP SERVER — uvicorn on the actor's OWN event loop + the session routes.
 
 Runs on the rollout runner actor's own event loop. A stock client reaches a session
 through the URL path prefix ``/s/<session_id>/v1`` that ``ChatAgentRunner`` builds.
@@ -255,7 +257,7 @@ class ChatServerState:
 
 
 # ===========================================================================
-# 3. Forward one turn -> grow the session's ONE token-exact Trajectory.
+# 3. Forward one turn -> grow the session's current segment.
 # ===========================================================================
 def _messages_to_chat(state: ChatServerState, messages: list) -> tuple[list, list]:
     """OpenAI messages -> (ChatML rows with a literal ``<image>`` per image, loaded PIL images).
@@ -333,7 +335,7 @@ async def _run_turn(state: ChatServerState, session: _Session, body: dict, gone=
         if remaining <= 0:  # prompt alone fills the context -> generate nothing; stitch drops empty rollouts
             return "", "length"
         # Built but NOT yet attached to the session: a failed generate below must leave the session
-        # untouched (see the commit note) so a client retry re-runs cleanly.
+        # untouched (see "Commit the turn" below) so a client retry re-runs cleanly.
         traj = Trajectory(
             prompt=session.prompt,
             label=session.label,

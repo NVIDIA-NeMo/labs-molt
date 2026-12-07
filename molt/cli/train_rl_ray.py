@@ -78,40 +78,6 @@ def train(args):
     printed_args.logger.wandb.key = None  # driver logs are often shared; never echo the W&B key
     strategy.print(printed_args)
 
-    # Under --train.colocate_all_models the vLLM engines run on the actor's GPUs. Eval-only builds no
-    # FSDP model, and the engines keep GPUs of their own.
-    colocated = args.train.colocate_all_models and not args.eval.eval_only
-    # --train.colocate_fsdp_models puts the reference and the critic on the actor's GPUs, where
-    # they time-slice the actor's placement group. --train.colocate_all_models implies it.
-    has_ref = args.algo.kl.init_coef > 0 and args.algo.kl.ref == "model"
-    has_critic = args.algo.advantage.estimator == "gae"
-    colocate_fsdp_models = args.train.colocate_fsdp_models and (has_ref or has_critic)
-
-    # Fail-fast on GPU over-subscription, before anything is placed: a placement group that asks for
-    # more GPUs than the cluster has never becomes ready, and the run would wait on it FOREVER
-    # (e.g. a 6-node run left at the 8-node VLLM_NUM_ENGINES=24). vLLM holds num_engines*TP GPUs,
-    # unless it is colocated with the actor. Colocated FSDP models time-slice ONE actor-sized group;
-    # otherwise the actor, ref and critic each claim their own GPUs. Error, don't hang.
-    actor_gpus = args.actor.num_nodes * args.actor.num_gpus_per_node
-    if args.eval.eval_only:
-        model_gpus = 0
-    elif colocate_fsdp_models:
-        model_gpus = actor_gpus
-    else:
-        ref_gpus = args.ref.num_nodes * args.ref.num_gpus_per_node if has_ref else 0
-        model_gpus = actor_gpus + ref_gpus + (actor_gpus if has_critic else 0)
-    vllm_pp = getattr(args.vllm, "pipeline_parallel_size", 1)
-    vllm_dp = getattr(args.vllm, "data_parallel_size", 1)
-    vllm_gpus = 0 if colocated else args.vllm.num_engines * args.vllm.tensor_parallel_size * vllm_pp * vllm_dp
-    total_gpus = int(ray.cluster_resources().get("GPU", 0))
-    if total_gpus and model_gpus + vllm_gpus > total_gpus:
-        raise RuntimeError(
-            f"GPU over-subscription: FSDP models need {model_gpus} GPUs + vLLM "
-            f"({args.vllm.num_engines} engines x TP{args.vllm.tensor_parallel_size} x PP{vllm_pp} x DP{vllm_dp}) = {vllm_gpus} GPUs = "
-            f"{model_gpus + vllm_gpus} > {total_gpus} cluster GPUs. Lower --vllm.num_engines or add nodes. "
-            f"(Otherwise placement deadlocks forever.)"
-        )
-
     # Init vLLM before actor/ref placement. vLLM's mp backend asks Ray for
     # whole-node bundles (for example 8 GPUs); if actor/ref one-GPU bundles are
     # spread first, they fragment every node and the vLLM placement group can
@@ -123,8 +89,10 @@ def train(args):
     # the longest expanded prompt plus rollout.max_new_tokens.
     max_len = args.data.max_len
     # Models that share the actor's GPUs take slices of one placement group sized to the actor. Under
-    # --train.colocate_all_models the engines are among them, so the group has to exist before they do.
-    actor_bundles = [{"GPU": 1, "CPU": 1} for _ in range(actor_gpus)]
+    # --train.colocate_all_models the engines are among them, so the group has to exist before they
+    # do. Eval-only builds no FSDP model, and the engines keep GPUs of their own.
+    colocated = args.train.colocate_all_models and not args.eval.eval_only
+    actor_bundles = [{"GPU": 1, "CPU": 1} for _ in range(args.actor.num_nodes * args.actor.num_gpus_per_node)]
     pg = None
     if colocated:
         pg = placement_group(actor_bundles, strategy=model_placement_strategy())
@@ -210,6 +178,40 @@ def train(args):
         return
 
     # init actor / reference / critic models
+    # --train.colocate_fsdp_models puts the reference and the critic on the actor's GPUs, where
+    # they time-slice the actor's placement group. --train.colocate_all_models implies it.
+    has_ref = args.algo.kl.init_coef > 0 and args.algo.kl.ref == "model"
+    has_critic = args.algo.advantage.estimator == "gae"
+    colocate_fsdp_models = args.train.colocate_fsdp_models and (has_ref or has_critic)
+
+    # Fail-fast on GPU over-subscription (covers BOTH paths). vLLM holds num_engines*TP GPUs,
+    # unless it is colocated with the actor.
+    # Colocated FSDP models time-slice ONE actor-sized group; otherwise the actor, ref and critic
+    # each claim their own GPUs. If the total exceeds the cluster, placement deadlocks FOREVER
+    # (ray.get(pg.ready()) when colocating, else the actor-group creation) — e.g. a 6-node run left
+    # at the 8-node VLLM_NUM_ENGINES=24 (24*2=48 GPUs leaves 0 for the actor). Error, don't hang.
+    actor_gpus = args.actor.num_nodes * args.actor.num_gpus_per_node
+    model_gpus = (
+        actor_gpus
+        if colocate_fsdp_models
+        else (
+            actor_gpus
+            + (args.ref.num_nodes * args.ref.num_gpus_per_node if has_ref else 0)
+            + (actor_gpus if has_critic else 0)
+        )
+    )
+    vllm_pp = getattr(args.vllm, "pipeline_parallel_size", 1)
+    vllm_dp = getattr(args.vllm, "data_parallel_size", 1)
+    vllm_gpus = 0 if colocated else args.vllm.num_engines * args.vllm.tensor_parallel_size * vllm_pp * vllm_dp
+    total_gpus = int(ray.cluster_resources().get("GPU", 0))
+    if total_gpus and model_gpus + vllm_gpus > total_gpus:
+        raise RuntimeError(
+            f"GPU over-subscription: FSDP models need {model_gpus} GPUs + vLLM "
+            f"({args.vllm.num_engines} engines x TP{args.vllm.tensor_parallel_size} x PP{vllm_pp} x DP{vllm_dp}) = {vllm_gpus} GPUs = "
+            f"{model_gpus + vllm_gpus} > {total_gpus} cluster GPUs. Lower --vllm.num_engines or add nodes. "
+            f"(Otherwise placement deadlocks forever.)"
+        )
+
     if colocate_fsdp_models:
         if has_ref:
             assert (

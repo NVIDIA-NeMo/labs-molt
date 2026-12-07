@@ -131,6 +131,9 @@ def _will_use_hf_model(pretrain_or_model, default: bool = True) -> bool:
 
 
 def _class_source_supports_thd_packing(model_cls) -> bool:
+    """Heuristic, not a capability flag: True when the source *file* that defines ``model_cls``
+    mentions both THD packing kwargs (``qkv_format`` and per-sequence ``cu_seqlens``). It is a text
+    search of the whole file, comments included."""
     try:
         source_path = inspect.getsourcefile(model_cls)
     except (TypeError, OSError):
@@ -141,7 +144,6 @@ def _class_source_supports_thd_packing(model_cls) -> bool:
         source = Path(source_path).read_text(errors="ignore")
     except OSError:
         return False
-    # THD packing is signalled by qkv_format='thd' plus per-sequence cu_seqlens.
     return "qkv_format" in source and "cu_seqlens" in source
 
 
@@ -401,13 +403,11 @@ class BaseModel(nn.Module):
             backend_attn = _resolve_custom_backend_attn(attn_implementation, packing_samples)
             using_te = backend_attn == "te"
             # Disable TE fused RoPE everywhere: VLM mRoPE position tensors don't match
-            # the simpler 4D rotary layout the fused kernel expects (first surfaced under
-            # Qwen3.5-MoE CP; disabled unconditionally to keep RoPE correct on all paths).
+            # the simpler 4D rotary layout the fused kernel expects.
             backend_cfg = {"attn": backend_attn, "rope_fusion": False}
             # Pin the MoE dispatcher (BackendConfig otherwise auto-selects on deep_ep
             # importability, silently changing the training path). Default hybridep to
-            # match AutoModel; == deepep on intra-node NVLink. Override MOLT_MOE_DISPATCHER
-            # (d580 recipes pin deepep — cross-node hybridep/DOCA-GPUNetIO fails there).
+            # match AutoModel; == deepep on intra-node NVLink. Override: MOLT_MOE_DISPATCHER.
             backend_cfg["dispatcher"] = os.environ.get("MOLT_MOE_DISPATCHER", "hybridep")
             # Linear (GEMM) + experts backend follow the attention choice by default
             # (TE attn -> TE linear/experts, else torch). Some models decouple them
@@ -526,7 +526,8 @@ class BaseModel(nn.Module):
         # Optionally freeze the MoE router/gate (keeps vLLM-vs-actor routing identical,
         # stabilizes training). Match by isinstance(Gate), NOT by name: the path varies by
         # arch and a `gate` name match would also catch the gated-MLP `gate_proj.weight`,
-        # which is not a router. requires_grad=False drops it from the optimizer and refit.
+        # which is not a router. requires_grad=False drops it from the optimizer; the weight sync
+        # still sends it.
         if freeze_moe_router:
             try:
                 from nemo_automodel.components.moe.layers import Gate
@@ -542,10 +543,10 @@ class BaseModel(nn.Module):
             if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
                 print(f"[MoE] freeze_moe_router=True: froze {n_frozen} router param tensors")
 
-        # Optionally freeze the n-gram embedding table (20.5B of Qwen4's 56B parameters): lookup memory
-        # of which a step reads a fraction of a percent. Matched by module type, like the router above.
-        # AutoModel builds the table of every model that has one (Qwen4, DeepSeek V4.1, HY V4 Flash)
-        # with this class, under a different parameter name in each.
+        # Optionally freeze the n-gram embedding table (20.5B of Qwen4's 56B parameters), which the
+        # switch also leaves out of the weight sync (ActorWeights, trainer/fsdp/refit.py). Matched by
+        # module type: AutoModel builds the table of every model that has one (Qwen4, DeepSeek V4.1,
+        # HY V4 Flash) with this class, under a different parameter name in each.
         if freeze_ngram_embedding:
             from nemo_automodel.components.models.qwen3_8_flash_next.engram import (
                 Qwen3_8_FlashNextOwnerShardedEmbedding as NGramTable,

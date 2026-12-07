@@ -27,27 +27,31 @@
 
 set -euo pipefail
 
+# Slurm runs a spool copy of this script, so the repository is taken from MOLT_PATH or the
+# submit directory; the script's own directory is only the fallback for a direct `bash` run.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${MOLT_PATH:-${SLURM_SUBMIT_DIR:-$(cd "$SCRIPT_DIR/../../.." && pwd)}}"
 export MOLT_PATH="$REPO_ROOT"
 
 # GLM-5.2 (model_type=glm_moe_dsa, GlmMoeDsaForCausalLM): ~750B MLA+DSA MoE
 # (DeepSeek-V3.2-style sparse attention). 78 layers, 256 routed experts, MTP 1.
-# AutoModel custom MoE asserts TP=1. 36-node split: 32 actor/ref nodes (256 GPUs,
+# AutoModel custom MoE asserts TP=1. 36-node split: 32 actor nodes (256 GPUs,
 # EP256) + 4 vLLM rollout nodes (32 GPUs).
 export MODEL_PATH="${MODEL_PATH:?Set MODEL_PATH to the GLM-5.2 checkpoint.}"
 # TP MUST be 1 (custom MoE parallelizer). EP=256 = full non-PP world (dp16*cp16*tp1=256);
 # 256 experts / 256 = 1 expert/rank.
 export TP_SIZE="${TP_SIZE:-1}"
 export EP_SIZE="${EP_SIZE:-256}"
-# Activation checkpointing ON (safe under the hybridep MoE dispatcher; deterministic
-# recompute).
+# Activation checkpointing ON (full blocks).
 export GRAD_CHECKPOINT="${GRAD_CHECKPOINT-full}"
 # CP=16 (DSA is THD-native: the model-owned sharder flattens [B,S] and contiguous-shards
 # from seq_lens). It also sets the DP width: dp = world 256 / cp16 = 16, and a rollout
 # batch must supply at least one sample per DP group. At cp1 dp would be 256 while
 # ROLLOUT_BATCH_SIZE * N_SAMPLES is 64, which balance_experiences rejects outright.
 export CP_SIZE="${CP_SIZE:-16}"
+# MAX_LENGTH is the shared total-context budget (prompt + generation), used as both
+# data.max_len and vLLM max_model_len. It is the only generation bound: a turn may
+# use whatever context is left, and multi-turn agents accumulate history within it.
 export MAX_LENGTH="${MAX_LENGTH:-16384}"
 # Adam optimizer offload (fp32 master + Adam moments on CPU during the step).
 # Essential to fit the ~750B optimizer state off-GPU without PP.
@@ -58,50 +62,45 @@ export FSDP_CPU_OFFLOAD="${FSDP_CPU_OFFLOAD:-0}"
 
 # GLM-5.2 is a TEXT model (GlmMoeDsaForCausalLM, no vision) — no visual encoder.
 export FREEZE_VISUAL_ENCODER="${FREEZE_VISUAL_ENCODER:-0}"
-# Backend mirrors AutoModel's GLM-5.2 recipe: attn=tilelang drives the DSA
-# sparse-attention + indexer TileLang kernels (molt allows tilelang since the
-# _CUSTOM_ATTN_IMPLEMENTATIONS bump). linear=torch, experts=torch_mm (gmm absent);
-# molt already defaults rms_norm=torch_fp32, gate_precision=float32, rope_fusion=off
-# for non-te — all matching the recipe. dispatcher=torch: cross-node EP128 on this
-# fabric (hybridep/deepep internode need DOCA/IBGDA, unsupported here).
+# Backend mirrors AutoModel's GLM-5.2 recipe: attn=tilelang drives the DSA sparse-attention
+# and indexer TileLang kernels; linear=torch, experts=torch_mm. dispatcher=torch because EP256
+# spans nodes, where hybridep / deepep need DOCA / IBGDA: set MOLT_MOE_DISPATCHER on a fabric
+# that has it.
 export FSDP_ATTN_IMPLEMENTATION="${FSDP_ATTN_IMPLEMENTATION:-tilelang}"
 export MOLT_LINEAR_BACKEND="${MOLT_LINEAR_BACKEND:-torch}"
 export MOLT_MOE_EXPERTS="${MOLT_MOE_EXPERTS:-torch_mm}"
 export MOLT_MOE_DISPATCHER="${MOLT_MOE_DISPATCHER:-torch}"
 # GLM-5.2 is MLA (no GDN recurrent state) — no GDN prefill backend / mamba cache.
-# 50-step stability/correctness smoke. max_steps =
-# len(dataset)//rollout_batch * num_episodes = 50//1 * 1 = 50.
+# Bounded stability run: ceil(MAX_SAMPLES / ROLLOUT_BATCH_SIZE) × NUM_EPISODES updates,
+# 200 with these defaults on a dataset of at least 1600 rows.
 export LR="${LR:-2e-6}"
 # dp = 256/cp16 = 16, so both train.batch_size and rollout_batch x n_samples must be >= 16.
+# The defaults make one rollout batch one gradient step (8 × 8 = 64).
 export TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-64}"
 export ROLLOUT_BATCH_SIZE="${ROLLOUT_BATCH_SIZE:-8}"
 export N_SAMPLES_PER_PROMPT="${N_SAMPLES_PER_PROMPT:-8}"
 export MAX_SAMPLES="${MAX_SAMPLES:-1600}"
 export NUM_EPISODES="${NUM_EPISODES:-1}"
 export ASYNC_QUEUE_SIZE="${ASYNC_QUEUE_SIZE:-1}"
-# R3 rollout routing replay ON (automodel-r3 PR#2797 + molt --train.routing_replay).
+# Rollout routing replay ON (--train.routing_replay).
 export ROUTING_REPLAY="${ROUTING_REPLAY:-1}"
-# Chat agent (loopback OpenAI SDK harness), NOT the STEP runner.
-# Text math Env agent (GLM-5.2 is text-only; the VLM chat_geo3k agent does not apply).
+# Text math agent, a step runner (GLM-5.2 is text-only, so the geo3k agents do not apply).
 export AGENT_PATH="${AGENT_PATH:-/molt/examples/python/agents/math.py}"
 # Bounded run: don't persist a ~750B checkpoint (skip intermediate + final saves).
 export SAVE_STEPS="${SAVE_STEPS:-1000}"
 export DISABLE_FINAL_SAVE="${DISABLE_FINAL_SAVE:-1}"
-# Sparse pass@1 eval so the 50-step run isn't dominated by eval rollouts.
+# Sparse pass@1 eval so the run isn't dominated by eval rollouts.
 export EVAL_STEPS="${EVAL_STEPS:-25}"
 export EVAL_N_SAMPLES_PER_PROMPT="${EVAL_N_SAMPLES_PER_PROMPT:-1}"
 # Dynamic filtering OFF (zero-advantage groups pass through; stable throughput).
 export ENABLE_DYNAMIC_FILTERING="${ENABLE_DYNAMIC_FILTERING:-0}"
-# Per-turn generation cap. Unset = unlimited: each turn may use whatever context is
-# left, which is what the recipe is validated at (the multi-turn chat agent still
-# accumulates within MAX_LENGTH).
-# Actor/ref: 32 dedicated training nodes (256 GPUs, EP256) for the ~750B model
+# Actor: 32 dedicated training nodes (256 GPUs, EP256) for the ~750B model
 # (the fp32-faithful refit gather has a packed-expert full_tensor spike).
 export ACTOR_NODES="${ACTOR_NODES:-32}"
 # vLLM rollout on the other 4 nodes (32 GPUs). MoE-standard layout: 1 engine at
 # TP=32 with expert parallelism (enable_expert_parallel makes EP = TP = 32), so the
 # ~720B of experts shard EP32 (~45 GB/GPU) and MLA attention shards TP32. This is the
-# vLLM DeepSeek-V3-class MoE recipe and is what the smoke served. (PP is available via
+# vLLM DeepSeek-V3-class MoE recipe. (PP is available via
 # VLLM_PP_SIZE for dense models / comm-bound cases, but PP for RL rollout is unproven.)
 export VLLM_NUM_ENGINES="${VLLM_NUM_ENGINES:-1}"
 export VLLM_TP_SIZE="${VLLM_TP_SIZE:-32}"
@@ -114,10 +113,10 @@ export SAVE_ROOT="${SAVE_ROOT:-$REPO_ROOT/outputs/async-rl-glm5-2/run}"
 export WANDB_PROJECT="${WANDB_PROJECT:-molt_rl_glm5_2}"
 export WANDB_RUN_NAME="${WANDB_RUN_NAME:-glm5_2_$SLURM_JOB_ID}"
 
-# Idle-reaper exemption: async RL idles the actor GPUs during eval@0 and between
-# train steps, so without this the idle-GPU reaper kills the job. Pass the same
-# --comment on the initial submit and every chain successor so the whole chain is
-# exempt (EVAL_AT_START=1 especially needs it).
+# For clusters that end jobs whose GPUs sit idle: async RL idles the actor GPUs during a
+# start-of-run eval (EVAL_AT_START=1) and between train steps. This --comment asks for an
+# exemption; the script passes it to every chain successor below, and the first submit needs the
+# same `sbatch --comment=...` by hand. Other clusters ignore it.
 IDLE_EXEMPT_MINS="${IDLE_EXEMPT_MINS:-120}"
 SBATCH_COMMENT="${SBATCH_COMMENT:-$(printf '{"IdleGpuReaper":{"exemptIdleTimeMins":"%s","reason":"other","description":"Async RL VLM: actor GPUs idle during eval@0 and rollout between train steps"}}' "$IDLE_EXEMPT_MINS")}"
 
@@ -261,6 +260,8 @@ export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
 export RAY_USAGE_STATS_ENABLED=0
 export RAY_DISABLE_DOCKER_CPU_WARNING=1
 export VLLM_WORKER_MULTIPROC_METHOD="${VLLM_WORKER_MULTIPROC_METHOD:-spawn}"
+# These are this launcher's knobs, not vLLM settings. vLLM flags every VLLM_* variable it does not
+# define, so they are kept out of the job's environment here and unset again inside the container.
 export -n VLLM_NUM_ENGINES VLLM_TP_SIZE VLLM_GPU_MEMORY_UTILIZATION VLLM_MM_ENCODER_ATTN_BACKEND VLLM_GDN_PREFILL_BACKEND VLLM_MAMBA_SSM_CACHE_DTYPE VLLM_ATTENTION_BACKEND VLLM_ENFORCE_EAGER VLLM_DISTRIBUTED_EXECUTOR_BACKEND VLLM_ENABLE_EXPERT_PARALLEL
 
 # Mount the host's /dev/shm into the container. vLLM's multiproc executor uses
@@ -384,6 +385,7 @@ RL_ARGS=(
   $([ "${ROUTING_REPLAY:-1}" != 0 ] && echo --train.routing_replay || true)
   --actor.num_nodes "$ACTOR_NODES"
   --actor.num_gpus_per_node "$ACTOR_GPUS_PER_NODE"
+  # A reference model is built only for a KL to it (--algo.kl.ref model); these size it like the actor.
   --ref.num_nodes "$ACTOR_NODES"
   --ref.num_gpus_per_node "$ACTOR_GPUS_PER_NODE"
   --vllm.num_engines "$VLLM_NUM_ENGINES"
@@ -446,7 +448,7 @@ fi
 
 # A rollout spanning a weight broadcast can mix policy versions. The HTTP path
 # cannot mark that boundary, so PARTIAL_ROLLOUT=1 requires per-token IS correction;
-# it does not mask the old prefix.
+# it does not mask the old prefix. It also needs ROUTING_REPLAY=0: the trainer rejects the two together.
 if [ "${PARTIAL_ROLLOUT:-0}" = "1" ]; then
   RL_ARGS+=(--train.partial_rollout_enable)
 fi

@@ -25,18 +25,24 @@
 #SBATCH --overcommit
 #SBATCH --exclusive
 
+# Before you submit: replace the --account placeholder above, set MODEL_PATH, and run sbatch from the
+# repository root (or set MOLT_PATH). The image file and the paths that must be visible inside the
+# container are listed under "Before you submit a Slurm script" in docs/guide/pages/recipes.md.
+
 set -euo pipefail
 
+# Slurm runs a spool copy of this script, so the repository is taken from MOLT_PATH or the
+# submit directory; the script's own directory is only the fallback for a direct `bash` run.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${MOLT_PATH:-${SLURM_SUBMIT_DIR:-$(cd "$SCRIPT_DIR/../../.." && pwd)}}"
 export MOLT_PATH="$REPO_ROOT"
 
 # Qwen3.6-35B-A3B (Qwen3.5-MoE family). AutoModel's custom MoE parallelizer
 # asserts TP=1; EP shards the experts. CP uses the te-native CP path (attn=te):
-# the qwen3_5_moe VLM+CP pre-embed hook (automodel-r3) captures the image
+# the qwen3_5_moe VLM+CP pre-embed hook captures the image
 # embeddings before the CP shard, so VLM+CP works. cp is the innermost mesh axis,
 # so cp8 = 8 adjacent ranks = 1 node — the GDN linear-attn full-seq all-gather
-# stays on NVLink. Mesh: dp2 × cp8 × tp1 = 16 (2 nodes), EP8 over the cp group.
+# stays on NVLink. Mesh on the default actor node: dp1 × cp8 × tp1 = 8, EP8 over the cp group.
 export MODEL_PATH="${MODEL_PATH:?Set MODEL_PATH to the Qwen3.6-35B-A3B checkpoint.}"
 export TP_SIZE="${TP_SIZE:-1}"
 export EP_SIZE="${EP_SIZE:-8}"
@@ -44,12 +50,16 @@ export EP_SIZE="${EP_SIZE:-8}"
 # used by default here, which makes the expert routing/recompute
 # deterministic. The legacy torch dispatcher could drift the recomputed MoE
 # tensors and raise `CheckpointError: Recomputed values ... different metadata`.
+# GRAD_CHECKPOINT=none (or empty) turns it off.
 export GRAD_CHECKPOINT="${GRAD_CHECKPOINT-full}"
-# CP=8 (te-native CP path). dp = world 16 / cp8 = 2, and train.batch_size >= dp
+# CP=8 (te-native CP path). dp = actor GPUs 8 / cp8 = 1, and train.batch_size >= dp
 # holds. CP shards the 32K sequence to 4096 tok/rank (non-GDN; GDN layers all-gather
 # the full sequence intra-node) — CP is for activation memory / long context; te
 # works at any cp, including cp=1.
 export CP_SIZE="${CP_SIZE:-8}"
+# MAX_LENGTH is the total-context budget (prompt + generation), used as both data.max_len and
+# vLLM max_model_len. Unless MAX_NEW_TOKENS is set it is the only generation bound: a turn may
+# use whatever context is left, and multi-turn agents accumulate history within it.
 export MAX_LENGTH="${MAX_LENGTH:-32768}"
 # Offload OFF — fit te+CP8 via EP + CP + activation checkpointing (and, if it OOMs,
 # MOLT_MOE_RESHARD_AFTER_FWD=1, which reshards MoE experts after the forward). Adam
@@ -57,9 +67,14 @@ export MAX_LENGTH="${MAX_LENGTH:-32768}"
 # offload (FSDP_CPU_OFFLOAD) hits Qwen3.5-MoE upstream device-mismatch bugs.
 export OFFLOAD_OPTIMIZER="${OFFLOAD_OPTIMIZER:-0}"
 export FSDP_CPU_OFFLOAD="${FSDP_CPU_OFFLOAD:-0}"
+# ROLLOUT_BATCH_SIZE = prompts per rollout batch; TRAIN_BATCH_SIZE = trajectories per gradient step.
+# The defaults make one rollout batch one step (8 × 8 = 64). With FORCE_ON_POLICY=0 keep
+# ROLLOUT_BATCH_SIZE × N_SAMPLES_PER_PROMPT >= TRAIN_BATCH_SIZE: incomplete accumulation windows are dropped.
 export TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-64}"
 export ROLLOUT_BATCH_SIZE="${ROLLOUT_BATCH_SIZE:-8}"
 export N_SAMPLES_PER_PROMPT="${N_SAMPLES_PER_PROMPT:-8}"
+# Finished rollout batches that may wait for the trainer. At 1 the next batch is generated while
+# the trainer works on the current one; raise it to let rollout run further ahead.
 export ASYNC_QUEUE_SIZE="${ASYNC_QUEUE_SIZE:-1}"
 # 0.85, not vLLM's 0.95 default: with the unlimited per-turn token budget this
 # recipe ships, 0.95 leaves the engine no headroom for the weight-refit
@@ -81,12 +96,10 @@ export MAX_SAMPLES="${MAX_SAMPLES:-65536}"
 # signal for save_best decisions.
 export EVAL_N_SAMPLES_PER_PROMPT="${EVAL_N_SAMPLES_PER_PROMPT:-1}"
 
-# Per-turn generation cap. With multi-turn rollouts (max_turns × max_new_tokens
-# accumulates across turns within MAX_LENGTH), keep this large enough that turn-1
-# rarely truncates — observed truncated_rate ≈ 60% with 2048, ≈ 20% with 4096.
-# Unset by default (a turn is then bounded only by the REMAINING context, so it can ask for
-# ~MAX_LENGTH tokens); set it when a straggler decoding alone in the rollout tail generates
-# long enough to outlive the transport's read timeout.
+# Per-turn generation cap. With multi-turn rollouts (max_turns × max_new_tokens accumulates
+# within MAX_LENGTH) keep it large enough that the first turn rarely truncates. Unset by default:
+# a turn is then bounded only by the remaining context (up to ~MAX_LENGTH tokens); set it when a
+# straggler decoding alone in the rollout tail outlives the transport's read timeout.
 export MAX_NEW_TOKENS="${MAX_NEW_TOKENS-}"
 
 # Stable SAVE_ROOT (no $SLURM_JOB_ID) so resubmits can resume via LOAD_ENABLE=1.
@@ -94,12 +107,10 @@ export SAVE_ROOT="${SAVE_ROOT:-$REPO_ROOT/outputs/async-visual-rl-qwen3-6/run}"
 export WANDB_PROJECT="${WANDB_PROJECT:-molt_visual_rl_qwen3_6}"
 export WANDB_RUN_NAME="${WANDB_RUN_NAME:-qwen3_6_visual_$SLURM_JOB_ID}"
 
-# Idle-reaper exemption: async RL idles the actor GPUs during the eval@0
-# rollout and between train steps, so the Occupied Idle Job Reaper would kill
-# the job at ~30-40 min idle. exemptIdleTimeMins covers the worst-case eval@0 +
-# cold-start window (cap is policy-defined). Pass the same --comment on the
-# initial submit and to every chain successor below so the whole chain is
-# exempt. EVAL_AT_START=1 in particular needs this (rollout-only eval@0).
+# For clusters that end jobs whose GPUs sit idle: async RL idles the actor GPUs during a
+# start-of-run eval (EVAL_AT_START=1) and between train steps. This --comment asks for an
+# exemption; the script passes it to every chain successor below, and the first submit needs the
+# same `sbatch --comment=...` by hand. Other clusters ignore it.
 IDLE_EXEMPT_MINS="${IDLE_EXEMPT_MINS:-120}"
 SBATCH_COMMENT="${SBATCH_COMMENT:-$(printf '{"IdleGpuReaper":{"exemptIdleTimeMins":"%s","reason":"other","description":"Async RL VLM: actor GPUs idle during eval@0 and rollout between train steps"}}' "$IDLE_EXEMPT_MINS")}"
 
@@ -214,16 +225,13 @@ VLLM_ATTENTION_BACKEND="${VLLM_ATTENTION_BACKEND:-}"
 VLLM_ENFORCE_EAGER="${VLLM_ENFORCE_EAGER:-1}"
 VLLM_DISTRIBUTED_EXECUTOR_BACKEND="${VLLM_DISTRIBUTED_EXECUTOR_BACKEND:-mp}"
 VLLM_ENABLE_EXPERT_PARALLEL="${VLLM_ENABLE_EXPERT_PARALLEL:-1}"
-# Rollout-only speedups, isolation-tested on qwen3.6:
-#  * ENABLE_PREFIX_CACHING=1 slashes multi-turn re-prefill (sibling rollouts share the
-#    prompt prefix within a step), but OFF by default: cached blocks outlive a weight
-#    update, so a rollout can be served KV computed under the previous policy. It brings
-#    the vllm_kl drift forward by ~10 steps and multiplies it 2-3x (4.5e-3 vs 2.8e-4 at
-#    step 16). It is not the whole story — the drift still appears without it, later and
-#    smaller — so leaving it off buys headroom, not a fix.
-#  * MTP (draft auto-detected from the checkpoint's MTP head; ~5x faster generation)
-#    is clean ONLY standalone — it corrupts rollout logprobs with ROUTING_REPLAY
-#    (capture misaligns) and with prefix caching (KV rollback vs cached blocks).
+# Rollout-only speedups:
+#  * Prefix caching cuts the multi-turn re-prefill. It is ON whenever ROUTING_REPLAY=1 (the
+#    default): vLLM's routed-experts capture needs it, so the trainer turns it on.
+#    ENABLE_PREFIX_CACHING decides only for ROUTING_REPLAY=0, and is off there because it makes
+#    the rollout / trainer log-prob drift arrive sooner and larger.
+#  * MTP (draft auto-detected from the checkpoint's MTP head) needs ROUTING_REPLAY=0 and prefix
+#    caching off: either one corrupts its rollout log-probs, and the trainer rejects the pair.
 MTP_NUM_SPECULATIVE_TOKENS="${MTP_NUM_SPECULATIVE_TOKENS:-0}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-0}"
 # AutoModel actor side: 1 dedicated node, TP+EP+CP for MoE actors.
@@ -250,9 +258,8 @@ EPS_CLIP_LOW="${EPS_CLIP_LOW:-0.2}"
 EPS_CLIP_HIGH="${EPS_CLIP_HIGH:-0.28}"
 TEMPERATURE="${TEMPERATURE:-1.0}"
 DISABLE_FINAL_SAVE="${DISABLE_FINAL_SAVE:-0}"
-# On-policy: each multi-turn rollout is consumed in a single optimizer step
-# (matches the omni3 run). Requires MAX_EPOCHS=1. Set FORCE_ON_POLICY=0 to fall
-# back to grad-accum windows.
+# On-policy: each multi-turn rollout is consumed in a single optimizer step.
+# Requires MAX_EPOCHS=1. Set FORCE_ON_POLICY=0 to fall back to grad-accum windows.
 FORCE_ON_POLICY="${FORCE_ON_POLICY:-1}"
 
 test -f "$CONTAINER_IMAGE"
@@ -265,6 +272,8 @@ export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
 export RAY_USAGE_STATS_ENABLED=0
 export RAY_DISABLE_DOCKER_CPU_WARNING=1
 export VLLM_WORKER_MULTIPROC_METHOD="${VLLM_WORKER_MULTIPROC_METHOD:-spawn}"
+# These are this launcher's knobs, not vLLM settings. vLLM flags every VLLM_* variable it does not
+# define, so they are kept out of the job's environment here and unset again inside the container.
 export -n VLLM_NUM_ENGINES VLLM_TP_SIZE VLLM_GPU_MEMORY_UTILIZATION VLLM_MM_ENCODER_ATTN_BACKEND VLLM_GDN_PREFILL_BACKEND VLLM_MAMBA_SSM_CACHE_DTYPE VLLM_ATTENTION_BACKEND VLLM_ENFORCE_EAGER VLLM_DISTRIBUTED_EXECUTOR_BACKEND VLLM_ENABLE_EXPERT_PARALLEL
 
 # Mount the host's /dev/shm into the container. vLLM's multiproc executor uses
@@ -291,7 +300,7 @@ ip_head="$head_ip:$RAY_PORT"
 # is plumbed through --vllm.attention_backend → EngineArgs instead. The MoE-side
 # FlashInfer fallback still uses an env var (VLLM_USE_FLASHINFER_MOE_FP16=0) for now.
 # expandable_segments reduces fragmentation when long generations push the
-# 30B colocated actor+ref close to 80GB.
+# 30B actor close to 80GB.
 ray_env="unset VLLM_NUM_ENGINES VLLM_TP_SIZE VLLM_GPU_MEMORY_UTILIZATION VLLM_MM_ENCODER_ATTN_BACKEND VLLM_GDN_PREFILL_BACKEND VLLM_MAMBA_SSM_CACHE_DTYPE VLLM_ATTENTION_BACKEND VLLM_ENFORCE_EAGER VLLM_DISTRIBUTED_EXECUTOR_BACKEND VLLM_ENABLE_EXPERT_PARALLEL; cd /molt && export HF_HOME=/root/.cache/huggingface TOKENIZERS_PARALLELISM=true RAY_USAGE_STATS_ENABLED=0 RAY_DISABLE_DOCKER_CPU_WARNING=1 VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_USE_FLASHINFER_MOE_FP16=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True MAX_AGENT_TURNS=${MAX_AGENT_TURNS:-10} LOAD_MODEL_ONLY=${LOAD_MODEL_ONLY:-0} NCCL_ASYNC_ERROR_HANDLING=${NCCL_ASYNC_ERROR_HANDLING:-1} TORCH_NCCL_BLOCKING_WAIT=${TORCH_NCCL_BLOCKING_WAIT:-0} TORCH_NCCL_TRACE_BUFFER_SIZE=${TORCH_NCCL_TRACE_BUFFER_SIZE:-2000} CUDNN_PATH=/usr/local/lib/python3.12/dist-packages/nvidia/cudnn LD_LIBRARY_PATH=/usr/local/lib/python3.12/dist-packages/nvidia/cudnn/lib:\${LD_LIBRARY_PATH:-} NVTE_FUSED_ATTN=${NVTE_FUSED_ATTN:-1} NVTE_FLASH_ATTN=${NVTE_FLASH_ATTN:-0} MOLT_MOE_DISPATCHER=${MOLT_MOE_DISPATCHER:-hybridep} MOLT_MOE_RESHARD_AFTER_FWD=${MOLT_MOE_RESHARD_AFTER_FWD:-} MOLT_GATE_PRECISION=${MOLT_GATE_PRECISION:-float32} MOLT_FSDP_DEBUG_GRADS=${MOLT_FSDP_DEBUG_GRADS:-} MOLT_FSDP_DEBUG_GRADS_FILTER=${MOLT_FSDP_DEBUG_GRADS_FILTER:-} MOLT_FSDP_DEBUG_GRADS_TOPK=${MOLT_FSDP_DEBUG_GRADS_TOPK:-8}${EXTRA_PYTHONPATH_EXPORT}"
 
 srun --nodes=1 --ntasks=1 -w "$head_node" "${CONTAINER_ARGS[@]}" bash -lc "
@@ -390,6 +399,7 @@ RL_ARGS=(
   $([ "${ROUTING_REPLAY:-1}" != 0 ] && echo --train.routing_replay || true)
   --actor.num_nodes "$ACTOR_NODES"
   --actor.num_gpus_per_node "$ACTOR_GPUS_PER_NODE"
+  # A reference model is built only for a KL to it (--algo.kl.ref model); these size it like the actor.
   --ref.num_nodes "$ACTOR_NODES"
   --ref.num_gpus_per_node "$ACTOR_GPUS_PER_NODE"
   --vllm.num_engines "$VLLM_NUM_ENGINES"
@@ -455,7 +465,7 @@ fi
 
 # A rollout spanning a weight broadcast can mix policy versions. The HTTP path
 # cannot mark that boundary, so PARTIAL_ROLLOUT=1 requires per-token IS correction;
-# it does not mask the old prefix.
+# it does not mask the old prefix. It also needs ROUTING_REPLAY=0: the trainer rejects the two together.
 if [ "${PARTIAL_ROLLOUT:-0}" = "1" ]; then
   RL_ARGS+=(--train.partial_rollout_enable)
 fi

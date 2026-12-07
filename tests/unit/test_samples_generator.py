@@ -115,7 +115,7 @@ def test_generate_samples_returns_batch_as_rollouts_finish_and_keeps_pool_satura
     # Pool stays saturated: 5 dispatched up front, then one refill per completion →
     # 7 dispatched total, the 4 unclaimed rollouts stay in flight for the next call.
     assert prompts_dispatched == 7
-    assert [handle.group_id for handle in generator._inflight_rollouts] == ["p3", "p4", "p5", "p6"]
+    assert [handle.group_id for handle in generator._inflight_groups] == ["p3", "p4", "p5", "p6"]
     assert generator._finished_samples == []
     # No drops and no dynamic filtering → no rollout metrics emitted.
     assert rollout_metrics == {}
@@ -139,7 +139,7 @@ def test_generate_samples_emits_short_batch_when_dataloader_exhausted(monkeypatc
     assert [sample.group_ids[0] for sample in samples] == ["p0", "p1"]
     assert prompts_dispatched == 2
     assert exhausted is True
-    assert generator._inflight_rollouts == []
+    assert generator._inflight_groups == []
 
 
 def _wire_eval_generator(generator, monkeypatch, num_prompts):
@@ -209,7 +209,7 @@ def test_generate_samples_pool_persists_across_calls(monkeypatch):
     # (p3-p5) — vLLM never drained between steps — and the pool is topped back up.
     assert [sample.group_ids[0] for sample in second] == ["p3", "p4", "p5"]
     assert prompts_dispatched == 3  # only the 3 refills, not a fresh batch of 5
-    assert [handle.group_id for handle in generator._inflight_rollouts] == ["p6", "p7", "p8", "p9"]
+    assert [handle.group_id for handle in generator._inflight_groups] == ["p6", "p7", "p8", "p9"]
 
 
 def test_generate_samples_terminates_when_dataset_not_divisible_by_batch(monkeypatch):
@@ -242,7 +242,7 @@ def test_generate_samples_terminates_when_dataset_not_divisible_by_batch(monkeyp
     assert [s.group_ids[0] for s in third] == ["p6"]
     assert exhausted1 is False and exhausted2 is False
     assert exhausted3 is True
-    assert generator._inflight_rollouts == [] and generator._finished_samples == []
+    assert generator._inflight_groups == [] and generator._finished_samples == []
 
 
 def test_generate_samples_drops_epoch_tail_smaller_than_dp_groups(monkeypatch):
@@ -356,7 +356,7 @@ def test_generate_samples_stops_once_a_whole_pool_of_rollouts_failed(monkeypatch
 
     # Every rollout failing in the runner stops the run after one pool: 3 prompts x 2 rollouts.
     monkeypatch.setattr(samples_generator.ray, "get", lambda handle: [(None, "runner_error")] * 2)
-    with pytest.raises(RuntimeError, match="6 rollouts failed in a row"):
+    with pytest.raises(RuntimeError, match="6 rollouts failed with no group accepted in between"):
         generator.generate_samples()
 
 
@@ -378,13 +378,13 @@ def test_generate_samples_stops_once_a_whole_pool_fails_after_an_accepted_group(
         lambda handle: [(_sample("p0"), None)] if handle.group_id == "p0" else [(None, "runner_error")],
     )
 
-    with pytest.raises(RuntimeError, match="3 rollouts failed in a row"):
+    with pytest.raises(RuntimeError, match="3 rollouts failed with no group accepted in between"):
         generator.generate_samples()
     assert len(list(generator._dataloader_iter)) == 95  # p0-p4 went out: the rest of the dataset is untouched
 
 
-def test_generate_samples_goes_on_while_rollouts_work_between_failed_ones(monkeypatch):
-    """The guard counts rollouts that fail in a row, not all of them: an accepted group ends the streak."""
+def test_generate_samples_goes_on_while_groups_are_accepted_between_failed_ones(monkeypatch):
+    """The guard counts the rollouts that failed since a group was last accepted, not all of them."""
     generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=4, n_samples_per_prompt=1, vllm_generate_batch_size=2),
@@ -407,9 +407,8 @@ def test_generate_samples_goes_on_while_rollouts_work_between_failed_ones(monkey
     assert rollout_metrics["rollout/dropped/runner_error"] == 3.0  # more than one pool (2) in all
 
 
-def test_generate_samples_goes_on_while_working_rollouts_are_dropped_between_failed_ones(monkeypatch):
-    """A group that ran without a failure and was dropped for another reason ends the streak too: the
-    environment works, even though no group is accepted."""
+def test_generate_samples_stops_when_no_group_is_accepted_between_failed_rollouts(monkeypatch):
+    """Groups dropped for another reason do not hide an outage: with none accepted, the failures add up."""
     generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=3, n_samples_per_prompt=1, vllm_generate_batch_size=2),
@@ -425,10 +424,8 @@ def test_generate_samples_goes_on_while_working_rollouts_are_dropped_between_fai
         lambda handle: [(None, "runner_error" if int(handle.group_id[1:]) % 2 else "no_action_tokens")],
     )
 
-    samples, rollout_metrics, _, exhausted = generator.generate_samples()
-
-    assert samples == [] and exhausted
-    assert rollout_metrics["rollout/dropped/runner_error"] == 5.0  # more than one pool (2), never two in a row
+    with pytest.raises(RuntimeError, match="2 rollouts failed with no group accepted in between"):
+        generator.generate_samples()
 
 
 def test_generate_samples_stops_when_every_group_loses_a_rollout(monkeypatch):
@@ -446,7 +443,7 @@ def test_generate_samples_stops_when_every_group_loses_a_rollout(monkeypatch):
         samples_generator.ray, "get", lambda handle: [(_sample(handle.group_id), None), (None, "runner_error")]
     )
 
-    with pytest.raises(RuntimeError, match="6 rollouts failed in a row"):
+    with pytest.raises(RuntimeError, match="6 rollouts failed with no group accepted in between"):
         generator.generate_samples()
 
 
@@ -688,7 +685,7 @@ def test_without_partial_rollout_the_pool_holds_one_batch_and_drains(monkeypatch
 
     assert [sample.group_ids[0] for sample in samples] == ["p0", "p1", "p2"]
     assert prompts_dispatched == 3  # capacity 5, but only the batch's 3 prompts go out
-    assert generator._inflight_rollouts == []  # pool drained: the refit sees no in-flight rollout
+    assert generator._inflight_groups == []  # pool drained: the refit sees no in-flight rollout
 
 
 def test_prompts_drained_flags_the_spent_epoch_while_rollouts_are_still_in_flight(monkeypatch):
@@ -714,7 +711,7 @@ def test_prompts_drained_flags_the_spent_epoch_while_rollouts_are_still_in_fligh
         _, _, dispatched, exhausted = generator.generate_samples()
         dispatched_total += dispatched
         assert generator.prompts_drained is (dispatched_total == 20)
-        if generator.prompts_drained and generator._inflight_rollouts:
+        if generator.prompts_drained and generator._inflight_groups:
             drained_with_pool = True  # the spent-loader / non-empty-pool state the fix is about
         if exhausted:
             break

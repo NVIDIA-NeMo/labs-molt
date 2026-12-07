@@ -27,13 +27,15 @@
 
 set -euo pipefail
 
+# Slurm runs a spool copy of this script, so the repository is taken from MOLT_PATH or the
+# submit directory; the script's own directory is only the fallback for a direct `bash` run.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${MOLT_PATH:-${SLURM_SUBMIT_DIR:-$(cd "$SCRIPT_DIR/../../.." && pwd)}}"
 export MOLT_PATH="$REPO_ROOT"
 
 # Nemotron Omni3 (NemotronH_Nano_Omni_Reasoning_V3) — VLM with a RADIO vision
 # encoder + NemotronH hybrid Mamba2/Attention MoE LLM. Visual multi-turn tool-use
-# RL on geo3k, 4 nodes (2 actor DP2 + 2 vLLM), Adam.
+# RL on geo3k: 2 actor nodes (DP2) and four TP2 vLLM engines (8 GPUs), Adam.
 
 # --- Native AutoModel path ---------------------------------------------------
 # Omni3 registers in AutoModel as the native NemotronOmniForConditionalGeneration
@@ -245,6 +247,8 @@ export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
 export RAY_USAGE_STATS_ENABLED=0
 export RAY_DISABLE_DOCKER_CPU_WARNING=1
 export VLLM_WORKER_MULTIPROC_METHOD="${VLLM_WORKER_MULTIPROC_METHOD:-spawn}"
+# These are this launcher's knobs, not vLLM settings. vLLM flags every VLLM_* variable it does not
+# define, so they are kept out of the job's environment here and unset again inside the container.
 export -n VLLM_NUM_ENGINES VLLM_TP_SIZE VLLM_GPU_MEMORY_UTILIZATION VLLM_MM_ENCODER_ATTN_BACKEND VLLM_GDN_PREFILL_BACKEND VLLM_ATTENTION_BACKEND VLLM_ENFORCE_EAGER VLLM_DISTRIBUTED_EXECUTOR_BACKEND VLLM_ENABLE_EXPERT_PARALLEL
 
 # Mount the host's /dev/shm into the container. vLLM's multiproc executor uses

@@ -19,9 +19,9 @@ Details: `.agents/skills/simplicity-first` (invoke before any code change).
 
 ## Comments
 
-Concise "why" only, 2-4 lines, written for an external reader: no job ids,
-commit hashes, single-run metrics, or internal cluster paths; keep upstream
-issue/PR links.
+Write the "why", cleanly, for an external reader. There is no fixed length: as
+many lines as the reason takes, and no more. No job ids, commit hashes,
+single-run metrics, or internal cluster paths; keep upstream issue/PR links.
 
 ## Layout
 

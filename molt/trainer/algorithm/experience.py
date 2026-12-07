@@ -129,18 +129,15 @@ class Experience:
     group_ids: list[str] = field(default_factory=list)
     rollout_ids: list[str] = field(default_factory=list)
 
-    # Distributed rollout: when set, the heavy tensors below (HEAVY_FIELDS) live in the object
-    # store — produced and kept on the runner that generated the sample — and this holds the ref
-    # to them. The lightweight fields (masks, rewards, ids, info) stay in place, so the controller
-    # groups, scores and length-balances the sample without ever fetching its images. `reload()`
-    # restores the heavy tensors on whichever rank consumes the sample. None once the sample is local.
+    # Lazy samples: when set, the HEAVY_FIELDS live in the object store of the runner that generated
+    # the sample, and this is the ref to them. The controller groups, scores and length-balances on the
+    # light fields without fetching an image; `reload()` brings the heavy ones straight from the runner
+    # to the rank that trains on the sample. None once the sample is local.
     heavy_ref: Any = None
 
-    # The fields offloaded to `heavy_ref` — everything the training forward needs (image bytes +
-    # pixel_values, token ids, rollout routing) but the controller's advantage/length-balance logic
-    # does not, so they never reach the controller. Rule: keep only what the controller reads light;
-    # offload the rest (a byte-embedded `images` dataset column can be large). `rollout_log_probs`
-    # stays light: with --algo.kl.ref rollout the controller reads it as the KL reference.
+    # What the training forward needs and the controller does not: image bytes and pixel_values,
+    # token ids, rollout routing. `rollout_log_probs` stays light: with --algo.kl.ref rollout the
+    # controller reads it as the KL reference.
     HEAVY_FIELDS = (
         "sequences",
         "attention_mask",
@@ -152,10 +149,8 @@ class Experience:
     )
 
     def offload(self) -> "Experience":
-        """Move this sample's heavy fields into the object store (on the producing runner) and keep
-        only a ref, so the controller ships a handle, not images. Returns self. Undo with `reload()`.
-        Idempotent (like `reload()`): a no-op if already offloaded, so a second call never re-puts the
-        now-nulled fields and overwrites the ref."""
+        """Move the heavy fields into the object store and keep only the ref (see heavy_ref). Returns
+        self. A no-op if already offloaded: a second put would store the emptied fields."""
         if self.heavy_ref is not None:
             return self
         heavy = {name: getattr(self, name) for name in self.HEAVY_FIELDS}
@@ -165,8 +160,7 @@ class Experience:
         return self
 
     def reload(self) -> "Experience":
-        """Restore the heavy fields from the object store — fetched peer-to-peer from wherever they
-        live (the producing runner), never via the controller. Idempotent: a no-op if already local."""
+        """Restore the heavy fields from the object store (see heavy_ref). A no-op if already local."""
         if self.heavy_ref is not None:
             heavy = ray.get(self.heavy_ref)
             for name, value in heavy.items():

@@ -198,6 +198,7 @@ class SFTTrainer:
             if cp_context_stack is not None:
                 cp_context_stack.close()
         if backward:
+            # A no-op until the window's last microbatch: the strategy counts the calls.
             self.strategy.optimizer_step(self.optimizer, self.model, self.scheduler)
 
         # Reported loss is a plain per-token mean, decoupled from the gradient

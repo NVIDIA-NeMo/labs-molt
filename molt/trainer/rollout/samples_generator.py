@@ -228,7 +228,7 @@ class SamplesGenerator:
             # post-resume batch ships without waiting for a full fresh generation. Consumed once.
             self._finished_samples: List[Experience] = list(getattr(self, "_resumed_samples", None) or [])
             self._resumed_samples = None
-            self._inflight_rollouts: List = []
+            self._inflight_groups: List = []
 
         groups_per_batch = self.args.rollout.batch_size
         inflight_capacity = getattr(self.args.rollout, "vllm_generate_batch_size", None) or groups_per_batch
@@ -241,7 +241,7 @@ class SamplesGenerator:
         prompts_dispatched = 0
         groups_accepted = 0
         groups_completed = 0
-        failed_in_a_row = 0  # rollouts that failed in their runner since a group last worked
+        failed_since_accepted = 0  # rollouts that failed in their runner since a group was last accepted
         stalled_s = 0  # how long the wait below has gone without a finished rollout
         drop_counts: Dict[str, int] = defaultdict(int)
         score_stats: Dict[str, float] = defaultdict(float)  # pre-DAPO-filter score stats
@@ -250,39 +250,39 @@ class SamplesGenerator:
         )
 
         while finished_group_count() < groups_per_batch:
-            # Refill so the runner pool keeps `inflight_capacity` rollouts in flight (engines stay saturated).
-            free_slots = inflight_capacity - len(self._inflight_rollouts)
+            # Refill so the runner pool keeps `inflight_capacity` prompt groups in flight (engines stay saturated).
+            free_slots = inflight_capacity - len(self._inflight_groups)
             if not partial_rollout:  # never more outstanding than this batch still needs: the pool ends empty
-                free_slots = min(free_slots, groups_per_batch - finished_group_count() - len(self._inflight_rollouts))
+                free_slots = min(free_slots, groups_per_batch - finished_group_count() - len(self._inflight_groups))
             if free_slots > 0 and self._dataloader_iter is not None:
                 prompts, labels, images, tools, dataloader_exhausted = _collect_prompt_batch(
                     self._dataloader_iter, free_slots
                 )
                 prompts_dispatched += len(prompts)
                 if prompts:
-                    self._inflight_rollouts.extend(
+                    self._inflight_groups.extend(
                         self._dispatch_to_agent_runners(prompts, labels, images=images, tools=tools, **generate_kwargs)
                     )
                 if dataloader_exhausted:
                     self._dataloader_iter = None
                     logger.info("Prompt dataloader is exhausted.")
 
-            if not self._inflight_rollouts:
+            if not self._inflight_groups:
                 break  # dataloader drained and pool empty — emit whatever finished
 
-            # Take the first rollout to finish; the slow ones keep generating in vLLM. The rollout client
+            # Take the first group to finish; the slow ones keep generating in vLLM. The rollout client
             # has no timeout, so a wedged engine, agent or grader would wait here in silence: say so.
-            ready, self._inflight_rollouts = ray.wait(self._inflight_rollouts, num_returns=1, timeout=600)
+            ready, self._inflight_groups = ray.wait(self._inflight_groups, num_returns=1, timeout=600)
             stalled_s = 0 if ready else stalled_s + 600
             if stalled_s:
-                logger.warning(f"No rollout finished in {stalled_s} s; {len(self._inflight_rollouts)} in flight.")
-            for finished_rollout in ready:
+                logger.warning(f"No rollout finished in {stalled_s} s; {len(self._inflight_groups)} in flight.")
+            for finished_group in ready:
                 groups_completed += 1
                 # Dropped groups (filtered, or short of a rollout) come back empty; their
                 # slot is refilled with a fresh prompt on the next iteration.
                 failed_before = drop_counts.get("runner_error", 0)
                 group_samples = self._filter_group(
-                    finished_rollout,
+                    finished_group,
                     dynamic_filtering,
                     drop_counts,
                     score_stats=score_stats,
@@ -293,15 +293,15 @@ class SamplesGenerator:
                     self._finished_samples.extend(group_samples)
                     groups_accepted += 1
                     progress.update(1)
-                # A whole pool of rollouts failed in the runners while no group worked: the agent, router or
-                # an engine is broken. Refilling would only drain the dataset and export an untrained model.
-                # A group that is accepted, or runs without a failure and is filtered out, ends the streak.
+                # A whole pool of rollouts failed in the runners with no group accepted in between, at the
+                # start of a batch or in the middle of one: the agent, router or an engine is broken.
+                # Refilling would only drain the dataset and export an untrained model.
                 failed_in_group = drop_counts.get("runner_error", 0) - failed_before
-                failed_in_a_row = 0 if group_samples or not failed_in_group else failed_in_a_row + failed_in_group
+                failed_since_accepted = 0 if group_samples else failed_since_accepted + failed_in_group
                 n_samples = generate_kwargs.get("n_samples_per_prompt", self.args.rollout.n_samples_per_prompt)
-                if failed_in_a_row >= inflight_capacity * n_samples:
+                if failed_since_accepted >= inflight_capacity * n_samples:
                     raise RuntimeError(
-                        f"{failed_in_a_row} rollouts failed in a row. The cause is in "
+                        f"{failed_since_accepted} rollouts failed with no group accepted in between. The cause is in "
                         "the '[runner] dropping failed rollout' lines of the log."
                     )
         progress.close()
@@ -313,8 +313,8 @@ class SamplesGenerator:
         if dynamic_filtering and groups_completed:
             rollout_metrics["dynamic_filtering_pass_rate"] = groups_accepted / groups_completed * 100
         # Pre-filter stats: the model's TRUE judge pass rate over ALL scored rollouts, BEFORE DAPO
-        # drops uniform groups. (post-filter `reward`/`pivotrl_correct` only covers kept MIXED groups
-        # ~0.5-0.65 by construction, so it hides the real pass rate + the all-pass saturation.)
+        # drops uniform groups. (The post-filter `reward` only covers the kept MIXED groups, so it
+        # hides the real pass rate + the all-pass saturation.)
         if score_stats.get("score_n", 0) > 0:
             rollout_metrics["rollout/pre_filter_mean_score"] = score_stats["score_sum"] / score_stats["score_n"]
         if score_stats.get("groups", 0) > 0:
@@ -335,7 +335,7 @@ class SamplesGenerator:
         self._finished_samples = leftover_samples
 
         # Exhausted only once the dataloader is done AND nothing is buffered or in flight.
-        exhausted = self._dataloader_iter is None and not self._finished_samples and not self._inflight_rollouts
+        exhausted = self._dataloader_iter is None and not self._finished_samples and not self._inflight_groups
         self._round_exhausted = exhausted
         if exhausted and batch_samples:
             # An epoch tail with fewer samples than DP groups cannot spread across the actor
@@ -372,7 +372,7 @@ class SamplesGenerator:
 
     def _filter_group(
         self,
-        finished_rollout,
+        finished_group,
         dynamic_filtering: bool,
         drop_counts: Dict[str, int],
         score_stats: Dict[str, float] | None = None,
@@ -393,7 +393,7 @@ class SamplesGenerator:
         # kept on the runner behind heavy_ref) or reported a drop reason — the controller only
         # tallies drops and applies the group-level DAPO filter here (both meta-only).
         group_samples: List[Experience] = []
-        for experience, drop_reason in ray.get(finished_rollout):
+        for experience, drop_reason in ray.get(finished_group):
             if experience is not None:
                 group_samples.append(experience)
             elif drop_reason is not None:
@@ -442,7 +442,8 @@ class SamplesGenerator:
 
         Dispatches num_prompts across the runner actors (which generate through the
         vllm-router), collects all results, and returns. When dynamic_filtering is
-        enabled, filtered prompts are replaced with new ones.
+        enabled, filtered prompts are replaced with new ones. Eval is the caller today, without
+        filtering; training streams its batches through ``generate_samples``.
         """
         prompts_consumed = 0
         accepted_experiences: List[Experience] = []
@@ -495,10 +496,10 @@ class SamplesGenerator:
         self, prompts: List[str], labels: List[str], *, images: List = None, tools: List = None, **generate_kwargs
     ) -> List:
         """Round-robin each ROLLOUT onto the runner actors and re-join a prompt's rollouts into
-        one ref per group, consumed by the streaming loop / filtering / experience maker exactly
-        as before. Per-rollout (not per-group) dispatch: a runner's event loop is shared by all its
-        in-flight rollouts (grading, image processing and blocking tool calls run in-process), so
-        a group's N rollouts land on N runners instead of one."""
+        one ref per group, which the training loop and the eval path consume. Per-rollout (not
+        per-group) dispatch: a runner's event loop is shared by all its in-flight rollouts (grading,
+        image processing and blocking tool calls run in-process), so a group's N rollouts land on N
+        runners instead of one."""
         sampling_params = SamplingParams(
             temperature=generate_kwargs.get("temperature", 1.0),
             top_p=generate_kwargs.get("top_p", 1.0),

@@ -32,7 +32,7 @@ def resolve_ac_mode(value: Union[bool, str, None]) -> Union[bool, str]:
     ``--…gradient_checkpoint`` -> ``"full"``, or an explicit mode string.
     ``"full"``/``"true"`` -> ``True`` (full-block AC, the value every
     AutoModel MoE/deepep recipe uses), ``"selective"`` -> per-op AC, and
-    falsy words -> ``False``. Used by BOTH the MoE path (actor.py ->
+    falsy words -> ``False``. Used by BOTH the MoE path (base.py ->
     DistributedSetup) and the dense/HF path (strategy.py -> FSDP2Config) so they
     never disagree on the AC mode.
     """
@@ -51,12 +51,14 @@ def compute_approx_kl(
     kl_ref: str = "model",
 ) -> torch.Tensor:
     """
-    Compute the approximate KL divergence between two distributions.
-    Schulman blog: http://joschu.net/blog/kl-approx.html
+    Per-token KL estimate from the two log-probs of the sampled token; the comments below write
+    p for ``log_probs`` and q for ``log_probs_base``. Schulman blog: http://joschu.net/blog/kl-approx.html
 
     Args:
         log_probs: Log probabilities of the new distribution.
         log_probs_base: Log probabilities of the base distribution.
+        kl_estimator: --algo.kl.estimator -- "k1" the signed log-ratio (unclamped), "k2" half its
+            square, "k3" the unbiased non-negative estimator; k2 and k3 are bounded at 10.
         kl_ref: --algo.kl.ref -- "model" (a frozen reference; the policy sampled the tokens) or
             "rollout" (the reference itself sampled them). k3 is unbiased for the KL from the sampler
             to the other side, so its form follows this.
@@ -124,13 +126,10 @@ def log_probs_from_logits(logits: torch.Tensor, labels: torch.Tensor, temperatur
         except ImportError:
             pass
 
-    # Chunked fp32 logsumexp+gather. Bounds peak memory at
-    # chunk_size * vocab * 4 bytes (256 * 152K * 4 ≈ 156 MiB) and avoids the
-    # [B*S, V] fp32 spike that OOMs at long sequences with large vocab models
-    # like Qwen3.6 (152K vocab) when callers pass bf16 logits. Empirically a
-    # 1024 chunk OOMs on 80GB H100 once optimizer+activations are loaded.
-    # Each chunk is recomputed in backward: autograd would otherwise keep every
-    # fp32 chunk alive until backward (8 GiB per rank at 8k tokens x 248k vocab).
+    # Chunked fp32 logsumexp+gather: peak memory is chunk_size * vocab * 4 bytes instead of the
+    # [B*S, V] fp32 copy that runs out of memory on long sequences with a large vocabulary; the
+    # chunk is kept small because it shares the GPU with the optimizer and the activations.
+    # Each chunk is recomputed in backward: autograd would otherwise keep every fp32 chunk alive.
     def chunk_log_probs(chunk_logits, chunk_labels):
         chunk = chunk_logits.float()
         if temperature != 1.0:

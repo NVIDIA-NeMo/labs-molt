@@ -26,7 +26,7 @@
 #SBATCH --exclusive
 
 # Qwen3-4B dense math RL with packed sequences (--fsdp.packing_samples).
-# Thin wrapper over rl_qwen3_6_35b.sh that strips the VLM/MoE knobs
+# A self-contained copy of the rl_qwen3_6_35b.sh launcher without the VLM / MoE settings
 # (EP=1, text-only single-turn math agent).
 #
 # Qwen3 loads through nemo_automodel's native implementation, whose packed (THD) attention is
@@ -42,6 +42,8 @@ export MODEL_PATH="${MODEL_PATH:?Set MODEL_PATH to the Qwen3-4B checkpoint.}"
 export TP_SIZE="${TP_SIZE:-1}"
 export EP_SIZE="${EP_SIZE:-1}"
 export CP_SIZE="${CP_SIZE:-1}"
+# MAX_LENGTH is the total-context budget (prompt + generation): data.max_len and vLLM
+# max_model_len, and the only generation bound.
 export MAX_LENGTH="${MAX_LENGTH:-16384}"
 export FSDP_ATTN_IMPLEMENTATION="${FSDP_ATTN_IMPLEMENTATION:-te}"
 
@@ -158,6 +160,8 @@ export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
 export RAY_USAGE_STATS_ENABLED=0
 export RAY_DISABLE_DOCKER_CPU_WARNING=1
 export VLLM_WORKER_MULTIPROC_METHOD="${VLLM_WORKER_MULTIPROC_METHOD:-spawn}"
+# These are this launcher's knobs, not vLLM settings. vLLM flags every VLLM_* variable it does not
+# define, so they are kept out of the job's environment here and unset again inside the container.
 export -n VLLM_NUM_ENGINES VLLM_TP_SIZE VLLM_GPU_MEMORY_UTILIZATION VLLM_MM_ENCODER_ATTN_BACKEND VLLM_GDN_PREFILL_BACKEND VLLM_ATTENTION_BACKEND VLLM_ENFORCE_EAGER VLLM_DISTRIBUTED_EXECUTOR_BACKEND VLLM_ENABLE_EXPERT_PARALLEL
 
 # Mount the host's /dev/shm into the container. vLLM's multiproc executor uses
@@ -276,6 +280,7 @@ RL_ARGS=(
   --train.colocate_fsdp_models
   --actor.num_nodes "$ACTOR_NODES"
   --actor.num_gpus_per_node "$ACTOR_GPUS_PER_NODE"
+  # A reference model is built only for a KL to it (--algo.kl.ref model); these size it like the actor.
   --ref.num_nodes "$ACTOR_NODES"
   --ref.num_gpus_per_node "$ACTOR_GPUS_PER_NODE"
   --vllm.num_engines "$VLLM_NUM_ENGINES"
@@ -325,9 +330,6 @@ if [ "$VLLM_ENFORCE_EAGER" = "1" ]; then
   RL_ARGS+=(--vllm.enforce_eager)
 fi
 
-# FSDP2 CPUOffloadPolicy: streams optimizer + grads to CPU per layer. Saves
-# ~15GB / rank for 30B MoE in bf16 — required to fit MAX_LENGTH=32k under
-# colocated actor/ref with EP=8 CP=2.
 # --fsdp.offload level: FSDP_CPU_OFFLOAD=1 -> full (params to CPU; breaks MoE),
 # OFFLOAD_OPTIMIZER=1 -> optimizer (AdamW step on CPU, params stay on GPU; MoE-safe).
 FSDP_OFFLOAD=none

@@ -15,9 +15,8 @@
 
 """Shared argparse blocks used by ``train_sft`` and ``train_rl_ray``.
 
-Keeping these knobs in one place avoids two-CLI drift where the RL launcher
-adds a flag and the SFT launcher silently keeps a stale default — exactly the
-``--adam.lr`` vs ``--actor.adam.lr`` default skew this module now pins down.
+Keeping these knobs in one place avoids two-CLI drift, where the RL launcher
+adds a flag and the SFT launcher silently keeps a stale default.
 """
 
 from datetime import datetime

@@ -134,6 +134,12 @@ Returns:
     stay on the sample as textual feedback and are None on samples that omit
     them), ``images``, ``sampling_params``, and ``terminated`` / ``truncated``
     to end the episode.
+
+The rewards of an episode's turns are summed; ``score`` and ``info`` keep the last
+turn's value. ``observation`` is tokenized as is and appended after the action, on the
+last turn too, so it must carry the model's own turn markup: the end of the assistant
+turn, the feedback turn and the next generation prompt (examples/python/agents/geo3k.py).
+The runner passes no keyword arguments to ``reset`` or ``step``.
 ```
 
 ### `Env.close`

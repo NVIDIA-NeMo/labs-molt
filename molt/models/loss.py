@@ -241,8 +241,8 @@ def gspo_policy_loss(ratio, advantages, log_probs, action_mask, *, clip_eps_low,
     each token's own gradient (GSPO-token in the paper). Recommended with
     `--actor.loss_agg_mode seq-mean-token-mean`, the aggregation the objective is defined over.
     """
-    # `policy_log_ratio` is forward's already-clamped log-ratio, so `s` inherits the same
-    # +-log_ratio_limit bound (a mean of bounded terms) and needs no clamp of its own.
+    # `policy_log_ratio` is forward's sanitised log-ratio (NaN and infinities replaced, masked
+    # tokens zeroed), not its clamped one: `s` is a sequence mean and gets no clamp of its own.
     seq_log_ratio = masked_mean(policy_log_ratio, action_mask, dim=-1).detach().unsqueeze(-1)
     seq_ratio = (log_probs - log_probs.detach() + seq_log_ratio).exp()
     surr1 = seq_ratio * advantages

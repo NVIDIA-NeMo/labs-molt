@@ -136,8 +136,7 @@ def _collect_rollout_rewards(rollout_samples):
     those rows carries the same terminal reward, so averaging the rows weights each trajectory by
     its length. The weighting is not neutral: a failing episode runs to the step cap while a
     successful one stops as soon as it is done, so the rows that dominate the mean are the
-    zero-reward ones. On an OSWorld run this read 0.28 where the same checkpoint scored 0.4487 on
-    the same tasks through the eval path, which groups before averaging.
+    zero-reward ones. The eval path groups before averaging in the same way.
 
     Returns (one reward per rollout, one mean reward per prompt group).
     """
@@ -260,7 +259,11 @@ def compute_eval_metrics(eval_dataloader, samples_list, n_samples_per_prompt):
 
 
 class BaseRLTrainer:
-    """Training-side base class for policy RL (trains the critic too when one is given)."""
+    """One RL training step and its checkpoints (the critic trains too when one is given).
+
+    TrainingActor is the only subclass: it adds the queue loop (``fit``) and wraps ``train_step``,
+    ``_save_checkpoint`` and ``broadcast_to_vllm`` in its pause of the vLLM engines.
+    """
 
     def __init__(
         self,
@@ -333,21 +336,14 @@ class BaseRLTrainer:
         raise NotImplementedError("fit method is not implemented")
 
     def train_step(self, rollout_samples, global_step: int) -> Tuple[Dict, int]:
-        # `rollout_samples` are lazy Experiences: each sample's heavy tensors (images / token ids /
-        # rollout routing) sit in shared memory (the producing runner's object store) behind a handle.
-        # The flow below is the ordinary single-controller RL step — balance, make experience, compute
-        # advantages, push, optimize — and only the ranks that consume a sample fetch its heavy tensors
-        # (Experience.reload()). So the controller works with light handles and a full image batch
-        # never concentrates on one node; the transfer is transparent (Ray resolves each handle where
-        # it is used).
+        # One RL step: balance, make experience, compute advantages, push, optimize. The samples are
+        # lazy (see Experience.heavy_ref): the controller works on their light fields.
         t0 = time.time()
         experiences = balance_experiences(rollout_samples, self.args)
         experiences = self.experience_maker.build_experiences(experiences)
         make_experience_time = time.time() - t0
 
-        # Peek at the first sample's token ids for a sanity log. If it is still lazy, fetch its heavy
-        # blob from shared memory and read sequences out — leaving heavy_ref set so the sample still
-        # ships cheaply to its rank below; otherwise read the local tensor directly.
+        # Log the first sample's text. A lazy sample is read through its ref and stays lazy.
         first = experiences[0]
         first_seq = ray.get(first.heavy_ref)["sequences"] if first.heavy_ref is not None else first.sequences
         sample0 = [
@@ -391,9 +387,7 @@ class BaseRLTrainer:
             "rollout/num_samples": float(num_turn_rows),
         }
         # Push the experiences to the actor shards (and the critic, which trains on the same batch
-        # with values + returns) before optimization. Each rank fetches its samples' heavy tensors
-        # from the producing runner via reload() — the images reach the rank straight from the
-        # runner, never through the controller.
+        # with values + returns) before optimization.
         refs = self.actor_model_group.async_run_method_batch(method_name="append", experience=experiences)
         if self.critic_model_group is not None:
             refs += self.critic_model_group.async_run_method_batch(method_name="append", experience=experiences)
@@ -430,11 +424,9 @@ class BaseRLTrainer:
         if "kl" in status:
             self.kl_ctl.update(status["kl"], self.args.rollout.batch_size * self.args.rollout.n_samples_per_prompt)
 
-        # Per-phase timing breakdown. timing/broadcast is the TOTAL; it splits into
-        # broadcast_lock_wait (trainer blocked on the vllm_lock held by the overlapping
-        # rollout generation — overlaps wall-clock, NOT a transfer cost) and
-        # broadcast_transfer (the actual NCCL weight sync). Keep all three so the
-        # total stays comparable while the lock-wait is no longer mistaken for transfer.
+        # Per-phase timing. timing/broadcast is the total of broadcast_lock_wait (the trainer waiting
+        # for vllm_lock while a rollout batch is generated: wall-clock overlap, not a transfer cost)
+        # and broadcast_transfer (the weight sync itself).
         status["timing/make_experience"] = make_experience_time
         status["timing/policy_train"] = policy_train_time
         status["timing/broadcast"] = broadcast_time
@@ -763,9 +755,8 @@ class GenerateSamplesActor:
                     if self.args.train.rollout_dump_dir and rollout_samples:
                         os.makedirs(self.args.train.rollout_dump_dir, exist_ok=True)
                         dump_path = os.path.join(self.args.train.rollout_dump_dir, f"rollout_step{global_step}.pt")
-                        # The samples are lazy Experiences whose tensors live in the runners' object
-                        # stores (heavy_ref); those handles die with this job, so materialize local
-                        # copies first — the dump must replay in another job (and offline).
+                        # The refs of lazy samples (Experience.heavy_ref) die with this job: dump local
+                        # copies, so that the file replays in another job.
                         torch.save([copy.copy(s).reload() for s in rollout_samples], dump_path)
                         logger.info(f"[rollout_dump] wrote {len(rollout_samples)} samples to {dump_path}")
 
@@ -917,11 +908,9 @@ class TrainingActor(BaseRLTrainer):
             if force_sync:
                 self.rollout_slots.put(global_step, block=True)
             status["timing/generation"] = generation_time
-            # Async idle accounting (the real "which side is wasted" signal): in the split
-            # actor/vLLM topology these directly attribute the idle the reaper sees.
-            #   vllm_idle_wait  = generator blocked for a train slot  -> vLLM GPUs idle
-            #   actor_idle_wait = trainer blocked for a rollout       -> actor GPUs idle
-            # gen<<train => vllm_idle_wait large (vLLM wasted); long eval => actor_idle_wait large.
+            # Which side sits idle when the engines and the actor have GPUs of their own:
+            #   vllm_idle_wait  = sampler blocked for a slot (training is slower)         -> vLLM GPUs idle
+            #   actor_idle_wait = trainer blocked for a rollout (generation, a long eval) -> actor GPUs idle
             status["timing/vllm_idle_wait"] = vllm_idle_wait
             status["timing/actor_idle_wait"] = actor_idle_wait
             status["timing/step_total"] = time.time() - step_start_time
@@ -1098,8 +1087,8 @@ class RLTrainer:
         checkpoint_states = ray.get(self.trainer_actor.load_checkpoint_states_or_default.remote())
         ray.get(self.trainer_actor.restore_checkpoint_states.remote(checkpoint_states))
 
-        # .get with defaults: the states are empty without a checkpoint, and after an interrupted save
-        # that left model/ without extra_state.pt (the weights load, the run restarts at step 0).
+        # .get with defaults: the states are empty when no complete checkpoint was found (a save
+        # interrupted before extra_state.pt is skipped), and the run then starts at step 0.
         start_episode = checkpoint_states.get("episode", 0)
         global_step = checkpoint_states.get("global_step", 0)
         total_consumed_prompts = checkpoint_states.get("total_consumed_prompts", 0)

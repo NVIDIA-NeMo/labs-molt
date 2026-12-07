@@ -63,8 +63,8 @@ class _ValueHead(nn.Module):
     def forward(self, hidden_states):
         # Gather any TP/SP sharding (no-op for a replicated DTensor or a plain tensor).
         hidden_states = unshard_dtensor(hidden_states)
-        # No forward autocast anymore, so align the bf16 backbone hidden to the
-        # fp32 value-head weight explicitly instead of relying on autocast.
+        # The forward runs without autocast, so cast the bf16 backbone hidden to the
+        # fp32 value-head weight here.
         return self.proj(hidden_states.to(self.proj.weight.dtype))
 
 
