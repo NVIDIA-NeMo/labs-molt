@@ -480,6 +480,7 @@ class BaseModel(nn.Module):
             if getattr(self.model, "mtp", None) is None:
                 raise ValueError("--actor.train_mtp_head: this checkpoint has no MTP head that AutoModel builds.")
             self.model.mtp.register_forward_pre_hook(_detach_mtp_inputs, with_kwargs=True)
+            self.model.mtp.requires_grad_(True)  # LoRA freezes the whole base model; the head stays trained
         # An unmatched --*.lora_target_modules leaves every parameter frozen (AutoModel freezes
         # the base before patching); fail instead of training nothing.
         if self.peft_config is not None and not any(p.requires_grad for p in self.model.parameters()):
@@ -809,7 +810,21 @@ class BaseModel(nn.Module):
                 invoke_pre_embed=True,
                 padding_token_id=pad_id,
             )
+            # --actor.train_mtp_head: the MTP head reads the tokens ahead of each position. AutoModel
+            # shifts them in global order before the shard cuts the sequence, as in its own recipes.
+            train_mtp = self.training and getattr(self.model, "mtp", None) is not None
+            mtp_inputs = self.model.prepare_mtp_inputs_for_cp(cp_batch) if train_mtp else None
             cp_ctx_factory, cp_batch = self._cp_sharder.shard(cp_batch)
+            if mtp_inputs is not None:
+                shard = self._cp_sharder.shard_token_tensor
+                position_dim = mtp_inputs.position_ids_seq_dim
+                cp_batch["mtp_per_depth_input_ids"] = tuple(shard(t, seq_dim=1, fill=0) for t in mtp_inputs.input_ids)
+                cp_batch["mtp_per_depth_position_ids"] = tuple(
+                    shard(t, seq_dim=position_dim, fill=0) for t in mtp_inputs.position_ids
+                )
+                cp_batch["mtp_per_depth_valid_masks"] = tuple(
+                    shard(t, seq_dim=1, fill=False) for t in mtp_inputs.valid_masks
+                )
             position_ids = cp_batch.pop("position_ids", None)
             # The sharder pads `labels` with -100, which trips the CUDA gather bounds-check
             # when molt reuses them as log_probs_from_logits targets; clamp to a valid id

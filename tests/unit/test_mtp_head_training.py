@@ -26,44 +26,32 @@ import torch
 import torch.nn as nn
 
 from molt.models.base import _detach_mtp_inputs
-from molt.models.loss import mtp_nll
+from molt.models.loss import mtp_loss_mask
 from molt.trainer.fsdp.refit import ActorWeights
 from molt.trainer.fsdp.strategy import FsdpStrategy
 
 VOCAB, HIDDEN = 11, 6
 
 
-def test_mtp_nll_scores_the_tokens_the_engine_would_draft():
-    """Depth k at position t predicts token t + 2 + k, and counts only where that token and every
+def test_the_mtp_head_is_trained_where_the_engine_would_draft():
+    """Depth d at position t predicts token t + 2 + d, and counts only where that token and every
     token since t + 1 were generated: a draft follows a sampled token and never crosses a prompt."""
-    torch.manual_seed(0)
     # Two rollouts of 9 tokens. The action mask covers the last 7: a two-turn rollout (generated tokens
     # 2-4 and 6-8, token 5 a tool result) and a one-turn one with padding at the end.
-    sequences = torch.randint(0, VOCAB, (2, 9))
     action_mask = torch.tensor([[1, 1, 1, 0, 1, 1, 1], [0, 0, 1, 1, 1, 0, 0]])
     generated = [[2, 3, 4, 6, 7, 8], [4, 5, 6]]
-    hidden = [torch.randn(2, 9, HIDDEN, requires_grad=True) for _ in range(2)]
-    head = torch.randn(VOCAB, HIDDEN)
 
-    nll = mtp_nll(hidden, head, sequences, action_mask)
+    trained = mtp_loss_mask(action_mask, seqlen=9, depths=2)
 
-    expected = []
-    for depth in range(2):
-        log_probs = torch.log_softmax(hidden[depth] @ head.T, dim=-1)
-        for row in range(2):
-            for t in range(9):
+    expected = torch.zeros(2, 9, 2, dtype=torch.bool)
+    for row in range(2):
+        for t in range(9):
+            for depth in range(2):
                 span = range(t + 1, t + 3 + depth)  # the token the draft starts from, up to its target
-                if all(token in generated[row] for token in span):
-                    expected.append(-log_probs[row, t, sequences[row, t + 2 + depth]])
+                expected[row, t, depth] = all(token in generated[row] for token in span)
+    assert torch.equal(trained, expected)
     # Depth 0: positions 1, 2, 5, 6 of the first rollout and 3, 4 of the second; depth 1: 1, 5 and 3.
-    assert len(expected) == 9
-    torch.testing.assert_close(nll.sort().values, torch.stack(expected).sort().values, atol=1e-5, rtol=1e-5)
-
-
-def test_mtp_nll_of_a_rollout_too_short_to_draft_is_empty():
-    sequences, action_mask = torch.randint(0, VOCAB, (1, 4)), torch.tensor([[0, 0, 1]])
-    nll = mtp_nll([torch.randn(1, 4, HIDDEN)], torch.randn(VOCAB, HIDDEN), sequences, action_mask)
-    assert nll.shape == (0,) and nll.dtype == torch.float32
+    assert trained.sum(dim=(0, 1)).tolist() == [6, 3]
 
 
 class _Policy(nn.Module):
@@ -97,10 +85,10 @@ def test_the_mtp_loss_reaches_the_mtp_block_alone():
     torch.manual_seed(0)
     model = _Policy()
     model.mtp.register_forward_pre_hook(_detach_mtp_inputs, with_kwargs=True)
-    sequences, action_mask = torch.randint(0, VOCAB, (2, 9)), torch.ones(2, 7, dtype=torch.long)
+    sequences = torch.randint(0, VOCAB, (2, 9))
 
     _, mtp_hidden = model(sequences)
-    mtp_nll(mtp_hidden, model.lm_head.weight.detach(), sequences, action_mask).sum().backward()
+    (mtp_hidden[0] @ model.lm_head.weight.detach().T).logsumexp(-1).sum().backward()
 
     trained = {name for name, param in model.named_parameters() if param.grad is not None}
     assert trained == {"mtp.eh_proj.weight", "mtp.eh_proj.bias"}

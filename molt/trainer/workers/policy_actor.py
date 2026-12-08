@@ -33,11 +33,11 @@ from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
 from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
 from vllm.utils.network_utils import get_open_port
 
-from molt.models import Actor, PolicyLoss, agg_loss, mtp_nll
+from molt.models import Actor, PolicyLoss, agg_loss, mtp_loss_mask
 from molt.models.utils import compute_approx_kl, masked_mean, mismatch_metrics, split_moe_aux_loss
 from molt.trainer.algorithm.experience import Experience, get_model_parallel_size
 from molt.trainer.fsdp import FsdpStrategy
-from molt.trainer.fsdp.refit import ActorWeights, gather_full_param
+from molt.trainer.fsdp.refit import ActorWeights
 from molt.trainer.vllm.vllm_engine import batch_vllm_engine_call
 from molt.utils import get_tokenizer
 from molt.utils.distributed_util import torch_dist_barrier_and_cuda_sync
@@ -113,9 +113,6 @@ class PolicyTrainer:
 
         # Add the MoE router load-balancing aux loss only when its coefficient is set.
         self.aux_loss = self.args.actor.aux_loss_coef > 1e-8
-        # --actor.train_mtp_head: the output head as the MTP loss reads it, without gradient. Gathered at
-        # the first microbatch of an update and dropped when the update changes it.
-        self._mtp_output_head = None
 
         self.replay_buffer = NaiveReplayBuffer(
             micro_train_batch_size,
@@ -180,8 +177,10 @@ class PolicyTrainer:
         self._weight_transfer = WeightTransferTrainerFactory.trainer_init(
             init_info=init_info, client=RayVLLMWeightSyncClient(self.vllm_engines), source=self._actor_weights
         )
-        # --actor.train_mtp_head: the head travels apart from the policy (broadcast_to_vllm).
-        self._mtp_weights = ActorWeights(self.actor.model, self.strategy.ep_size, mtp=True) if train_mtp else None
+        # --actor.train_mtp_head: the head travels apart from the policy (broadcast_to_vllm), to engines
+        # that hold it as their draft.
+        drafted = train_mtp and self.args.vllm.mtp_num_speculative_tokens > 0
+        self._mtp_weights = ActorWeights(self.actor.model, self.strategy.ep_size, mtp=True) if drafted else None
 
     def verify_weight_sync(self):
         """--train.check_weight_update_equal: prove the sync before the first update.
@@ -593,23 +592,19 @@ class PolicyTrainer:
             total_loss += aux_loss * self.args.actor.aux_loss_coef / num_microbatches
         # --actor.train_mtp_head: the MTP head learns the rollout's own tokens, every rollout alike, so
         # that the draft of speculative decoding keeps up with the policy. The loss reaches no policy
-        # weight: the head's inputs are detached (molt.models.base), and the output head it shares with
-        # the policy is read without gradient. Gathering that weight is a collective, once per update,
-        # which the ranks reach in step.
-        mtp_hidden = model_output.get("mtp_per_depth_h")
-        if mtp_hidden:
-            if self._mtp_output_head is None:
-                weight = gather_full_param(self.actor.model.get_output_embeddings().weight)
-                self._mtp_output_head = weight.detach().to(mtp_hidden[0].dtype)
-            nll = mtp_nll(mtp_hidden, self._mtp_output_head, sequences, action_mask)
+        # weight: the head's inputs are detached (molt.models.base) and its output head is read without
+        # gradient (Actor.forward).
+        mtp_log_probs = model_output.get("mtp_log_probs")
+        if mtp_log_probs is not None:
+            trained = mtp_loss_mask(action_mask, *mtp_log_probs.shape[1:])
             total_loss += agg_loss(
-                nll,
-                torch.ones_like(nll),
+                -mtp_log_probs,
+                trained,
                 "token-mean",
                 dp_size=loss_data_parallel_size,
                 batch_num_tokens=batch_num_tokens,
-            ) / len(mtp_hidden)
-            experience.info["mtp_loss"] = nll.sum().detach() / max(nll.numel(), 1)
+            ) / mtp_log_probs.shape[-1]
+            experience.info["mtp_loss"] = masked_mean(-mtp_log_probs, trained).detach()
         # entropy loss — only computed when entropy is actually wanted; matches
         # the return_entropy gating on the forward call above. With coef=0/None,
         # model_output.entropy was never materialized. entropy_loss is the plain
@@ -657,7 +652,6 @@ class PolicyTrainer:
             self.strategy.optimizer_step(
                 self.actor_optim, self.actor, self.actor_scheduler, name="actor", accumulate=False
             )
-            self._mtp_output_head = None
 
         # Stage 6: collect weighted metrics from this microbatch.
         metrics = {"policy_loss": reported_actor_loss.detach()}

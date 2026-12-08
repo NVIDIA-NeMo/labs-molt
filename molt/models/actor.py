@@ -89,11 +89,18 @@ class Actor(BaseModel):
         # pass (one log-softmax per row). They arrive step-major (B, S-1, k) in the caller's
         # coordinates and take the labels' seq-axis transform: the CP shard, or real-token packing.
         # Padded to (B, S, k) like rolled_sequences: row t holds the candidates for token t+1.
+        # --actor.train_mtp_head: the targets of the MTP head follow them and take the same transform.
+        # Depth d of the head, at row t, predicts token t + 2 + d.
         targets = rolled_sequences
+        mtp_hidden = output.get("mtp_per_depth_h") or []
+        num_top = 0 if top_ids is None else top_ids.shape[-1]
+        ids = [torch.roll(sequences, -(depth + 2), dims=1).unsqueeze(-1) for depth in range(len(mtp_hidden))]
         if top_ids is not None:
             if isinstance(logits, DTensor):
                 raise NotImplementedError("top-k log-probs (score centering) need fsdp.tp_size == 1")
-            ids = F.pad(top_ids, (0, 0, 0, 1))
+            ids.insert(0, F.pad(top_ids, (0, 0, 0, 1)))
+        if ids:
+            ids = torch.cat(ids, dim=-1)
             if cp_forward:
                 # Same verb as the R3 routing ids: THD layouts shard the flattened [B*S] stream
                 # (token axes leading) after _forward_backbone padded it to a multiple of 2 * cp_size,
@@ -106,7 +113,9 @@ class Actor(BaseModel):
             elif indices is not None:  # packed forward: same real-token order (and pad) as the labels
                 ids = ids.reshape(-1, ids.shape[-1]).index_select(0, indices).unsqueeze(0)
                 ids = F.pad(ids, (0, 0, 0, rolled_sequences.shape[1] - ids.shape[1]))
-            targets = torch.cat([rolled_sequences.unsqueeze(-1), ids.reshape(*rolled_sequences.shape, -1)], dim=-1)
+            ids = ids.reshape(*rolled_sequences.shape, -1)
+            if num_top:
+                targets = torch.cat([rolled_sequences.unsqueeze(-1), ids[..., :num_top]], dim=-1)
         if isinstance(logits, DTensor):
             all_log_probs = log_probs_from_vocab_parallel_logits(logits, targets, temperature=self.temperature)
         else:
@@ -124,6 +133,19 @@ class Actor(BaseModel):
         log_probs = self._restore_full_sequence(
             log_probs, cp_forward=cp_forward, batch=batch, seqlen=seqlen, indices=indices
         )
+
+        if mtp_hidden:
+            # The MTP head shares the policy's output head. Read without gradient, the MTP loss cannot
+            # reach it; the chunks of log_probs_from_logits keep the head's logits from existing at once.
+            head = unshard_dtensor(self.model.get_output_embeddings().weight).detach().to(mtp_hidden[0].dtype)
+            mtp_log_probs = [
+                log_probs_from_logits(hidden, ids[..., num_top + depth], self.temperature, head)
+                for depth, hidden in enumerate(mtp_hidden)
+            ]
+            mtp_log_probs = torch.stack([lp.reshape(rolled_sequences.shape) for lp in mtp_log_probs], dim=-1)
+            output["mtp_log_probs"] = self._restore_full_sequence(
+                mtp_log_probs, cp_forward=cp_forward, batch=batch, seqlen=seqlen, indices=indices
+            )
 
         # Drop the final column: logits[t] predicts token[t+1], so the last
         # position has no target. log_probs / action_log_probs / entropy are all

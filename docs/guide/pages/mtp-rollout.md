@@ -40,8 +40,13 @@ With the flag the head is trained during RL, on the rollouts themselves:
   detached, and the output head it shares with the policy is read without gradient. The head is also
   clipped apart from the policy, so its gradient cannot shrink the policy's update through a shared
   norm. The policy's update is the same with and without the flag.
-- **Every weight sync sends the head too.** To vLLM the draft is a model of its own, so the sync
-  writes it in a second update session, after the policy.
+- **Every weight sync sends the head too**, when the rollouts use it. To vLLM the draft is a model
+  of its own, so the sync writes it in a second update session, after the policy.
+
+The head's targets take the same sequence layout as the policy's, so the flag works with context
+parallelism (AutoModel shifts the tokens ahead before it cuts the sequence) and with the other
+trainer layouts. Without `--vllm.mtp_num_speculative_tokens` the head is still trained, for the
+exported checkpoint, and nothing is sent to the engines.
 
 It logs `mtp_loss` and `mtp_grad_norm`. Watch the engines' own `SpecDecoding metrics` lines for the
 acceptance rate.
@@ -53,10 +58,8 @@ rollout engine, and its loss should not compete with the RL update.
 
 - **The losses use the main head.** The RL and SFT losses never read the MTP head; with
   `--actor.train_mtp_head` it has a loss of its own.
-- **Training the head needs** `--vllm.mtp_num_speculative_tokens` above 0, `--vllm.reload_mode
-  layerwise` (the default), and none of tensor parallelism, context parallelism, sample packing,
-  LoRA, or `--train.colocate_all_models`. One MTP layer is trained for the token it predicts, so `1`
-  speculative token matches what the head has learned.
+- **One MTP layer is trained for the token it predicts**, so `1` speculative token matches what
+  the head has learned.
 - **`--train.check_weight_update_equal` covers the policy's weights**, not the draft's.
 - **Model support is on the vLLM side.** Qwen3.6-MoE works out of the box. vLLM raises an error at
   engine start if the setting is enabled on a checkpoint without a supported MTP head. The

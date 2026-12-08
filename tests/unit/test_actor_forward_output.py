@@ -114,3 +114,37 @@ def test_forward_scores_token_t_plus_1_under_the_logits_of_token_t(packing, top_
     if top_k:
         top_log_probs = TABLE[SEQUENCES[:, :-1, None], TOP_IDS] / TEMPERATURE * real[..., None]
         assert torch.equal(out["action_top_log_probs"], top_log_probs[:, -3:])
+
+
+class _TableMtpLM(_TableLM):
+    """The table model with an MTP head (--actor.train_mtp_head): at every depth the head's hidden state
+    is the table row of the current token, and the output head, an identity, makes it the logits."""
+
+    def __init__(self):
+        super().__init__()
+        self.lm_head = nn.Linear(V, V, bias=False)
+        self.lm_head.weight.data.copy_(torch.eye(V))
+        self.mtp_scale = nn.Parameter(torch.ones(()))
+
+    def get_output_embeddings(self):
+        return self.lm_head
+
+    def forward(self, input_ids, **kwargs):
+        hidden = (self.mtp_scale * TABLE[input_ids]).to(torch.bfloat16)
+        return {"logits": TABLE[input_ids].to(torch.bfloat16), "mtp_per_depth_h": [hidden, hidden]}
+
+
+@pytest.mark.parametrize("packing", [False, True])
+def test_forward_scores_token_t_plus_2_plus_d_under_depth_d_of_the_mtp_head(packing):
+    actor = Actor(_TableMtpLM(), packing_samples=packing, temperature=TEMPERATURE)
+    out = actor(SEQUENCES, ACTION_MASK, attention_mask=ATTENTION_MASK)
+
+    assert out["mtp_log_probs"].shape == (2, 6, 2)
+    for depth in range(2):
+        ahead = depth + 2  # the rows left of the last `ahead` are real tokens in both sequences
+        log_probs = TABLE[SEQUENCES[:, :-ahead], SEQUENCES[:, ahead:]] / TEMPERATURE
+        assert torch.equal(out["mtp_log_probs"][:, :-ahead, depth], log_probs)
+
+    # The head's own weights learn from it; the output head it shares with the policy does not.
+    out["mtp_log_probs"].sum().backward()
+    assert actor.model.mtp_scale.grad is not None and actor.model.lm_head.weight.grad is None
