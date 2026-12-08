@@ -167,19 +167,15 @@ class PolicyTrainer:
                 rank=rank,
                 packed_buffer_size_bytes=chunk_bytes,
             )
-        train_mtp = getattr(self.args.actor, "mtp_loss_coef", 0) > 0
         self._actor_weights = ActorWeights(
-            self.actor.model,
-            self.strategy.ep_size,
-            self.args.actor.freeze_ngram_embedding,
-            mtp=False if train_mtp else None,
+            self.actor.model, self.strategy.ep_size, self.args.actor.freeze_ngram_embedding
         )
         self._weight_transfer = WeightTransferTrainerFactory.trainer_init(
             init_info=init_info, client=RayVLLMWeightSyncClient(self.vllm_engines), source=self._actor_weights
         )
         # --actor.mtp_loss_coef: the head travels apart from the policy (broadcast_to_vllm), to engines
         # that hold it as their draft.
-        drafted = train_mtp and self.args.vllm.mtp_num_speculative_tokens > 0
+        drafted = getattr(self.args.actor, "mtp_loss_coef", 0) > 0 and self.args.vllm.mtp_num_speculative_tokens > 0
         self._mtp_weights = ActorWeights(self.actor.model, self.strategy.ep_size, mtp=True) if drafted else None
 
     def verify_weight_sync(self):
@@ -594,8 +590,10 @@ class PolicyTrainer:
         # that the draft of speculative decoding keeps up with the policy. The loss reaches no policy
         # weight: the head's inputs are detached (molt.models.base) and its output head is read without
         # gradient (Actor.forward). Only the clip norm, which the policy shares, sees its gradient.
-        mtp_log_probs = model_output.get("mtp_log_probs")
-        if mtp_log_probs is not None:
+        if self.args.actor.mtp_loss_coef > 0:
+            if "mtp_log_probs" not in model_output:
+                raise RuntimeError("--actor.mtp_loss_coef: this model's MTP head returns no hidden states to score.")
+            mtp_log_probs = model_output["mtp_log_probs"]
             mtp_loss = agg_loss(
                 -mtp_log_probs,
                 model_output["mtp_mask"],

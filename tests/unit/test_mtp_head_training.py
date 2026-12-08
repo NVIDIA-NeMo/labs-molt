@@ -70,17 +70,34 @@ def test_the_mtp_loss_reaches_the_mtp_block_alone():
     assert trained == {"mtp.eh_proj.weight", "mtp.eh_proj.bias"}
     assert model.mtp.eh_proj.weight.grad.abs().sum() > 0
 
-    # The other way the model hands the head its embeddings: one tensor per depth, already rolled.
-    model.zero_grad()
+    # The other ways a model hands the head its inputs: the embeddings as one tensor per depth, already
+    # rolled, and everything by keyword, the hidden states too.
     embeds = model.embed_tokens(sequences.roll(-1, dims=-1))
-    model.mtp(model.backbone(model.embed_tokens(sequences)), embed_inputs=(embeds,))[0].sum().backward()
-    assert {name for name, param in model.named_parameters() if param.grad is not None} == trained
+    hidden = model.backbone(model.embed_tokens(sequences))
+    for call in (
+        lambda: model.mtp(hidden, embed_inputs=(embeds,)),
+        lambda: model.mtp(hidden_states=hidden, embed_inputs=[embeds]),
+        lambda: model.mtp(hidden_states=hidden, input_ids=sequences, embed_fn=model.embed_tokens),
+    ):
+        model.zero_grad()
+        call()[0].sum().backward(retain_graph=True)
+        assert {name for name, param in model.named_parameters() if param.grad is not None} == trained
 
 
 def test_a_weight_sync_sends_the_mtp_head_apart_from_the_policy():
     model = _Policy()
     policy = ["embed_tokens.weight", "backbone.weight", "backbone.bias", "lm_head.weight"]
     head = ["mtp.eh_proj.weight", "mtp.eh_proj.bias"]
-    assert [m.name for m in ActorWeights(model, mtp=False).metadata] == policy
+    assert [m.name for m in ActorWeights(model).metadata] == policy
     assert [m.name for m in ActorWeights(model, mtp=True).metadata] == head
-    assert [m.name for m in ActorWeights(model).metadata] == policy + head
+
+    # A model that holds the head under an inner module: the split follows the module, not the name.
+    class Wrapped(nn.Module):
+        mtp = property(lambda self: self.language_model.mtp)
+
+        def __init__(self):
+            super().__init__()
+            self.language_model, self.config = model, model.config
+
+    assert [m.name for m in ActorWeights(Wrapped()).metadata] == [f"language_model.{name}" for name in policy]
+    assert [m.name for m in ActorWeights(Wrapped(), mtp=True).metadata] == [f"language_model.{name}" for name in head]

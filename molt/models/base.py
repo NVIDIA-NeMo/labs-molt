@@ -203,15 +203,23 @@ def _first_token_id(config, *attr_names):
 def _detach_mtp_inputs(mtp, args, kwargs):
     """Forward pre-hook of AutoModel's MTP module (--actor.mtp_loss_coef): cut its inputs off the policy.
 
-    The module reads the policy's last hidden states and the embeddings of the tokens that follow. With
-    both detached, the MTP loss trains the MTP block alone.
+    The module reads the policy's last hidden states and the embeddings of the tokens that follow, as
+    tensors or through the policy's embedding function. A model passes them by position or by keyword,
+    so every tensor is detached wherever it sits: the MTP loss then trains the MTP block alone.
     """
-    embed_fn, embed_inputs = kwargs.get("embed_fn"), kwargs.get("embed_inputs")
+
+    def cut(value):
+        if torch.is_tensor(value):
+            return value.detach()
+        if isinstance(value, (tuple, list)):
+            return type(value)(cut(item) for item in value)
+        return value
+
+    kwargs = {name: cut(value) for name, value in kwargs.items()}
+    embed_fn = kwargs.get("embed_fn")
     if embed_fn is not None:
         kwargs["embed_fn"] = lambda ids: embed_fn(ids).detach()
-    if embed_inputs is not None:
-        kwargs["embed_inputs"] = tuple(embeds.detach() for embeds in embed_inputs)
-    return (args[0].detach(), *args[1:]), kwargs
+    return cut(args), kwargs
 
 
 def _mtp_off_kwargs(pretrain_or_model) -> dict:
@@ -480,7 +488,9 @@ class BaseModel(nn.Module):
             if getattr(self.model, "mtp", None) is None:
                 raise ValueError("--actor.mtp_loss_coef: this checkpoint has no MTP head that AutoModel builds.")
             self.model.mtp.register_forward_pre_hook(_detach_mtp_inputs, with_kwargs=True)
-            self.model.mtp.requires_grad_(True)  # LoRA freezes the whole base model; the head stays trained
+            # Under LoRA the head trains through its own adapters, like every other layer.
+            if not any(p.requires_grad for p in self.model.mtp.parameters()):
+                raise ValueError("--actor.mtp_loss_coef: no LoRA target module lies in the MTP head.")
         # An unmatched --*.lora_target_modules leaves every parameter frozen (AutoModel freezes
         # the base before patching); fail instead of training nothing.
         if self.peft_config is not None and not any(p.requires_grad for p in self.model.parameters()):
@@ -516,8 +526,11 @@ class BaseModel(nn.Module):
 
             RouterReplay.clear_registry()
             gate_layer_ids: list[int] = []
+            # The gates of an MTP block route on their own: the engine records the policy's layers only.
+            mtp = getattr(self.model, "mtp", None)
+            mtp_modules = set(mtp.modules()) if mtp is not None else set()
             for name, module in self.model.named_modules():
-                if hasattr(module, "router_replay"):  # an AutoModel MoE gate
+                if hasattr(module, "router_replay") and module not in mtp_modules:  # an AutoModel MoE gate
                     module.router_replay = _SentinelRouterReplay()
                     m = re.search(r"layers\.(\d+)\b", name)
                     gate_layer_ids.append(int(m.group(1)) if m else len(gate_layer_ids))

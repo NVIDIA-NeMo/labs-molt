@@ -518,7 +518,7 @@ def create_vllm_engines(
         }
         if colocated:
             # The engines discard their weights when they sleep through a training step, and the
-            # sync that rewrites them carries no MTP head: keep the draft's own weights.
+            # policy's sync that rewrites them carries no MTP head: keep the draft's own weights.
             actor_kwargs["sleep_preserve_parameter_names"] = ["draft.*"]
 
     # mp: one bundle holding all the GPUs of an engine. Otherwise one-GPU bundles, one per worker, so

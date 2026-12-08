@@ -129,14 +129,19 @@ class _TableMtpLM(_TableLM):
     def get_output_embeddings(self):
         return self.lm_head
 
+    flat_hidden = False  # a packed model may return the head's hidden states without the batch axis
+
     def forward(self, input_ids, **kwargs):
         hidden = (self.mtp_scale * TABLE[input_ids]).to(torch.bfloat16)
+        if self.flat_hidden:
+            hidden = hidden.flatten(0, 1)
         return {"logits": TABLE[input_ids].to(torch.bfloat16), "mtp_per_depth_h": [hidden, hidden]}
 
 
-@pytest.mark.parametrize("packing", [False, True])
-def test_forward_scores_token_t_plus_2_plus_d_under_depth_d_of_the_mtp_head(packing):
+@pytest.mark.parametrize("packing, flat_hidden", [(False, False), (True, False), (True, True)])
+def test_forward_scores_token_t_plus_2_plus_d_under_depth_d_of_the_mtp_head(packing, flat_hidden):
     actor = Actor(_TableMtpLM(), packing_samples=packing, temperature=TEMPERATURE)
+    actor.model.flat_hidden = flat_hidden
     out = actor(SEQUENCES, ACTION_MASK, attention_mask=ATTENTION_MASK)
 
     assert out["mtp_log_probs"].shape == (2, 6, 2)
@@ -152,3 +157,15 @@ def test_forward_scores_token_t_plus_2_plus_d_under_depth_d_of_the_mtp_head(pack
     # The head's own weights learn from it; the output head it shares with the policy does not.
     out["mtp_log_probs"].sum().backward()
     assert actor.model.mtp_scale.grad is not None and actor.model.lm_head.weight.grad is None
+
+
+def test_the_mtp_head_is_scored_under_the_merged_output_head_of_lora():
+    actor = Actor(_TableMtpLM(), temperature=TEMPERATURE)
+    head = actor.model.lm_head
+    head.weight.data.zero_()  # the base weight alone would score every token alike
+    head.lora_A, head.lora_B, head.scale = nn.Linear(V, V, bias=False), nn.Linear(V, V, bias=False), 0.5
+    head.lora_A.weight.data.copy_(torch.eye(V))
+    head.lora_B.weight.data.copy_(2 * torch.eye(V))
+    out = actor(SEQUENCES, ACTION_MASK, attention_mask=ATTENTION_MASK)
+
+    assert torch.equal(out["mtp_log_probs"][:, :-2, 0], TABLE[SEQUENCES[:, :-2], SEQUENCES[:, 2:]])

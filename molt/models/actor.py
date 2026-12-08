@@ -129,27 +129,35 @@ class Actor(BaseModel):
         )
 
         # --actor.mtp_loss_coef: the MTP loss of Megatron-Core, which slime and verl train with. Depth d of
-        # the head, at row t, predicts token t + 2 + d (the labels rolled d + 1 times more, in the labels'
-        # layout) and counts where that token was generated (the loss mask rolled along). It is a plain
-        # cross-entropy, without the rollout temperature. The head shares the policy's output head, read
-        # here without gradient so that the MTP loss cannot reach it (Megatron's mtp_detach_heads);
+        # the head, at row t, predicts token t + 2 + d and counts where that token was generated. It is a
+        # plain cross-entropy, without the rollout temperature. The head shares the policy's output head,
+        # read here without gradient so that the MTP loss cannot reach it (Megatron's mtp_detach_heads);
         # log_probs_from_logits projects chunk by chunk.
         mtp_hidden = output.get("mtp_per_depth_h")
         if mtp_hidden and action_mask is not None:
-            ahead = [torch.roll(sequences, -(depth + 2), dims=1) for depth in range(len(mtp_hidden))]
-            mtp_targets = to_label_layout(torch.stack(ahead, dim=-1))
-            head = unshard_dtensor(self.model.get_output_embeddings().weight).detach().to(mtp_hidden[0].dtype)
+
+            def ahead(tokens, depth):  # row t reads token t + 2 + depth; the rows past the end read a pad
+                return F.pad(tokens[:, depth + 2 :], (0, depth + 2))
+
+            depths = range(len(mtp_hidden))
+            mtp_targets = to_label_layout(torch.stack([ahead(sequences, depth) for depth in depths], dim=-1))
+            head = self.model.get_output_embeddings()
+            weight = unshard_dtensor(head.weight)
+            if getattr(head, "lora_A", None) is not None:  # LoRA on the output head: the policy reads the merged one
+                delta = unshard_dtensor(head.lora_B.weight) @ unshard_dtensor(head.lora_A.weight)
+                weight = weight + head.scale * delta
+            head = weight.detach().to(mtp_hidden[0].dtype)
+            # A depth's hidden states may come without the batch axis the logits have (a packed layout):
+            # its log-probs take the logits' token layout, the one _restore_full_sequence inverts.
             mtp_log_probs = [
-                log_probs_from_logits(hidden, mtp_targets[..., depth], head=head)
+                log_probs_from_logits(hidden, mtp_targets[..., depth], head=head).reshape(logits.shape[:-1])
                 for depth, hidden in enumerate(mtp_hidden)
             ]
-            mtp_log_probs = torch.stack([lp.reshape(rolled_sequences.shape) for lp in mtp_log_probs], dim=-1)
             output["mtp_log_probs"] = self._restore_full_sequence(
-                mtp_log_probs, cp_forward=cp_forward, batch=batch, seqlen=seqlen, indices=indices
+                torch.stack(mtp_log_probs, dim=-1), cp_forward=cp_forward, batch=batch, seqlen=seqlen, indices=indices
             )
-            generated = F.pad(action_mask.bool(), (seqlen - action_mask.shape[1], len(mtp_hidden) + 1))
-            ahead = [generated[:, depth + 2 : depth + 2 + seqlen] for depth in range(len(mtp_hidden))]
-            output["mtp_mask"] = torch.stack(ahead, dim=-1)
+            generated = F.pad(action_mask.bool(), (seqlen - action_mask.shape[1], 0))
+            output["mtp_mask"] = torch.stack([ahead(generated, depth) for depth in depths], dim=-1)
 
         # Drop the final column: logits[t] predicts token[t+1], so the last
         # position has no target. log_probs / action_log_probs / entropy are all

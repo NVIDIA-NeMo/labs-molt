@@ -39,12 +39,17 @@ With a coefficient the head is trained during RL, on the rollouts themselves:
   token `t + 2`. A position counts where that token was generated. The loss is a mean over the
   tokens of the update, like the policy loss, times the coefficient over the number of MTP layers.
 - **Only the MTP block learns from it.** The hidden states and the embeddings that enter the head are
-  detached, and the output head it shares with the policy is read without gradient.
+  detached, however the model passes them, and the output head it shares with the policy is read
+  without gradient.
 - **The coefficient weighs the head in the clip norm**, which it shares with the policy, and nothing
   else: Adam rescales the head's own update. At `0.1` to `0.2` the head adds little to the norm, so a
-  clipped policy update changes by a fraction of a percent, and an unclipped one not at all.
+  clipped policy update changes little, and an unclipped one not at all.
 - **Every weight sync sends the head too**, when the rollouts use it. To vLLM the draft is a model
   of its own, so the sync writes it in a second update session, after the policy.
+- **With LoRA the head trains through its own adapters**, like every other layer, and is scored under
+  the merged output head. The adapters reach the draft merged into its weights.
+- **Routing replay leaves the head's own router alone**: the engine records the routing of the
+  policy's layers only.
 
 The head's targets take the same sequence layout as the policy's, so the flag works with context
 parallelism (AutoModel shifts the tokens ahead before it cuts the sequence) and with the other
@@ -67,3 +72,7 @@ rollout engine, and its loss should not compete with the RL update.
   engine start if the setting is enabled on a checkpoint without a supported MTP head. The
   official Nemotron-Nano-Omni checkpoint ships none, so MTP rollout is unavailable for it until
   upstream adds support.
+- **Training the head also needs AutoModel to build it**, as a block that returns hidden states for
+  the policy's output head, as it does for the Qwen3.5 family, dense and MoE. AutoModel builds no MTP
+  block for Qwen4, whose rollouts can use the checkpoint's head but cannot train it; the flag stops
+  such a run when the trainer loads the model.
