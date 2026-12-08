@@ -57,7 +57,7 @@ MoE** with TP / EP / CP: the entry point that trains a 4B model on one node also
 
 - **2026-12** · Molt supports RL on [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), keeping its **n-gram embedding table frozen**. Start from the [Slurm script](examples/scripts/slurm/rl_qwen4_35b.sh).
 
-- **2026-12** · **Colocated training**: with `--train.colocate_all_models`, vLLM and the trainer take turns on the same GPUs, so a run needs **half as many**. See the [guide](https://nvidia-nemo.github.io/labs-molt/guide/?p=scaling#colocated-rollout).
+- **2026-12** · **Colocated training**: with `--train.colocate_all_models`, vLLM and the trainer take turns on the same GPUs, so a run needs **half as many**. The engines give up their turn at **zero memory cost**: with vLLM's sleep mode and CUDA process checkpoint they hold no GPU memory and keep no copy of their weights, and the new weights arrive over CUDA IPC. See the [guide](https://nvidia-nemo.github.io/labs-molt/guide/?p=scaling#colocated-rollout).
 
 - **2026-11** · Molt powers [REINFORCE Zero](https://github.com/hijkzzz/REINFORCE-Zero). Trainer–inference invariance (TII) and unclipped token-level importance sampling keep asynchronous RL stable through **20,000 policy updates**. See the [guide](https://nvidia-nemo.github.io/labs-molt/guide/?p=is-correction#reinforce-zero) and the [kernel-alignment agent skill](.agents/skills/train-inference-consistency/SKILL.md).
 

@@ -17,7 +17,8 @@ in the browser, so there is no build step.
 Search needs no step: it reads the pages listed in `pages.js`.
 
 Link to another page by file name, such as `[Recipes](recipes.md)`, so the link also works
-on GitHub. Link to files in the repository by their full GitHub URL.
+on GitHub. Link to files in the repository by their full GitHub URL. A figure is an SVG file next
+to the page, embedded by file name: `![what it shows](colocated-rollout.svg)`.
 
 ## Generated pages
 

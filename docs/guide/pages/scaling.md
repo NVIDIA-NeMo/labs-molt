@@ -60,6 +60,13 @@ Rollout and training take turns on them, and whoever is not working leaves:
    transfer for a trainer on the same GPU.
 5. The FSDP models move back to CPU memory. The engines' KV cache returns and generation resumes.
 
+![One GPU and its host memory in three states. Rollout: the engine's weights and KV cache are on the GPU, and the FSDP models wait in host memory. Training step: the FSDP models have the GPU, the sleeping engine holds no GPU memory, and no copy of its weights is kept. Weight sync: the new weights pass to the engine on the same GPU through a CUDA IPC handle.](colocated-rollout.svg)
+
+With a driver that can checkpoint a CUDA process, the sleeping engines cost a training step
+nothing. They hold no GPU memory, and they keep no copy of their weights in host memory either,
+because the step ends by writing the new ones into them. Three vLLM features make that possible:
+sleep mode, the checkpoint of a CUDA process, and weight transfer over CUDA IPC.
+
 Each side has the whole GPU in its turn, or nearly:
 
 - **The engines leave nothing behind.** Sleep frees their weights and KV cache, and then the NVIDIA
