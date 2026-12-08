@@ -22,8 +22,17 @@ Eval sampling falls back to the rollout settings. Override any of them:
 | `--eval.max_new_tokens` | `--rollout.max_new_tokens` |
 | `--eval.n_samples_per_prompt` | `--rollout.n_samples_per_prompt` |
 
+Evaluation groups metrics by each row's `datasource`, yielding keys such as
+`eval_geo3k_imgurl_processed_pass1` for the prepared Geo3K dataset.
 `--ckpt.best_metric_key` names the eval metric that selects the best checkpoint. Left empty, the
 first pass@1 metric is used. Set it to `none` to disable.
+On resume, an explicit key takes precedence. If a saved automatic key was `eval_unknown_pass1`
+and the first scored evaluation no longer reports it, the selector picks a reported pass@1 key
+and starts a new best-score comparison.
+
+If a checkpoint's best score came from the old prompt-based datasource lookup, pass
+`--ckpt.reset_best_metric` on resume to start a new comparison with the selected metric key.
+By default, resume keeps the saved score for the same key.
 
 The best checkpoint holds the trainer's weights at the time the eval result arrives. Training goes
 on while an eval runs, so they are usually ahead of the evaluated weights: by one update by

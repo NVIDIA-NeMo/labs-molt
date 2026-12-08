@@ -20,16 +20,25 @@ Locks the invariants of the f193c302 data path — the bug classes these guard
 invisible to reward/vllm_kl at run time.
 """
 
+import asyncio
+import runpy
+import sys
 from types import SimpleNamespace
 
 import pytest
 from datasets import Dataset
 from PIL import Image
+from torch.utils.data import DataLoader
 
-from molt.agents.chat_agent import _wire_messages
+from molt import utils
+from molt.agents.base import Trajectory
+from molt.agents.chat_agent import _extract_prompt_text, _wire_messages
+from molt.cli import train_rl_ray
 from molt.datasets.prompts_dataset import PromptDataset, preprocess_data
 from molt.trainer.fsdp import FsdpStrategy
-from molt.trainer.rl_trainer import compute_eval_metrics, prepare_datasets
+from molt.trainer.rl_trainer import BaseRLTrainer, GenerateSamplesActor, prepare_datasets
+from molt.trainer.rollout import samples_generator
+from molt.trainer.rollout.router import AgentRunnerActor
 
 ROW = {
     "prompt": [
@@ -83,11 +92,15 @@ class _Tok:
     image_token = "<image>"  # literal branch: no structured split
 
 
-def _dataset(rows, prerender):
+def _dataset(rows, prerender, apply_chat_template=True):
     strategy = SimpleNamespace(
         args=SimpleNamespace(
             data=SimpleNamespace(
-                input_key="prompt", label_key="answer", tools_key="tools", image_key="images", apply_chat_template=True
+                input_key="prompt",
+                label_key="answer",
+                tools_key="tools",
+                image_key="images",
+                apply_chat_template=apply_chat_template,
             )
         )
     )
@@ -100,6 +113,7 @@ def test_dataset_row_is_five_tuple_and_collate_matches():
     item = ds[0]
     assert len(item) == 5  # (datasource, prompt, label, images, tools) — dispatch chain contract
     datasources, prompts, labels, images, tools = ds.collate_fn([item])
+    assert datasources == ["default"]
     assert prompts == [ROW["prompt"]] and images == [["a.png"]] and tools == [TOOLS]
 
 
@@ -162,36 +176,205 @@ def test_wire_without_images_or_markers_is_identity():
 # ---------------------------- eval metrics mapping ----------------------------
 
 
-def test_eval_metrics_maps_chat_list_prompts_to_datasource():
-    # chat eval dataloader yields messages lists; samples carry the last user text
-    eval_dataloader = [(["geo3k"], [ROW["prompt"]], ["42"], [None], [None])]
-    sample = SimpleNamespace(
-        prompts=["<image>\nWhat is x?"],
-        group_ids=["g1"],
-        rewards=[1.0],
-        response_length=[7],
-        truncated=[False],
-    )
-    metrics = compute_eval_metrics(eval_dataloader, [sample], n_samples_per_prompt=1)
-    assert metrics["eval_geo3k_pass1"] == 1.0  # datasource resolved via the last user turn text
+@pytest.fixture
+def run_eval(monkeypatch):
+    """Run the dataset, dispatch, runner and eval path with a fake agent and local Ray transport."""
+    gather = getattr(samples_generator._gather_group, "_function", samples_generator._gather_group)
+    monkeypatch.setattr(samples_generator, "_gather_group", SimpleNamespace(remote=gather))
+    ray = samples_generator.ray
+    monkeypatch.setattr(ray, "get", lambda ref: ref)
+    monkeypatch.setattr(ray, "put", lambda value: value)
+    # Complete the last dispatched group first to exercise attribution out of input order.
+    monkeypatch.setattr(ray, "wait", lambda refs, **_: (refs[-1:], refs[:-1]))
+
+    def evaluate(rows, episodes_by_label, *, chat=False, n_samples=1):
+        episodes_by_label = {label: iter(episodes) for label, episodes in episodes_by_label.items()}
+
+        async def execute(prompt, label, images, **_):
+            reward, segments = next(episodes_by_label[label])
+            trajectories = [
+                Trajectory(
+                    prompt=_extract_prompt_text(prompt) if chat else prompt,
+                    label=label,
+                    images=images,
+                    observation_text="",
+                    observation_tokens=[10, 11, 12],
+                    action_ranges=[(1, 3 if reward else 2)],
+                    reward=reward,
+                    truncated=not reward,
+                    extra_logs={"datasource": 2.0},
+                )
+                for _ in range(segments)
+            ]
+            return trajectories if chat else trajectories[0]
+
+        runner = object.__new__(AgentRunnerActor.__ray_actor_class__)
+        runner._runner = SimpleNamespace(execute=execute)
+        runner._tokenizer = runner._client = None
+        runner._media_ids = set()
+
+        def run_group(*args, **kwargs):
+            results = asyncio.run(runner.run_group(*args, **kwargs))
+            for sample, drop_reason in results:
+                assert drop_reason is None
+                assert sample.info["datasource"].item() == 2.0
+            return results
+
+        handle = SimpleNamespace(run_group=SimpleNamespace(remote=run_group))
+
+        dataset = _dataset(rows, prerender=not chat, apply_chat_template=chat)
+        loader = DataLoader(dataset, batch_size=1, collate_fn=dataset.collate_fn)
+        args = SimpleNamespace(
+            eval=SimpleNamespace(
+                batch_size=2, n_samples_per_prompt=n_samples, temperature=None, top_p=None, max_new_tokens=None
+            ),
+            rollout=SimpleNamespace(n_samples_per_prompt=n_samples),
+        )
+        actor = object.__new__(GenerateSamplesActor.__ray_actor_class__)
+        actor.args, actor.eval_dataloader = args, loader
+        actor.generate_kwargs = {}
+        actor.samples_generator = samples_generator.SamplesGenerator(
+            SimpleNamespace(args=args), None, loader, None, [handle]
+        )
+        return actor.run_eval_only()
+
+    return evaluate
 
 
-def test_eval_metrics_counts_each_episode_once_across_turn_segments():
-    # Multi-turn flatten emits one sample per trajectory segment, all repeating the
-    # episode reward. A failing episode runs to the step cap (many segments) while a
-    # successful one stops early, so segment-averaging would read (0+0+0+1)/4 = 0.25
-    # here. Deduping by rollout_id must read the true episode mean (0+1)/2 = 0.5.
-    eval_dataloader = [(["geo3k"], [ROW["prompt"]], ["42"], [None], [None])]
-    seg = lambda rid, reward: SimpleNamespace(  # noqa: E731
-        prompts=["<image>\nWhat is x?"],
-        group_ids=["g1"],
-        rollout_ids=[rid],
-        rewards=[reward],
-        response_length=[7],
-        truncated=[False],
-    )
-    samples = [seg("fail", 0.0), seg("fail", 0.0), seg("fail", 0.0), seg("ok", 1.0)]
-    metrics = compute_eval_metrics(eval_dataloader, samples, n_samples_per_prompt=2)
-    assert metrics["eval_geo3k_pass1"] == 0.5  # episode mean, not turn-weighted
-    assert metrics["eval_geo3k_pass2"] == 1.0
-    assert metrics["eval_num_samples"] == 2.0
+@pytest.mark.parametrize(
+    ("metric_key", "restored_key", "selected_key", "selected_value"),
+    [
+        ("", None, "eval_source_a_pass1", 1.0),
+        ("eval_source_b_pass1", None, "eval_source_b_pass1", 0.0),
+        ("", "eval_unknown_pass1", "eval_source_a_pass1", 1.0),
+        ("eval_source_b_pass1", "eval_unknown_pass1", "eval_source_b_pass1", 0.0),
+        ("", "eval_source_b_pass1", "eval_source_b_pass1", 0.0),
+    ],
+    ids=["automatic", "explicit", "resume-automatic", "resume-explicit", "resume-existing-key"],
+)
+def test_eval_keeps_identical_text_prompts_from_both_sources(
+    run_eval, monkeypatch, metric_key, restored_key, selected_key, selected_value
+):
+    rows = [
+        {"datasource": "source_a", "prompt": "What is x?", "answer": "1"},
+        {"datasource": "source_b", "prompt": "What is x?", "answer": "0"},
+    ]
+    metrics = run_eval(rows, {"1": [(1.0, 1)], "0": [(0.0, 1)]})
+    assert metrics == {
+        "eval_source_a_pass1": 1.0,
+        "eval_source_a_response_length_mean": 2.0,
+        "eval_source_a_truncated_rate": 0.0,
+        "eval_source_b_pass1": 0.0,
+        "eval_source_b_response_length_mean": 1.0,
+        "eval_source_b_truncated_rate": 1.0,
+        "eval_response_length_mean": 1.5,
+        "eval_truncated_rate": 0.5,
+        "eval_num_samples": 2.0,
+    }
+
+    saved = []
+
+    def select_checkpoint(args):
+        trainer = BaseRLTrainer(SimpleNamespace(args=args), None, None, None, None)
+        trainer._save_checkpoint = lambda tag, state, value, key: saved.append((tag, value, key))
+        if restored_key:
+            trainer.restore_checkpoint_states({"best_eval_metric_key": restored_key, "best_eval_metric_value": 1.0})
+        other_metrics = {key: value for key, value in metrics.items() if key != selected_key}
+        if restored_key == selected_key:
+            trainer.save_best_checkpoint(other_metrics, global_step=2)
+        trainer.save_best_checkpoint(metrics, global_step=3)
+        assert trainer.best_eval_metric_key == selected_key
+        # A temporary drop can leave the selected source without any scored rollouts.
+        trainer.save_best_checkpoint(other_metrics, global_step=4)
+        raise SystemExit(0)
+
+    cli = train_rl_ray.__file__
+    rollout_flags = ["--actor.model_name_or_path=unused", "--vllm.num_engines=1", "--train.agent_path=unused"]
+    metric_flag = ["--ckpt.best_metric_key", metric_key] if metric_key else []
+    monkeypatch.setattr(sys, "argv", [cli, *rollout_flags, *metric_flag])
+    monkeypatch.setattr(samples_generator.ray, "is_initialized", lambda: True)
+    monkeypatch.setattr(utils, "get_strategy", select_checkpoint)
+    with pytest.raises(SystemExit, match="^0$"):
+        runpy.run_path(cli, run_name="__main__")
+
+    assert saved == ([] if restored_key == selected_key else [("best_global_step3", selected_value, selected_key)])
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["preserve-score", "reset-score"])
+def test_resume_same_source_metric_after_attribution_fix(run_eval, monkeypatch, reset):
+    rows = [
+        {"datasource": source, "prompt": "What is x?", "answer": source}
+        for source in ("source_a", "source_b")
+        for _ in range(5)
+    ]
+    metrics = run_eval(rows, {"source_a": [(1.0, 1)] * 5, "source_b": [(1.0, 1)] * 2 + [(0.0, 1)] * 3})
+    metric_key = "eval_source_b_pass1"
+    assert metrics[metric_key] == 0.4
+    state = {
+        "best_eval_metric_key": metric_key,
+        "best_eval_metric_value": 0.5,  # The old lookup combined source_a's 1.0 with source_b's 0.0.
+        "kl_coef": 0.2,
+    }
+    saved = []
+
+    def select_checkpoint(args):
+        trainer = BaseRLTrainer(SimpleNamespace(args=args), None, None, None, None)
+        trainer._save_checkpoint = lambda tag, state, value, key: saved.append((tag, value, key))
+        trainer.restore_checkpoint_states(state)
+        assert trainer.kl_ctl.value == 0.2
+        trainer.save_best_checkpoint(metrics, global_step=3)
+        raise SystemExit(0)
+
+    cli = train_rl_ray.__file__
+    flags = [
+        "--actor.model_name_or_path=unused",
+        "--vllm.num_engines=1",
+        "--train.agent_path=unused",
+        "--algo.kl.target=0.01",
+        "--ckpt.load_enable",
+    ]
+    if reset:
+        flags.append("--ckpt.reset_best_metric")
+    monkeypatch.setattr(sys, "argv", [cli, *flags])
+    monkeypatch.setattr(samples_generator.ray, "is_initialized", lambda: True)
+    monkeypatch.setattr(utils, "get_strategy", select_checkpoint)
+    with pytest.raises(SystemExit, match="^0$"):
+        runpy.run_path(cli, run_name="__main__")
+
+    assert saved == ([("best_global_step3", 0.4, metric_key)] if reset else [])
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "What is x?",
+        [
+            {"type": "text", "text": "What is x?"},
+            {"type": "image_url", "image_url": {"url": "https://example.invalid/diagram.png"}},
+        ],
+    ],
+    ids=["chat-text", "chat-image"],
+)
+def test_eval_keeps_geo3k_source_and_counts_each_rollout_once(run_eval, content):
+    rows = [
+        {
+            "datasource": "geo3k_imgurl_processed",
+            "prompt": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": content}],
+            "answer": "42",
+        }
+    ]
+    # The failing rollout has three segments and the passing one has one.
+    metrics = run_eval(rows, {"42": [(0.0, 3), (1.0, 1)]}, chat=True, n_samples=2)
+    assert metrics == {
+        "eval_geo3k_imgurl_processed_pass1": 0.5,
+        "eval_geo3k_imgurl_processed_pass2": 1.0,
+        "eval_geo3k_imgurl_processed_response_length_mean": 1.25,
+        "eval_geo3k_imgurl_processed_truncated_rate": 0.75,
+        "eval_response_length_mean": 1.25,
+        "eval_truncated_rate": 0.75,
+        "eval_num_samples": 2.0,
+    }
+
+
+def test_eval_metrics_are_empty_without_prompts(run_eval):
+    assert run_eval([], {}) == {}
