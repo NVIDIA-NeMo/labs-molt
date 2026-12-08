@@ -63,9 +63,10 @@ class DistributedSampler(Sampler[_T_co]):
             tail of the data to make it evenly divisible across the number of
             replicas. If ``False``, the sampler will add extra indices to make
             the data evenly divisible across the replicas. Default: ``False``.
-        mark_padding (bool, optional): Yield ``(index, is_padding)`` pairs instead
-            of integer indices so eval datasets can mask sampler-added copies.
-            Default: ``False``.
+        mark_repeats (bool, optional): Yield ``(index, is_repeat)`` pairs instead
+            of integer indices, where ``is_repeat`` is true for the rows repeated to
+            make the data evenly divisible, so an eval dataset can leave them out of
+            its loss. Default: ``False``.
 
     .. warning::
         In distributed mode, calling the :meth:`set_epoch` method at
@@ -94,7 +95,7 @@ class DistributedSampler(Sampler[_T_co]):
         seed: int = 0,
         drop_last: bool = False,
         consumed_samples=0,
-        mark_padding: bool = False,
+        mark_repeats: bool = False,
     ) -> None:
         if num_replicas is None:
             if not dist.is_available():
@@ -111,7 +112,7 @@ class DistributedSampler(Sampler[_T_co]):
         self.rank = rank
         self.epoch = 0
         self.drop_last = drop_last
-        self.mark_padding = mark_padding
+        self.mark_repeats = mark_repeats
         # If the dataset length is evenly divisible by # of replicas, then there
         # is no need to drop any data, since the dataset will be split equally.
         if self.drop_last and len(self.dataset) % self.num_replicas != 0:  # type: ignore[arg-type]
@@ -149,6 +150,8 @@ class DistributedSampler(Sampler[_T_co]):
             # remove tail of data to make it evenly divisible.
             indices = indices[: self.total_size]
         assert len(indices) == self.total_size
+        if self.mark_repeats:
+            indices = [(index, position >= dataset_size) for position, index in enumerate(indices)]
 
         # subsample
         indices = indices[self.rank : self.total_size : self.num_replicas]
@@ -156,10 +159,6 @@ class DistributedSampler(Sampler[_T_co]):
         indices = indices[self.consumed_indices :]
         assert len(indices) == self.num_samples - self.consumed_indices
 
-        if self.mark_padding:
-            # Only positions appended beyond the unpadded dataset are copies.
-            positions = range(self.rank, self.total_size, self.num_replicas)[self.consumed_indices :]
-            return ((idx, position >= dataset_size) for idx, position in zip(indices, positions))
         return iter(indices)
 
     def __len__(self) -> int:

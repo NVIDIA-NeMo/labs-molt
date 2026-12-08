@@ -105,7 +105,7 @@ def train(args):
             # Score every row: dropping the remainder (the training default) trims the set to a
             # multiple of ranks x micro-batch, which can leave a small eval set half-scored or empty.
             drop_last=False,
-            mark_padding=True,
+            mark_repeats=True,
             num_workers=args.data.dataloader_num_workers,
         )
 

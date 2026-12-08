@@ -680,7 +680,7 @@ class FsdpStrategy:
         sampler=None,
         consumed_samples: int = 0,
         num_workers: int = 0,
-        mark_padding: bool = False,
+        mark_repeats: bool = False,
     ):
         dp_group = self._get_dp_group(include_cp=False)
         if sampler is None and dist.is_initialized() and dp_group is not None:
@@ -694,7 +694,7 @@ class FsdpStrategy:
                 seed=self.seed,
                 drop_last=drop_last,
                 consumed_samples=consumed_samples,
-                mark_padding=mark_padding,
+                mark_repeats=mark_repeats,
             )
 
         return StatefulDataLoader(
