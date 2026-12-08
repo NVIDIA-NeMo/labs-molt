@@ -184,7 +184,6 @@ class _DistributedLogProb(torch.autograd.Function):
         local_target = (target - vocab_start).masked_fill(target_mask, 0)
 
         log_probs = _distributed_log_softmax(local_logits.float(), group)
-        softmax = log_probs.exp()
 
         selected = torch.gather(log_probs, -1, local_target.unsqueeze(-1)).squeeze(-1)
         selected = selected.masked_fill(target_mask, 0.0)
@@ -195,7 +194,7 @@ class _DistributedLogProb(torch.autograd.Function):
             # gradient must come back in the input's dtype — autocast feeds bf16
             # logits and PyTorch will warn or auto-cast a dtype-mismatched grad.
             ctx.input_dtype = local_logits.dtype
-            ctx.save_for_backward(softmax, target_mask, local_target)
+            ctx.save_for_backward(log_probs.exp(), target_mask, local_target)
         return selected
 
     @staticmethod
