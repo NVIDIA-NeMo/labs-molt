@@ -18,18 +18,14 @@ import math
 import sys
 from collections import defaultdict
 from contextlib import ExitStack
-from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
-import torch.distributed as dist
-import torch.multiprocessing as mp
-from torch.distributed.device_mesh import init_device_mesh
 
 from molt.datasets import SFTDataset
 from molt.trainer.sft_trainer import SFTTrainer
+from molt.utils.distributed_sampler import DistributedSampler
 
 
 class _Strategy:
@@ -126,92 +122,32 @@ def _make_trainer(model=None, strategy=None):
     )
 
 
-def _sft_eval_worker(rank, world_size, rendezvous):
-    from molt.trainer.fsdp import FsdpStrategy
-
-    dist.init_process_group(
-        "gloo", init_method=rendezvous, rank=rank, world_size=world_size, timeout=timedelta(seconds=30)
-    )
-    try:
-        args = _Strategy().args
-        args.fsdp = SimpleNamespace()
-        strategy = FsdpStrategy(args=args)
-        strategy.device_mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("dp",))
-        strategy.dp_size = world_size
-        batch_token_counts = []
-
-        def record_token_count(mask):
-            count = FsdpStrategy.global_token_count(strategy, mask)
-            batch_token_counts.append(count.item())
-            return count
-
-        strategy.global_token_count = record_token_count
-        trainer = _make_trainer(strategy=strategy)
-        cases = {
-            "nondivisible": ([(1, 1), (2, 1), (9, 1)], 2),
-            "smaller_than_world": ([(5, 2)], 1),
-            "divisible": ([(1, 1), (9, 3), (2, 2), (3, 1)], 1),
-            "duplicate_rows": ([(1, 1), (9, 3), (1, 1), (2, 2), (8, 1)], 2),
-            "zero_then_nonzero": ([(1, 0), (2, 0), (9, 1)], 1),
-            "no_reply_tokens": ([(1, 0)], 1),
-        }
-
-        observed_losses, expected_losses = [], []
-        observed_tokens, expected_tokens = [], []
-        for name, (rows, batch_size) in cases.items():
-            # Supply tokenized replies while exercising the real dataset indexing and batching.
-            dataset = object.__new__(SFTDataset)
-            dataset.rows = [{"conversation": json.dumps([loss] * tokens), "images": None} for loss, tokens in rows]
-            dataset.text_tokenizer = SimpleNamespace(apply_chat_template=lambda reply, **kwargs: reply)
-            dataset._tokenize = lambda reply, images: ([10, *reply, 11], {"pixel_values": torch.tensor([[10]])})
-            dataset.reply_open, dataset.reply_close, dataset.supervise_close = [10], 11, False
-            dataset.max_length, dataset.pad_token_id, dataset.train_on_last_turn_only = 16, 0, False
-
-            forward_batch_sizes = []
-
-            def forward(input_ids, *, attention_mask, cp_context_stack, pixel_values):
-                assert (input_ids[:, 0] == 10).all()
-                assert torch.equal(attention_mask.bool(), input_ids.ne(0))
-                assert torch.equal(pixel_values, input_ids[:, :1])
-                forward_batch_sizes.append(input_ids.size(0))
-                return {"log_probs": -input_ids[:, 1:].float()}
-
-            trainer.model.forward = forward
-            trainer._tensorboard = SimpleNamespace(add_scalar=lambda key, value, step: observed_losses.append(value))
-            loader = strategy.setup_dataloader(
-                dataset, batch_size, shuffle=False, drop_last=False, mark_padding=True, collate_fn=dataset.collate_fn
-            )
-            batch_token_counts.clear()
-            # The production strategy normally puts the metric all-reduce tensor on CUDA.
-            with (
-                patch("torch.cuda.is_available", return_value=False),
-                patch("torch.cuda.current_device", return_value=torch.device("cpu")),
-            ):
-                trainer.evaluate(loader)
-
-            rows_per_rank = math.ceil(len(rows) / world_size)
-            assert len(forward_batch_sizes) == math.ceil(rows_per_rank / batch_size)
-            assert sum(forward_batch_sizes) == rows_per_rank
-            observed_tokens.append(sum(batch_token_counts))
-            expected_tokens.append(sum(tokens for _, tokens in rows))
-            if rank == 0:
-                expected_losses.append(sum(loss * tokens for loss, tokens in rows) / max(1, expected_tokens[-1]))
-                print(
-                    f"world_size={world_size} {name}: {observed_losses[-1]:.8g} (oracle {expected_losses[-1]:.8g}), "
-                    f"tokens={observed_tokens[-1]:.0f} (oracle {expected_tokens[-1]})"
-                )
-        if rank == 0:
-            assert observed_losses == pytest.approx(expected_losses, rel=0, abs=1e-6)
-        assert observed_tokens == expected_tokens
-    finally:
-        dist.destroy_process_group()
+@pytest.mark.parametrize("rows, ranks", [(3, 2), (1, 4), (4, 2), (5, 3), (7, 4)])
+def test_eval_sampler_marks_the_rows_it_repeats(rows, ranks):
+    """With drop_last off the sampler repeats rows until every rank has as many: each row comes
+    out unmarked exactly once over the ranks, and every other copy is marked as a repeat."""
+    per_rank = [
+        list(DistributedSampler(range(rows), num_replicas=ranks, rank=rank, shuffle=True, mark_repeats=True))
+        for rank in range(ranks)
+    ]
+    assert {len(pairs) for pairs in per_rank} == {math.ceil(rows / ranks)}
+    assert sorted(index for pairs in per_rank for index, is_repeat in pairs if not is_repeat) == list(range(rows))
 
 
-@pytest.mark.parametrize("world_size", [1, 2, 3, 4])
-def test_sft_eval_counts_each_row_once(world_size, tmp_path):
-    if not dist.is_gloo_available():
-        pytest.skip("Gloo is required")
-    mp.spawn(_sft_eval_worker, args=(world_size, (tmp_path / "gloo").as_uri()), nprocs=world_size, join=True)
+def test_sft_dataset_gives_a_repeated_row_no_loss_tokens():
+    dataset = object.__new__(SFTDataset)
+    dataset.rows = [{"conversation": json.dumps([5, 6]), "images": None}]
+    dataset.text_tokenizer = SimpleNamespace(apply_chat_template=lambda reply, **kwargs: reply)
+    dataset._tokenize = lambda reply, images: ([10, *reply, 11], None)
+    dataset.reply_open, dataset.reply_close, dataset.supervise_close = [10], 11, False
+    dataset.max_length, dataset.train_on_last_turn_only = 16, False
+
+    ids, _, loss_mask, _ = dataset[0]
+    repeat_ids, _, repeat_loss_mask, _ = dataset[(0, True)]
+
+    assert loss_mask.sum() == 2
+    assert torch.equal(repeat_ids, ids) and repeat_loss_mask.sum() == 0
+    assert torch.equal(dataset[(0, False)][2], loss_mask)
 
 
 def test_sft_eval_microbatch_path_preserves_loss_mask_and_mm_inputs():

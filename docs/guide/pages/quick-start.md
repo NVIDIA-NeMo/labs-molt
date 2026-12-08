@@ -58,9 +58,8 @@ torchrun --standalone --nproc_per_node=8 -m molt.cli.train_sft \
   --fsdp.attn_implementation te
 ```
 
-SFT eval loss averages over supervised tokens from every dataset row. Copies used to keep
-forward counts equal across ranks contribute zero weight. An eval set with rows but no
-supervised tokens reports zero loss.
+The SFT eval loss is the mean over the supervised tokens of the eval set, each row counted once
+on any number of GPUs. An eval set with no supervised token reports a loss of zero.
 
 ## Common switches
 
