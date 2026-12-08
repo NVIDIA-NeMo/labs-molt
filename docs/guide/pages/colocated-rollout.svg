@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 424" width="840" height="424" role="img" aria-labelledby="title desc">
-  <title id="title">Colocated rollout: what one GPU and its host memory hold through a training step</title>
-  <desc id="desc">Three states of one GPU. Rollout: the vLLM weights and KV cache are on the GPU, the FSDP models wait in host memory, and the idle trainer processes keep 1.5 to 5 GiB of CUDA and NCCL state on the GPU. Training step: the FSDP models have the whole GPU; the sleeping engine holds no GPU memory, its worker processes are checkpointed to host memory, and no copy of its weights is kept. Weight sync: the trainer hands the new weights to the engine on the same GPU through a CUDA IPC handle. Then the models move back to host memory, the KV cache returns, and generation resumes.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 266" width="780" height="266" role="img" aria-labelledby="title desc">
+  <title id="title">Colocated rollout: the engines and the trainer take turns on one GPU</title>
+  <desc id="desc">Two states of the same GPU. Rollout: the vLLM engines are on the GPU with their weights and KV cache, and the FSDP models wait in host memory. Training step: the FSDP models are on the GPU, and the sleeping engines hold no GPU memory and keep no copy of their weights. The engines sleep to hand the GPU over, and get the new weights back over CUDA IPC.</desc>
   <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
   <!-- SPDX-License-Identifier: Apache-2.0 -->
   <!-- The figure of the "Colocated rollout" section of scaling.md. It carries its own background,
@@ -8,111 +8,71 @@
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
     .bg { fill: #ffffff; }
-    .box { fill: #f5f5f7; }
+    .card { fill: #f5f5f7; }
     .role { font-size: 11px; font-weight: 600; letter-spacing: .5px; fill: #3f7a00; }
+    .name { font-size: 17px; font-weight: 600; fill: #1d1d1f; }
     .tag { font-size: 10.5px; font-weight: 600; letter-spacing: .5px; fill: #86868b; }
-    .name { font-size: 15px; font-weight: 600; fill: #1d1d1f; }
-    .sub, .hop, .key { font-size: 12px; fill: #6e6e73; }
-    .bn { font-size: 12px; font-weight: 600; fill: #1d1d1f; }
-    .bd { font-size: 11px; fill: #6e6e73; }
-    /* Whose memory a block is. The label inside names the owner too. */
-    .eng { fill: rgba(0, 114, 178, .14); stroke: #0072b2; stroke-width: 1.5; }
-    .trn { fill: rgba(0, 158, 115, .14); stroke: #009e73; stroke-width: 1.5; }
-    .none { fill: none; stroke: #c7c7cc; stroke-dasharray: 4 4; }
+    .who { font-size: 13px; font-weight: 600; fill: #1d1d1f; }
+    .what, .hop { font-size: 12px; fill: #6e6e73; }
+    /* Blue is the vLLM engines, green the FSDP models. A filled pill is on the GPU; a dashed one waits. */
+    .eng { fill: rgba(0, 114, 178, .13); stroke: #0072b2; stroke-width: 1.5; }
+    .trn { fill: rgba(0, 158, 115, .13); stroke: #009e73; stroke-width: 1.5; }
+    .off { fill: none; stroke-dasharray: 4 4; }
+    .eng-dot { fill: #0072b2; }
+    .trn-dot { fill: #009e73; }
     .wire { fill: none; stroke: #8e8e93; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-    .dashed { stroke-dasharray: 5 5; }
-    /* An outline in the background colour: it breaks the dashed line behind the label. */
-    .cut { paint-order: stroke; stroke: #ffffff; stroke-width: 12px; stroke-linejoin: round; }
-    .dot { fill: #1d1d1f; }
-    .num { font-size: 10px; font-weight: 700; fill: #ffffff; text-anchor: middle; }
     @media (prefers-color-scheme: dark) {
       .bg { fill: #0d1117; }
-      .cut { stroke: #0d1117; }
-      .box { fill: #161b22; stroke: #30363d; }
+      .card { fill: #161b22; stroke: #30363d; }
       .role { fill: #76b900; }
+      .name, .who { fill: #f0f6fc; }
       .tag { fill: #7d8590; }
-      .name, .bn { fill: #f0f6fc; }
-      .sub, .hop, .key, .bd { fill: #9198a1; }
+      .what, .hop { fill: #9198a1; }
       .eng { fill: rgba(0, 114, 178, .28); stroke: #3b9ad9; }
       .trn { fill: rgba(0, 158, 115, .26); stroke: #1fb58a; }
-      .none { stroke: #484f58; }
+      .off { fill: none; }
+      .eng-dot { fill: #3b9ad9; }
+      .trn-dot { fill: #1fb58a; }
       .wire { stroke: #6e7681; }
-      .dot { fill: #f0f6fc; }
-      .num { fill: #0d1117; }
     }
   </style>
 
-  <rect class="bg" width="840" height="424" rx="14"/>
+  <rect class="bg" width="780" height="266" rx="14"/>
 
-  <text class="role" x="15" y="30">ONE GPU AND ITS HOST MEMORY, THROUGH ONE STEP</text>
-  <!-- the key: two owners -->
-  <rect class="eng" x="566" y="19" width="14" height="14" rx="4"/><text class="key" x="587" y="30">vLLM engine</text>
-  <rect class="trn" x="679" y="19" width="14" height="14" rx="4"/><text class="key" x="700" y="30">FSDP models (trainer)</text>
+  <!-- ===== Rollout: the engines have the GPU ===== -->
+  <rect class="card" x="14" y="14" width="320" height="238" rx="18"/>
+  <text class="role" x="36" y="44">ROLLOUT</text>
+  <text class="name" x="36" y="68">The engines generate</text>
+  <text class="tag" x="36" y="96">ON THE GPU</text>
+  <rect class="eng" x="36" y="104" width="276" height="50" rx="12"/>
+  <circle class="eng-dot" cx="54" cy="122" r="4"/>
+  <text class="who" x="66" y="126.5">vLLM engines</text>
+  <text class="what" x="66" y="143">weights and KV cache</text>
+  <text class="tag" x="36" y="178">OFF THE GPU</text>
+  <rect class="trn off" x="36" y="186" width="276" height="50" rx="12"/>
+  <circle class="trn-dot" cx="54" cy="204" r="4"/>
+  <text class="who" x="66" y="208.5">FSDP models</text>
+  <text class="what" x="66" y="225">waiting in host memory</text>
 
-  <!-- ===== 1: Rollout ===== -->
-  <circle class="dot" cx="23" cy="56" r="8"/><text class="num" x="23" y="59.5">1</text><text class="name" x="38" y="61">Rollout</text>
-  <text class="sub" x="15" y="79">the engines generate</text>
-  <rect class="box" x="15" y="90" width="206" height="166" rx="12"/>
-  <text class="tag" x="27" y="108">GPU MEMORY</text>
-  <rect class="box" x="15" y="268" width="206" height="104" rx="12"/>
-  <text class="tag" x="27" y="286">HOST MEMORY</text>
-  <rect class="eng" x="25" y="116" width="186" height="46" rx="7"/>
-  <text class="bn" x="35" y="143">vLLM weights</text>
-  <rect class="eng" x="25" y="166" width="186" height="36" rx="7"/>
-  <text class="bn" x="35" y="188">vLLM KV cache</text>
-  <rect class="trn" x="25" y="206" width="186" height="40" rx="7"/>
-  <text class="bn" x="35" y="224">Idle trainer processes</text>
-  <text class="bd" x="35" y="239">CUDA + NCCL state, 1.5–5 GiB</text>
-  <rect class="trn" x="25" y="294" width="186" height="68" rx="7"/>
-  <text class="bn" x="35" y="326">FSDP models</text>
-  <text class="bd" x="35" y="341">weights and optimizer state</text>
+  <!-- ===== Training step: the FSDP models have the GPU ===== -->
+  <rect class="card" x="446" y="14" width="320" height="238" rx="18"/>
+  <text class="role" x="468" y="44">TRAINING STEP</text>
+  <text class="name" x="468" y="68">The trainer updates</text>
+  <text class="tag" x="468" y="96">ON THE GPU</text>
+  <rect class="trn" x="468" y="104" width="276" height="50" rx="12"/>
+  <circle class="trn-dot" cx="486" cy="122" r="4"/>
+  <text class="who" x="498" y="126.5">FSDP models</text>
+  <text class="what" x="498" y="143">weights and optimizer state</text>
+  <text class="tag" x="468" y="178">OFF THE GPU</text>
+  <rect class="eng off" x="468" y="186" width="276" height="50" rx="12"/>
+  <circle class="eng-dot" cx="486" cy="204" r="4"/>
+  <text class="who" x="498" y="208.5">vLLM engines, asleep</text>
+  <text class="what" x="498" y="225">no GPU memory, no copy of their weights</text>
 
-  <!-- ===== 3: Training step ===== -->
-  <circle class="dot" cx="325" cy="56" r="8"/><text class="num" x="325" y="59.5">3</text><text class="name" x="340" y="61">Training step</text>
-  <text class="sub" x="317" y="79">the trainer has the whole GPU</text>
-  <rect class="box" x="317" y="90" width="206" height="166" rx="12"/>
-  <text class="tag" x="329" y="108">GPU MEMORY</text>
-  <rect class="box" x="317" y="268" width="206" height="104" rx="12"/>
-  <text class="tag" x="329" y="286">HOST MEMORY</text>
-  <rect class="trn" x="327" y="116" width="186" height="100" rx="7"/>
-  <text class="bn" x="337" y="164">FSDP models</text>
-  <text class="bd" x="337" y="179">weights and optimizer state</text>
-  <rect class="none" x="327.5" y="220.5" width="185" height="25" rx="7"/>
-  <text class="bd" x="420" y="237" text-anchor="middle">vLLM: no GPU memory</text>
-  <rect class="eng" x="327" y="294" width="186" height="40" rx="7"/>
-  <text class="bn" x="337" y="312">vLLM worker processes</text>
-  <text class="bd" x="337" y="327">checkpointed, 1–3 GiB</text>
-  <rect class="none" x="327.5" y="338.5" width="185" height="23" rx="7"/>
-  <text class="bd" x="420" y="354" text-anchor="middle">no copy of the engine weights</text>
-
-  <!-- ===== 4: Weight sync ===== -->
-  <circle class="dot" cx="627" cy="56" r="8"/><text class="num" x="627" y="59.5">4</text><text class="name" x="642" y="61">Weight sync</text>
-  <text class="sub" x="619" y="79">same GPU, over CUDA IPC</text>
-  <rect class="box" x="619" y="90" width="206" height="166" rx="12"/>
-  <text class="tag" x="631" y="108">GPU MEMORY</text>
-  <rect class="box" x="619" y="268" width="206" height="104" rx="12"/>
-  <text class="tag" x="631" y="286">HOST MEMORY</text>
-  <rect class="trn" x="629" y="116" width="186" height="44" rx="7"/>
-  <text class="bn" x="639" y="136">FSDP models</text>
-  <text class="bd" x="639" y="151">the new weights</text>
-  <path class="wire" d="M659 165 V191 M653 184 L659 191 L665 184"/>
-  <text class="hop" x="673" y="182">CUDA IPC handle</text>
-  <rect class="eng" x="629" y="196" width="186" height="50" rx="7"/>
-  <text class="bn" x="639" y="219">vLLM weights</text>
-  <text class="bd" x="639" y="234">overwritten in place</text>
-  <rect class="none" x="629.5" y="294.5" width="185" height="67" rx="7"/>
-  <text class="bd" x="722" y="332" text-anchor="middle">nothing waits here</text>
-
-  <!-- 2: the hand-over to the trainer -->
-  <circle class="dot" cx="269" cy="159" r="8"/><text class="num" x="269" y="162.5">2</text>
-  <path class="wire" d="M227 179 H311 M304 173 L311 179 L304 185"/>
-  <text class="bd" x="269" y="198" text-anchor="middle">engines sleep,</text>
-  <text class="bd" x="269" y="212" text-anchor="middle">models move in</text>
-  <path class="wire" d="M529 179 H613 M606 173 L613 179 L606 185"/>
-
-  <!-- 5: back to the rollout -->
-  <path class="wire dashed" d="M722 373 V382 Q722 398 706 398 H134 Q118 398 118 382 V381"/>
-  <path class="wire" d="M111 383 L118 376 L125 383"/>
-  <text class="hop cut" x="227" y="402">models move back to host memory, the KV cache returns, generation resumes</text>
-  <circle class="dot cut" cx="213" cy="398" r="8"/><text class="num" x="213" y="401.5">5</text>
+  <!-- ===== The two hand-overs ===== -->
+  <text class="hop" x="390" y="117" text-anchor="middle">engines sleep</text>
+  <path class="wire" d="M346 129 H434 M427 123 L434 129 L427 135"/>
+  <path class="wire" d="M434 211 H346 M353 205 L346 211 L353 217"/>
+  <text class="hop" x="390" y="232" text-anchor="middle">new weights</text>
+  <text class="hop" x="390" y="247" text-anchor="middle">over CUDA IPC</text>
 </svg>
