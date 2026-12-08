@@ -33,7 +33,7 @@ from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
 from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
 from vllm.utils.network_utils import get_open_port
 
-from molt.models import Actor, PolicyLoss, agg_loss, mtp_loss_mask
+from molt.models import Actor, PolicyLoss, agg_loss
 from molt.models.utils import compute_approx_kl, masked_mean, mismatch_metrics, split_moe_aux_loss
 from molt.trainer.algorithm.experience import Experience, get_model_parallel_size
 from molt.trainer.fsdp import FsdpStrategy
@@ -167,7 +167,7 @@ class PolicyTrainer:
                 rank=rank,
                 packed_buffer_size_bytes=chunk_bytes,
             )
-        train_mtp = getattr(self.args.actor, "train_mtp_head", False)
+        train_mtp = getattr(self.args.actor, "mtp_loss_coef", 0) > 0
         self._actor_weights = ActorWeights(
             self.actor.model,
             self.strategy.ep_size,
@@ -177,7 +177,7 @@ class PolicyTrainer:
         self._weight_transfer = WeightTransferTrainerFactory.trainer_init(
             init_info=init_info, client=RayVLLMWeightSyncClient(self.vllm_engines), source=self._actor_weights
         )
-        # --actor.train_mtp_head: the head travels apart from the policy (broadcast_to_vllm), to engines
+        # --actor.mtp_loss_coef: the head travels apart from the policy (broadcast_to_vllm), to engines
         # that hold it as their draft.
         drafted = train_mtp and self.args.vllm.mtp_num_speculative_tokens > 0
         self._mtp_weights = ActorWeights(self.actor.model, self.strategy.ep_size, mtp=True) if drafted else None
@@ -590,21 +590,21 @@ class PolicyTrainer:
         if self.aux_loss:
             aux_loss, _ = split_moe_aux_loss(model_output, self.aux_loss)
             total_loss += aux_loss * self.args.actor.aux_loss_coef / num_microbatches
-        # --actor.train_mtp_head: the MTP head learns the rollout's own tokens, every rollout alike, so
+        # --actor.mtp_loss_coef: the MTP head learns the rollout's own tokens, every rollout alike, so
         # that the draft of speculative decoding keeps up with the policy. The loss reaches no policy
         # weight: the head's inputs are detached (molt.models.base) and its output head is read without
-        # gradient (Actor.forward).
+        # gradient (Actor.forward). Only the clip norm, which the policy shares, sees its gradient.
         mtp_log_probs = model_output.get("mtp_log_probs")
         if mtp_log_probs is not None:
-            trained = mtp_loss_mask(action_mask, *mtp_log_probs.shape[1:])
-            total_loss += agg_loss(
+            mtp_loss = agg_loss(
                 -mtp_log_probs,
-                trained,
+                model_output["mtp_mask"],
                 "token-mean",
                 dp_size=loss_data_parallel_size,
                 batch_num_tokens=batch_num_tokens,
-            ) / mtp_log_probs.shape[-1]
-            experience.info["mtp_loss"] = masked_mean(-mtp_log_probs, trained).detach()
+            )
+            total_loss += mtp_loss * self.args.actor.mtp_loss_coef / mtp_log_probs.shape[-1]
+            experience.info["mtp_loss"] = masked_mean(-mtp_log_probs, model_output["mtp_mask"]).detach()
         # entropy loss — only computed when entropy is actually wanted; matches
         # the return_entropy gating on the forward call above. With coef=0/None,
         # model_output.entropy was never materialized. entropy_loss is the plain
@@ -678,9 +678,6 @@ class PolicyTrainer:
             # clipped against max_norm and the grad_norm convention on wandb.
             metrics["actor_grad_norm"] = self.strategy.get_grad_norm(self.actor)
             weights["actor_grad_norm"] = None
-            if getattr(self.args.actor, "train_mtp_head", False):
-                metrics["mtp_grad_norm"] = self.strategy.mtp_grad_norm
-                weights["mtp_grad_norm"] = None
 
         for k, v in experience.info.items():
             if isinstance(v, torch.Tensor):
@@ -715,7 +712,7 @@ class PolicyTrainer:
         transfer = self._weight_transfer
         transfer.send_weights()
         if self._mtp_weights is not None:
-            # --actor.train_mtp_head: to vLLM the MTP head is a draft model of its own, which a weight
+            # --actor.mtp_loss_coef: to vLLM the MTP head is a draft model of its own, which a weight
             # update reaches in a session of its own. The same transfer runs it, with the head as the
             # source and the draft as the target. The embeddings and the output head the draft reads are
             # the policy's own tensors in the engine, already written above.
@@ -769,7 +766,7 @@ class PolicyModelActor(BaseModelActor):
             lora_dim=args.actor.lora_dim,
             lora_alpha=args.actor.lora_alpha,
             lora_target_modules=args.actor.lora_target_modules,
-            train_mtp_head=getattr(args.actor, "train_mtp_head", False),
+            train_mtp_head=getattr(args.actor, "mtp_loss_coef", 0) > 0,
         )
         if actor.peft_config is not None:
             # Two target sets the vLLM refit cannot merge: training them would leave the

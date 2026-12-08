@@ -105,20 +105,6 @@ def agg_loss(
     raise ValueError(f"Invalid loss_agg_mode: {loss_agg_mode}")
 
 
-def mtp_loss_mask(action_mask: torch.Tensor, seqlen: int, depths: int) -> torch.Tensor:
-    """Where an MTP head is trained on a rollout (--actor.train_mtp_head): ``[B, S, D]``.
-
-    Entry ``(t, d)`` stands for depth ``d`` of the head at position ``t``, which has read the policy's
-    hidden state there and the tokens up to ``t + 1 + d`` and predicts token ``t + 2 + d``. It counts where
-    that token and every token since ``t + 1`` were generated (``action_mask`` ``[B, A]`` marks the generated
-    ones among the last ``A`` tokens): the engine drafts after a token it has sampled, and never across a
-    prompt.
-    """
-    generated = nn.functional.pad(action_mask.bool(), (seqlen - action_mask.shape[1], depths + 1))
-    ahead = [generated[:, j : j + seqlen] for j in range(1, depths + 2)]  # token t + j was generated
-    return torch.stack([torch.stack(ahead[: depth + 2]).all(0) for depth in range(depths)], dim=-1)
-
-
 class SFTLoss(nn.Module):
     """
     SFT Loss

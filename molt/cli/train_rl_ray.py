@@ -361,13 +361,14 @@ if __name__ == "__main__":
         "the checkpoint's table.",
     )
     parser.add_argument(
-        "--actor.train_mtp_head",
-        action="store_true",
-        default=False,
-        help="Train the checkpoint's multi-token-prediction head during RL, on the rollouts' own tokens, so "
-        "that the draft of --vllm.mtp_num_speculative_tokens keeps up with the policy. The head's loss updates "
-        "the MTP block alone: it reaches no policy weight, and the policy's update is the same with and "
-        "without it. With speculative decoding on, every weight sync also sends the head to the engines' "
+        "--actor.mtp_loss_coef",
+        type=float,
+        default=0.0,
+        help="Train the checkpoint's multi-token-prediction head during RL, on the rollouts' own tokens, so that "
+        "the draft of --vllm.mtp_num_speculative_tokens keeps up with the policy. The loss is Megatron-Core's MTP "
+        "loss, as slime and verl use it, with this scaling factor over the number of MTP layers (0 = off; 0.1 "
+        "to 0.2 is usual). The head's inputs are detached: the loss updates the MTP block alone and reaches no "
+        "policy weight. With speculative decoding on, every weight sync also sends the head to the engines' "
         "draft. Logs mtp_loss.",
     )
 

@@ -465,7 +465,7 @@ class FsdpStrategy:
 
         synchronize_tp_replica_gradients([model], self.device_mesh)
         params = [p for p in model.parameters() if p.grad is not None]
-        self._last_grad_norm = self.mtp_grad_norm = 0.0
+        self._last_grad_norm = 0.0
         # Clip/scale only when there are grads; the optimizer tail runs either way.
         if params:
             self._maybe_debug_grad_stats(model, name)
@@ -474,32 +474,22 @@ class FsdpStrategy:
             if clip_norm is not None or self.moe_mesh is not None:
                 from nemo_automodel.components.training.utils import scale_grads_and_clip_grad_norm
 
-                # A trained MTP head (--actor.train_mtp_head) is clipped apart from the policy. Its loss
-                # reaches no policy weight; under one norm its gradient would still shrink the policy's
-                # update. The head is a child of the model, next to the backbone and the output head.
-                mtp = getattr(model, "mtp", None)
-                parts = [[model]] if mtp is None else [[m for n, m in model.named_children() if n != "mtp"], [mtp]]
-                norms = [
-                    float(
-                        scale_grads_and_clip_grad_norm(
-                            clip_norm,
-                            part,
-                            pp_enabled=False,
-                            device_mesh=self.device_mesh,
-                            moe_mesh=self.moe_mesh,
-                            ep_axis_name=(
-                                "ep" if self.moe_mesh is not None and "ep" in self.moe_mesh.mesh_dim_names else None
-                            ),
-                            foreach=False,
-                            num_label_tokens=None,
-                            dp_group_size=getattr(self, "dp_cp_size", self.dp_size),
-                        )
+                self._last_grad_norm = float(
+                    scale_grads_and_clip_grad_norm(
+                        clip_norm,
+                        [model],
+                        pp_enabled=False,
+                        device_mesh=self.device_mesh,
+                        moe_mesh=self.moe_mesh,
+                        ep_axis_name=(
+                            "ep" if self.moe_mesh is not None and "ep" in self.moe_mesh.mesh_dim_names else None
+                        ),
+                        foreach=False,
+                        num_label_tokens=None,
+                        dp_group_size=getattr(self, "dp_cp_size", self.dp_size),
                     )
-                    for part in parts
-                ]
-                self._last_grad_norm = norms[0]
-                self.mtp_grad_norm = norms[1] if mtp is not None else 0.0
-        if not math.isfinite(self._last_grad_norm + self.mtp_grad_norm):
+                )
+        if not math.isfinite(self._last_grad_norm):
             # A non-finite gradient would write NaN into the weights and the Adam moments, and the next
             # weight sync would send them to every engine. The norm is reduced over all ranks, so they
             # all skip this update together.

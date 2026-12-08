@@ -100,7 +100,7 @@ class ActorWeights(WeightSource):
     ``shift`` is added to every weight sent. The weight check syncs with it set, to see which engine
     tensors a sync writes.
 
-    ``mtp`` splits off a trained MTP head (--actor.train_mtp_head), which vLLM holds as a draft model of
+    ``mtp`` splits off a trained MTP head (--actor.mtp_loss_coef), which vLLM holds as a draft model of
     its own and updates in a session of its own: ``True`` sends the head alone, ``False`` everything
     else, ``None`` the whole state dict.
     """

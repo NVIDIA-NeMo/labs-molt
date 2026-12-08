@@ -13,11 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""--actor.train_mtp_head: the MTP head is trained on the rollouts without touching the policy.
+"""--actor.mtp_loss_coef: the MTP head is trained on the rollouts without touching the policy.
 
-The head's loss must reach the MTP block alone, the head must be clipped apart from the policy so that
-its gradient does not shrink the policy's update, and the head travels to the engines apart from the
-policy's weights.
+The head's loss must reach the MTP block alone, and the head travels to the engines apart from the
+policy's weights. tests/unit/test_actor_forward_output.py checks which tokens the head is scored on.
 """
 
 from types import SimpleNamespace
@@ -26,32 +25,9 @@ import torch
 import torch.nn as nn
 
 from molt.models.base import _detach_mtp_inputs
-from molt.models.loss import mtp_loss_mask
 from molt.trainer.fsdp.refit import ActorWeights
-from molt.trainer.fsdp.strategy import FsdpStrategy
 
 VOCAB, HIDDEN = 11, 6
-
-
-def test_the_mtp_head_is_trained_where_the_engine_would_draft():
-    """Depth d at position t predicts token t + 2 + d, and counts only where that token and every
-    token since t + 1 were generated: a draft follows a sampled token and never crosses a prompt."""
-    # Two rollouts of 9 tokens. The action mask covers the last 7: a two-turn rollout (generated tokens
-    # 2-4 and 6-8, token 5 a tool result) and a one-turn one with padding at the end.
-    action_mask = torch.tensor([[1, 1, 1, 0, 1, 1, 1], [0, 0, 1, 1, 1, 0, 0]])
-    generated = [[2, 3, 4, 6, 7, 8], [4, 5, 6]]
-
-    trained = mtp_loss_mask(action_mask, seqlen=9, depths=2)
-
-    expected = torch.zeros(2, 9, 2, dtype=torch.bool)
-    for row in range(2):
-        for t in range(9):
-            for depth in range(2):
-                span = range(t + 1, t + 3 + depth)  # the token the draft starts from, up to its target
-                expected[row, t, depth] = all(token in generated[row] for token in span)
-    assert torch.equal(trained, expected)
-    # Depth 0: positions 1, 2, 5, 6 of the first rollout and 3, 4 of the second; depth 1: 1, 5 and 3.
-    assert trained.sum(dim=(0, 1)).tolist() == [6, 3]
 
 
 class _Policy(nn.Module):
@@ -99,32 +75,6 @@ def test_the_mtp_loss_reaches_the_mtp_block_alone():
     embeds = model.embed_tokens(sequences.roll(-1, dims=-1))
     model.mtp(model.backbone(model.embed_tokens(sequences)), embed_inputs=(embeds,))[0].sum().backward()
     assert {name for name, param in model.named_parameters() if param.grad is not None} == trained
-
-
-def test_the_mtp_head_is_clipped_apart_from_the_policy():
-    """Under one norm a large MTP gradient would shrink the policy's update. With the head clipped on
-    its own, the policy's update is what it is without the head."""
-    updates = []
-    for mtp_gradient in (None, 100.0):
-        torch.manual_seed(0)
-        model = _Policy()
-        if mtp_gradient is None:
-            del model.mtp
-        optimizer = torch.optim.SGD(model.parameters(), lr=1.0)
-        before = model.backbone.weight.detach().clone()
-        for name, param in model.named_parameters():
-            param.grad = torch.full_like(param, mtp_gradient if name.startswith("mtp.") else 0.5)
-        strat = FsdpStrategy.__new__(FsdpStrategy)
-        strat.max_norm, strat._max_norm_by_optimizer = 1.0, {}
-        strat.device_mesh = strat.moe_mesh = strat._optimizer_offloader = None
-        strat.dp_size = 1
-
-        strat.optimizer_step(optimizer, model, None, name="actor", accumulate=False)
-
-        updates.append(model.backbone.weight.detach() - before)
-        policy_norm = strat.get_grad_norm(model)
-    torch.testing.assert_close(updates[0], updates[1])
-    assert strat.mtp_grad_norm > 100 and policy_norm < 10  # each part reports its own norm
 
 
 def test_a_weight_sync_sends_the_mtp_head_apart_from_the_policy():

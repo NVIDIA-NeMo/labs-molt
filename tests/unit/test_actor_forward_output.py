@@ -117,7 +117,7 @@ def test_forward_scores_token_t_plus_1_under_the_logits_of_token_t(packing, top_
 
 
 class _TableMtpLM(_TableLM):
-    """The table model with an MTP head (--actor.train_mtp_head): at every depth the head's hidden state
+    """The table model with an MTP head (--actor.mtp_loss_coef): at every depth the head's hidden state
     is the table row of the current token, and the output head, an identity, makes it the logits."""
 
     def __init__(self):
@@ -142,8 +142,12 @@ def test_forward_scores_token_t_plus_2_plus_d_under_depth_d_of_the_mtp_head(pack
     assert out["mtp_log_probs"].shape == (2, 6, 2)
     for depth in range(2):
         ahead = depth + 2  # the rows left of the last `ahead` are real tokens in both sequences
-        log_probs = TABLE[SEQUENCES[:, :-ahead], SEQUENCES[:, ahead:]] / TEMPERATURE
+        log_probs = TABLE[SEQUENCES[:, :-ahead], SEQUENCES[:, ahead:]]  # a plain cross-entropy: no temperature
         assert torch.equal(out["mtp_log_probs"][:, :-ahead, depth], log_probs)
+    # A row counts where the token it predicts was generated. ACTION_MASK marks the generated ones among
+    # tokens 3-5: token 3 in the first sequence, all three in the second.
+    assert out["mtp_mask"][..., 0].nonzero().tolist() == [[0, 1], [1, 1], [1, 2], [1, 3]]
+    assert out["mtp_mask"][..., 1].nonzero().tolist() == [[0, 0], [1, 0], [1, 1], [1, 2]]
 
     # The head's own weights learn from it; the output head it shares with the policy does not.
     out["mtp_log_probs"].sum().backward()

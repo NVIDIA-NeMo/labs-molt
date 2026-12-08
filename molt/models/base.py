@@ -201,7 +201,7 @@ def _first_token_id(config, *attr_names):
 
 
 def _detach_mtp_inputs(mtp, args, kwargs):
-    """Forward pre-hook of AutoModel's MTP module (--actor.train_mtp_head): cut its inputs off the policy.
+    """Forward pre-hook of AutoModel's MTP module (--actor.mtp_loss_coef): cut its inputs off the policy.
 
     The module reads the policy's last hidden states and the embeddings of the tokens that follow. With
     both detached, the MTP loss trains the MTP block alone.
@@ -217,7 +217,7 @@ def _detach_mtp_inputs(mtp, args, kwargs):
 def _mtp_off_kwargs(pretrain_or_model) -> dict:
     """Return the ``from_pretrained`` config-override kwarg that disables the MTP head.
 
-    Unless it trains it (--actor.train_mtp_head), the training actor does not use the
+    Unless it trains it (--actor.mtp_loss_coef), the training actor does not use the
     multi-token-prediction head (rollout spec-decode loads its own copy in vLLM).
     AutoModel deep-merges nested config dicts, so
     ``text_config={...}`` patches just that field (same mechanism as the recipe yaml's
@@ -478,7 +478,7 @@ class BaseModel(nn.Module):
         )
         if train_mtp_head:
             if getattr(self.model, "mtp", None) is None:
-                raise ValueError("--actor.train_mtp_head: this checkpoint has no MTP head that AutoModel builds.")
+                raise ValueError("--actor.mtp_loss_coef: this checkpoint has no MTP head that AutoModel builds.")
             self.model.mtp.register_forward_pre_hook(_detach_mtp_inputs, with_kwargs=True)
             self.model.mtp.requires_grad_(True)  # LoRA freezes the whole base model; the head stays trained
         # An unmatched --*.lora_target_modules leaves every parameter frozen (AutoModel freezes
@@ -810,7 +810,7 @@ class BaseModel(nn.Module):
                 invoke_pre_embed=True,
                 padding_token_id=pad_id,
             )
-            # --actor.train_mtp_head: the MTP head reads the tokens ahead of each position. AutoModel
+            # --actor.mtp_loss_coef: the MTP head reads the tokens ahead of each position. AutoModel
             # shifts them in global order before the shard cuts the sequence, as in its own recipes.
             train_mtp = self.training and getattr(self.model, "mtp", None) is not None
             mtp_inputs = self.model.prepare_mtp_inputs_for_cp(cp_batch) if train_mtp else None
