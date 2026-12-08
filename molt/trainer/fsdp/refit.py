@@ -22,7 +22,7 @@ what it does not have, so which weights to accept is decided on the vLLM side.
 """
 
 from functools import cached_property
-from typing import Iterator, List, Tuple
+from typing import Iterator, List, Optional, Tuple
 
 import torch
 from nemo_automodel.components.models.qwen3_8_flash_next.engram import (
@@ -99,11 +99,22 @@ class ActorWeights(WeightSource):
 
     ``shift`` is added to every weight sent. The weight check syncs with it set, to see which engine
     tensors a sync writes.
+
+    ``mtp`` splits off a trained MTP head (--actor.train_mtp_head), which vLLM holds as a draft model of
+    its own and updates in a session of its own: ``True`` sends the head alone, ``False`` everything
+    else, ``None`` the whole state dict.
     """
 
-    def __init__(self, model: torch.nn.Module, ep_size: int = 1, freeze_ngram_embedding: bool = False):
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        ep_size: int = 1,
+        freeze_ngram_embedding: bool = False,
+        mtp: Optional[bool] = None,
+    ):
         self.model = model
         self.ep_size = ep_size
+        self.mtp = mtp
         self.shift = 0.0
         # The only weights not sent. The weight check expects exactly these to stay unwritten.
         self.unsent_tables = (
@@ -130,7 +141,7 @@ class ActorWeights(WeightSource):
         for name, tensor in state.items():
             if not torch.is_tensor(tensor) or name.endswith(_NOT_WEIGHTS):
                 continue
-            if id(params[name]) in unsent:
+            if id(params[name]) in unsent or (self.mtp is not None and name.startswith("mtp.") != self.mtp):
                 continue
             # An expert that is not a DTensor holds this rank's experts only (BackendConfig
             # experts="te"): gathering it would silently send rank 0's slice.

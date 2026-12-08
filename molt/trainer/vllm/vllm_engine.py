@@ -270,6 +270,11 @@ class RolloutRayActor:
         assert await self.llm.is_paused(), "start_weight_update needs pause_generation first"
         await self.llm.start_weight_update()
 
+    async def start_draft_weight_update(self):
+        # --actor.train_mtp_head: the same update, written into the draft model (the MTP head).
+        assert await self.llm.is_paused(), "start_draft_weight_update needs pause_generation first"
+        await self.llm.start_draft_weight_update()
+
     async def update_weights(self, request):
         await self.llm.update_weights(request)
 
@@ -503,8 +508,9 @@ def create_vllm_engines(
         actor_kwargs["max_logprobs"] = max_logprobs
 
     # method="mtp" makes vLLM build the draft from the checkpoint's own MTP head; a bare token count
-    # would mean a separate draft model. The weight sync does not reach that head and it is not
-    # trained, but it shares the embeddings and the LM head with the policy, so it follows it.
+    # would mean a separate draft model. The head shares the embeddings and the LM head with the
+    # policy, so it follows it. Its own block stays at the checkpoint's weights unless
+    # --actor.train_mtp_head trains it, in which case every weight sync sends it too.
     if mtp_num_speculative_tokens and mtp_num_speculative_tokens > 0:
         actor_kwargs["speculative_config"] = {
             "method": "mtp",

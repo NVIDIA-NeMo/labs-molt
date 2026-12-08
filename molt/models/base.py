@@ -200,11 +200,26 @@ def _first_token_id(config, *attr_names):
     return None
 
 
+def _detach_mtp_inputs(mtp, args, kwargs):
+    """Forward pre-hook of AutoModel's MTP module (--actor.train_mtp_head): cut its inputs off the policy.
+
+    The module reads the policy's last hidden states and the embeddings of the tokens that follow. With
+    both detached, the MTP loss trains the MTP block alone.
+    """
+    embed_fn, embed_inputs = kwargs.get("embed_fn"), kwargs.get("embed_inputs")
+    if embed_fn is not None:
+        kwargs["embed_fn"] = lambda ids: embed_fn(ids).detach()
+    if embed_inputs is not None:
+        kwargs["embed_inputs"] = tuple(embeds.detach() for embeds in embed_inputs)
+    return (args[0].detach(), *args[1:]), kwargs
+
+
 def _mtp_off_kwargs(pretrain_or_model) -> dict:
     """Return the ``from_pretrained`` config-override kwarg that disables the MTP head.
 
-    The training actor never uses the multi-token-prediction head (rollout spec-decode
-    loads its own copy in vLLM). AutoModel deep-merges nested config dicts, so
+    Unless it trains it (--actor.train_mtp_head), the training actor does not use the
+    multi-token-prediction head (rollout spec-decode loads its own copy in vLLM).
+    AutoModel deep-merges nested config dicts, so
     ``text_config={...}`` patches just that field (same mechanism as the recipe yaml's
     ``text_config.mtp_num_hidden_layers: 0``). Returns ``{}`` when MTP is absent or the
     path can't be introspected."""
@@ -260,6 +275,7 @@ class BaseModel(nn.Module):
         lora_dim: int = 0,
         lora_alpha: int = 32,
         lora_target_modules: list[str] | None = None,
+        train_mtp_head: bool = False,
         **kwargs,
     ) -> None:
         super().__init__()
@@ -457,9 +473,13 @@ class BaseModel(nn.Module):
             peft_config=self.peft_config,
             # Disable the MTP head via AutoModel's config-override deep-merge (see
             # _mtp_off_kwargs); no-op without MTP.
-            **_mtp_off_kwargs(pretrain_or_model),
+            **({} if train_mtp_head else _mtp_off_kwargs(pretrain_or_model)),
             **backend_kwarg,
         )
+        if train_mtp_head:
+            if getattr(self.model, "mtp", None) is None:
+                raise ValueError("--actor.train_mtp_head: this checkpoint has no MTP head that AutoModel builds.")
+            self.model.mtp.register_forward_pre_hook(_detach_mtp_inputs, with_kwargs=True)
         # An unmatched --*.lora_target_modules leaves every parameter frozen (AutoModel freezes
         # the base before patching); fail instead of training nothing.
         if self.peft_config is not None and not any(p.requires_grad for p in self.model.parameters()):

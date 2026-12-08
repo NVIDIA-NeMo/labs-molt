@@ -22,7 +22,7 @@ import torch
 import torch.nn as nn
 
 from .score_centering import score_centering_correction
-from .utils import LOG_RATIO_LIMIT, masked_mean
+from .utils import LOG_RATIO_LIMIT, log_probs_from_logits, masked_mean
 
 
 def masked_sum(values: torch.Tensor, mask: torch.Tensor, dim: int | tuple[int, ...] | None = None) -> torch.Tensor:
@@ -103,6 +103,29 @@ def agg_loss(
         return seq_losses.sum() / global_batch_size * dp_size
 
     raise ValueError(f"Invalid loss_agg_mode: {loss_agg_mode}")
+
+
+def mtp_nll(
+    mtp_hidden: list[torch.Tensor], output_head: torch.Tensor, sequences: torch.Tensor, action_mask: torch.Tensor
+) -> torch.Tensor:
+    """Negative log-likelihood of a rollout's own tokens under its MTP head (--actor.train_mtp_head): one
+    value per trained (position, depth), flattened.
+
+    ``mtp_hidden[k]`` ``[B, S, H]`` is the head's output at depth ``k``: at position ``t`` it has read the
+    policy's hidden state there and the tokens up to ``t + 1 + k``, and ``output_head`` ``[V, H]`` turns it
+    into the prediction of token ``t + 2 + k``. A position is trained where that token and every token since
+    ``t + 1`` were generated (``action_mask`` ``[B, A]`` marks the generated ones among the last ``A``
+    tokens): the engine drafts after a token it has sampled, and never across a prompt.
+    """
+    generated = nn.functional.pad(action_mask.bool(), (sequences.shape[1] - action_mask.shape[1], 0))
+    nll = [output_head.new_zeros(0, dtype=torch.float32)]
+    for depth, hidden in enumerate(mtp_hidden):
+        length = sequences.shape[1] - depth - 2
+        trained = torch.stack([generated[:, j : j + length] for j in range(1, depth + 3)]).all(0)
+        if trained.any():
+            targets = sequences[:, depth + 2 :][trained]
+            nll.append(-log_probs_from_logits(hidden[:, :length][trained], targets, head=output_head))
+    return torch.cat(nll)
 
 
 class SFTLoss(nn.Module):

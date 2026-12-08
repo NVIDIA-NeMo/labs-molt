@@ -22,6 +22,7 @@ from .loss import (
     SFTLoss,
     ValueLoss,
     agg_loss,
+    mtp_nll,
 )
 
 __all__ = [
@@ -31,4 +32,5 @@ __all__ = [
     "PolicyLoss",
     "ValueLoss",
     "agg_loss",
+    "mtp_nll",
 ]

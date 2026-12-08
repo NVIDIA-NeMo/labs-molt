@@ -360,6 +360,15 @@ if __name__ == "__main__":
         "parameters), in the actor and the critic. It is not trained and not synced to vLLM, which keeps "
         "the checkpoint's table.",
     )
+    parser.add_argument(
+        "--actor.train_mtp_head",
+        action="store_true",
+        default=False,
+        help="Train the checkpoint's multi-token-prediction head during RL, on the rollouts' own tokens, so "
+        "that the draft of --vllm.mtp_num_speculative_tokens keeps up with the policy. The head's loss updates "
+        "the MTP block alone: it reaches no policy weight, and the policy's update is the same with and "
+        "without it. Every weight sync also sends the head to the engines' draft. Logs mtp_loss.",
+    )
 
     # LoRA (0 = off, full fine-tune)
     parser.add_argument("--actor.lora_dim", type=int, default=0, help="LoRA rank; 0 disables LoRA.")
@@ -1293,6 +1302,23 @@ if __name__ == "__main__":
             "the rollout engine's routed-experts capture misaligns under speculative "
             "decoding. Disable MTP or run without routing replay."
         )
+
+    if args.actor.train_mtp_head:
+        unsupported = {
+            # Without speculative decoding the engines hold no draft to send the head to.
+            "--vllm.mtp_num_speculative_tokens 0": args.vllm.mtp_num_speculative_tokens <= 0,
+            "--fsdp.tp_size > 1": args.fsdp.tp_size > 1,
+            "--fsdp.cp_size > 1": args.fsdp.cp_size > 1,
+            "--fsdp.packing_samples": args.fsdp.packing_samples,
+            "--actor.lora_dim": args.actor.lora_dim > 0,
+            "--train.colocate_all_models": args.train.colocate_all_models,
+            # A direct reload wants every weight the draft loaded in each of its updates.
+            "--vllm.reload_mode auto / direct": args.vllm.reload_mode != "layerwise",
+        }
+        if any(unsupported.values()):
+            raise ValueError(
+                "--actor.train_mtp_head does not support " + ", ".join(k for k, v in unsupported.items() if v)
+            )
 
     if args.vllm.enable_prefix_caching and args.vllm.mtp_num_speculative_tokens > 0:
         # Each feature alone leaves the rollout log-probs clean; together they inflate vllm_kl
