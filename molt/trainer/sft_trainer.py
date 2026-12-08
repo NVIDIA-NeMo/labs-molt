@@ -324,7 +324,7 @@ class SFTTrainer:
                 for k, v in logs_dict.items():
                     self._tensorboard.add_scalar(f"train/{k}", v, global_step)
 
-        # eval — an empty eval_dataloader would zero-divide inside evaluate()
+        # Skip evaluation when there are no rows to score.
         if global_step % args.eval.steps == 0 and self.eval_dataloader is not None and len(self.eval_dataloader) > 0:
             self.evaluate(self.eval_dataloader, global_step)
 
@@ -375,7 +375,7 @@ class SFTTrainer:
                 # value the exact global token mean after the DP all-reduce.
                 loss_sum += batch_frac * batch_num_tokens
                 token_sum += batch_num_tokens
-                bar_dict = {"eval sft_loss": loss_sum / token_sum}
+                bar_dict = {"eval sft_loss": loss_sum / token_sum.clamp_min(1)}
                 step_bar.update()
                 last_logs = self.strategy.all_reduce(bar_dict)
                 step_bar.set_postfix(last_logs)

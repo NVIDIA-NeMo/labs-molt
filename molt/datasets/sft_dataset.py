@@ -235,13 +235,17 @@ class SFTDataset(Dataset):
         return len(self.rows)
 
     def __getitem__(self, idx):
+        is_padding = False
+        if isinstance(idx, tuple):
+            idx, is_padding = idx
         row = self.rows[idx]
         messages = json.loads(row["conversation"])
         images = row["images"]
         text = self.text_tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
         token_ids, mm_inputs = self._tokenize(text, images)
-        loss_mask = self._loss_mask(token_ids)
-        if not any(loss_mask):
+        # Padding copies still run a real forward on every rank.
+        loss_mask = [0.0] * len(token_ids) if is_padding else self._loss_mask(token_ids)
+        if not is_padding and not any(loss_mask):
             # No supervised tokens — the sample contributes zero loss. Most often
             # this is VLM over-length truncation in _tokenize keeping only the
             # tokens up to the last image placeholder (dropping the assistant
