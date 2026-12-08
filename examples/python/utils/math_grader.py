@@ -128,7 +128,8 @@ def extract_answer(text: str) -> str | None:
         )
     )
     for match in reversed(answer_matches):
-        candidate = match.group(1).strip()
+        # Markdown bold around the phrase or the answer ("**Answer:** 34") is not part of the answer.
+        candidate = match.group(1).strip().strip("*").strip()
         if candidate:
             return candidate
 
