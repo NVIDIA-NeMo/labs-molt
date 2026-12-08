@@ -542,8 +542,9 @@ if __name__ == "__main__":
         help="Score centering (https://arxiv.org/abs/2609.20807): record the rollout sampler's top-k log-probs per "
         "generated token and subtract its expected score from the policy loss, so vLLM/trainer drift cancels "
         "without an importance ratio. 0 = off; the paper uses 128 and reports 32 within noise at a quarter of the "
-        "payload. Needs one update per batch (--train.max_epochs 1), --rollout.top_p 1.0 and fsdp tp_size 1; "
-        "composes with is_correction_level token (mode trunc/clip/mask = the paper's TIS/MIS variants).",
+        "payload. Training requires `--train.force_on_policy` and `--train.max_epochs 1` for one optimizer step per "
+        "rollout batch. Use `--rollout.top_p 1.0`, positive temperature and `--fsdp.tp_size 1`. "
+        "Composes with is_correction_level token (mode trunc/clip/mask = the paper's TIS/MIS variants).",
     )
     parser.add_argument(
         "--algo.advantage.is_correction_threshold",
@@ -1211,11 +1212,12 @@ if __name__ == "__main__":
 
     # Which IS correction score centering composes with is checked where the loss is built (PolicyLoss).
     if args.algo.advantage.score_centering_top_k:
-        if args.train.max_epochs != 1:
-            # The centered term is the REINFORCE score; a second epoch over the same batch moves the
-            # policy ratio off 1 and the clipped surrogate no longer is that score.
+        if not args.eval.eval_only and (not args.train.force_on_policy or args.train.max_epochs != 1):
+            # Score centering assumes the PPO ratio stays at 1. Multiple windows within one epoch
+            # would also update the policy before later microbatches use the saved old log-probs.
             raise ValueError(
-                "--algo.advantage.score_centering_top_k needs one update per batch (--train.max_epochs 1)"
+                "--algo.advantage.score_centering_top_k requires --train.force_on_policy and --train.max_epochs 1 "
+                "for one optimizer step per rollout batch"
             )
         if args.rollout.top_p != 1.0 or args.rollout.temperature <= 0:
             # The head plus the reconstructed tail must be the distribution the engine actually sampled
