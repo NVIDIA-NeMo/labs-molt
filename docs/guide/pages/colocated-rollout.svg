@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 266" width="780" height="266" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 304" width="780" height="304" role="img" aria-labelledby="title desc">
   <title id="title">Colocated rollout: the engines and the trainer take turns on one GPU</title>
-  <desc id="desc">Two states of the same GPU. Rollout: the vLLM engines are on the GPU with their weights and KV cache, and the FSDP models wait in host memory. Training step: the FSDP models are on the GPU, and the sleeping engines hold no GPU memory and keep no copy of their weights. The engines sleep to hand the GPU over, and get the new weights back over CUDA IPC.</desc>
+  <desc id="desc">Two states of the same GPU. Rollout: the vLLM engines are on the GPU with their weights, KV cache and CUDA runtime, and the FSDP models wait in host memory. Training step: the FSDP models are on the GPU, and the sleeping engines hold no GPU memory: their weights are dropped, their KV cache is freed, and their CUDA runtime is checkpointed to host memory. The engines sleep to hand the GPU over, and get the new weights back over CUDA IPC.</desc>
   <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
   <!-- SPDX-License-Identifier: Apache-2.0 -->
   <!-- The figure of the "Colocated rollout" section of scaling.md. It carries its own background,
@@ -14,7 +14,7 @@
     .tag { font-size: 10.5px; font-weight: 600; letter-spacing: .5px; fill: #86868b; }
     .who { font-size: 13px; font-weight: 600; fill: #1d1d1f; }
     .what, .hop { font-size: 12px; fill: #6e6e73; }
-    /* Blue is the vLLM engines, green the FSDP models. A filled pill is on the GPU; a dashed one waits. */
+    /* Blue is the vLLM engines, green the FSDP models. A filled pill is on the GPU; a dashed one is off it. */
     .eng { fill: rgba(0, 114, 178, .13); stroke: #0072b2; stroke-width: 1.5; }
     .trn { fill: rgba(0, 158, 115, .13); stroke: #009e73; stroke-width: 1.5; }
     .off { fill: none; stroke-dasharray: 4 4; }
@@ -37,42 +37,43 @@
     }
   </style>
 
-  <rect class="bg" width="780" height="266" rx="14"/>
+  <rect class="bg" width="780" height="304" rx="14"/>
 
   <!-- ===== Rollout: the engines have the GPU ===== -->
-  <rect class="card" x="14" y="14" width="320" height="238" rx="18"/>
+  <rect class="card" x="14" y="14" width="320" height="276" rx="18"/>
   <text class="role" x="36" y="44">ROLLOUT</text>
   <text class="name" x="36" y="68">The engines generate</text>
   <text class="tag" x="36" y="96">ON THE GPU</text>
-  <rect class="eng" x="36" y="104" width="276" height="50" rx="12"/>
-  <circle class="eng-dot" cx="54" cy="122" r="4"/>
-  <text class="who" x="66" y="126.5">vLLM engines</text>
-  <text class="what" x="66" y="143">weights and KV cache</text>
-  <text class="tag" x="36" y="178">OFF THE GPU</text>
-  <rect class="trn off" x="36" y="186" width="276" height="50" rx="12"/>
-  <circle class="trn-dot" cx="54" cy="204" r="4"/>
-  <text class="who" x="66" y="208.5">FSDP models</text>
-  <text class="what" x="66" y="225">waiting in host memory</text>
+  <rect class="eng" x="36" y="104" width="276" height="68" rx="12"/>
+  <circle class="eng-dot" cx="54" cy="129" r="4"/>
+  <text class="who" x="66" y="133.5">vLLM engines</text>
+  <text class="what" x="66" y="151">weights, KV cache, CUDA runtime</text>
+  <text class="tag" x="36" y="196">OFF THE GPU</text>
+  <rect class="trn off" x="36" y="204" width="276" height="68" rx="12"/>
+  <circle class="trn-dot" cx="54" cy="229" r="4"/>
+  <text class="who" x="66" y="233.5">FSDP models</text>
+  <text class="what" x="66" y="251">waiting in host memory</text>
 
   <!-- ===== Training step: the FSDP models have the GPU ===== -->
-  <rect class="card" x="446" y="14" width="320" height="238" rx="18"/>
+  <rect class="card" x="446" y="14" width="320" height="276" rx="18"/>
   <text class="role" x="468" y="44">TRAINING STEP</text>
   <text class="name" x="468" y="68">The trainer updates</text>
   <text class="tag" x="468" y="96">ON THE GPU</text>
-  <rect class="trn" x="468" y="104" width="276" height="50" rx="12"/>
-  <circle class="trn-dot" cx="486" cy="122" r="4"/>
-  <text class="who" x="498" y="126.5">FSDP models</text>
-  <text class="what" x="498" y="143">weights and optimizer state</text>
-  <text class="tag" x="468" y="178">OFF THE GPU</text>
-  <rect class="eng off" x="468" y="186" width="276" height="50" rx="12"/>
-  <circle class="eng-dot" cx="486" cy="204" r="4"/>
-  <text class="who" x="498" y="208.5">vLLM engines, asleep</text>
-  <text class="what" x="498" y="225">no GPU memory, no copy of their weights</text>
+  <rect class="trn" x="468" y="104" width="276" height="68" rx="12"/>
+  <circle class="trn-dot" cx="486" cy="129" r="4"/>
+  <text class="who" x="498" y="133.5">FSDP models</text>
+  <text class="what" x="498" y="151">weights and optimizer state</text>
+  <text class="tag" x="468" y="196">OFF THE GPU</text>
+  <rect class="eng off" x="468" y="204" width="276" height="68" rx="12"/>
+  <circle class="eng-dot" cx="486" cy="221" r="4"/>
+  <text class="who" x="498" y="225.5">vLLM engines: 0 GPU memory</text>
+  <text class="what" x="498" y="243">weights dropped, KV cache freed,</text>
+  <text class="what" x="498" y="259">CUDA runtime checkpointed to the host</text>
 
   <!-- ===== The two hand-overs ===== -->
-  <text class="hop" x="390" y="117" text-anchor="middle">engines sleep</text>
-  <path class="wire" d="M346 129 H434 M427 123 L434 129 L427 135"/>
-  <path class="wire" d="M434 211 H346 M353 205 L346 211 L353 217"/>
-  <text class="hop" x="390" y="232" text-anchor="middle">new weights</text>
-  <text class="hop" x="390" y="247" text-anchor="middle">over CUDA IPC</text>
+  <text class="hop" x="390" y="126" text-anchor="middle">engines sleep</text>
+  <path class="wire" d="M346 138 H434 M427 132 L434 138 L427 144"/>
+  <path class="wire" d="M434 238 H346 M353 232 L346 238 L353 244"/>
+  <text class="hop" x="390" y="259" text-anchor="middle">new weights</text>
+  <text class="hop" x="390" y="274" text-anchor="middle">over CUDA IPC</text>
 </svg>
