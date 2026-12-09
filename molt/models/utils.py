@@ -103,15 +103,10 @@ def compute_approx_kl(
     return kl.clamp(min=-10, max=10)
 
 
-def log_probs_from_logits(
-    logits: torch.Tensor, labels: torch.Tensor, temperature: float = 1.0, head: Optional[torch.Tensor] = None
-) -> torch.Tensor:
+def log_probs_from_logits(logits: torch.Tensor, labels: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
     """Log-probs of ``labels`` under ``logits``: one target per position (returns ``logits.shape[:-1]``)
     or several (``labels`` with a trailing ``k`` dim, e.g. the sampler's top-k ids; returns
-    ``logits.shape[:-1] + (k,)``).
-
-    With ``head`` ``[V, H]``, ``logits`` holds hidden states and each chunk is projected by it first, so
-    the ``[N, V]`` logits never exist at once."""
+    ``logits.shape[:-1] + (k,)``)."""
     batch_dim = logits.shape[:-1]
     last_dim = logits.shape[-1]
     flat_logits = logits.reshape(-1, last_dim)
@@ -124,7 +119,7 @@ def log_probs_from_logits(
     #
     # Fast path: fused triton CE kernel only supports fp32/fp64.
     # https://github.com/OpenRLHF/OpenRLHF/pull/718#issuecomment-2641081881
-    if logits.dtype in [torch.float32, torch.float64] and not several and head is None:
+    if logits.dtype in [torch.float32, torch.float64] and not several:
         try:
             from flash_attn.ops.triton.cross_entropy import cross_entropy_loss
 
@@ -139,7 +134,7 @@ def log_probs_from_logits(
     # chunk is kept small because it shares the GPU with the optimizer and the activations.
     # Each chunk is recomputed in backward: autograd would otherwise keep every fp32 chunk alive.
     def chunk_log_probs(chunk_logits, chunk_labels):
-        chunk = (chunk_logits if head is None else nn.functional.linear(chunk_logits, head)).float()
+        chunk = chunk_logits.float()
         if temperature != 1.0:
             chunk = chunk / temperature
         return chunk.gather(dim=-1, index=chunk_labels) - torch.logsumexp(chunk, dim=-1, keepdim=True)

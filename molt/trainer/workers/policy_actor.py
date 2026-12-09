@@ -591,18 +591,12 @@ class PolicyTrainer:
         # weight: the head's inputs are detached (molt.models.base) and its output head is read without
         # gradient (Actor.forward). Only the clip norm, which the policy shares, sees its gradient.
         if self.args.actor.mtp_loss_coef > 0:
-            if "mtp_log_probs" not in model_output:
+            if "mtp_loss" not in model_output:
                 raise RuntimeError("--actor.mtp_loss_coef: this model's MTP head returns no hidden states to score.")
-            mtp_log_probs = model_output["mtp_log_probs"]
-            mtp_loss = agg_loss(
-                -mtp_log_probs,
-                model_output["mtp_mask"],
-                "token-mean",
-                dp_size=loss_data_parallel_size,
-                batch_num_tokens=batch_num_tokens,
-            )
-            total_loss += mtp_loss * self.args.actor.mtp_loss_coef / mtp_log_probs.shape[-1]
-            experience.info["mtp_loss"] = masked_mean(-mtp_log_probs, model_output["mtp_mask"]).detach()
+            # A token mean over the update, like the policy loss (agg_loss's "token-mean").
+            mtp_loss = model_output["mtp_loss"] / batch_num_tokens * loss_data_parallel_size
+            total_loss += mtp_loss * self.args.actor.mtp_loss_coef
+            experience.info["mtp_loss"] = (model_output["mtp_loss"] / model_output["mtp_tokens"].clamp(min=1)).detach()
         # entropy loss — only computed when entropy is actually wanted; matches
         # the return_entropy gating on the forward call above. With coef=0/None,
         # model_output.entropy was never materialized. entropy_loss is the plain

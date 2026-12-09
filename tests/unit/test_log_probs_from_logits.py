@@ -36,23 +36,6 @@ def test_chunked_log_probs_match_log_softmax_in_value_and_gradient():
     torch.testing.assert_close(logits.grad.float(), ref_logits.grad.to(torch.bfloat16).float(), atol=1e-2, rtol=1e-2)
 
 
-def test_log_probs_from_hidden_states_project_each_chunk_by_the_head():
-    # 700 rows: several chunks and a partial one. The logits of all rows never exist at once.
-    torch.manual_seed(0)
-    hidden = torch.randn(700, 16, requires_grad=True)
-    head = torch.randn(1000, 16)
-    labels = torch.randint(0, 1000, (700,))
-
-    log_probs = log_probs_from_logits(hidden, labels, temperature=0.7, head=head)
-    log_probs.sum().backward()
-
-    ref_hidden = hidden.detach().clone().requires_grad_(True)
-    reference = torch.log_softmax(ref_hidden @ head.T / 0.7, dim=-1).gather(-1, labels.unsqueeze(-1)).squeeze(-1)
-    reference.sum().backward()
-    torch.testing.assert_close(log_probs, reference.detach(), atol=1e-5, rtol=1e-5)
-    torch.testing.assert_close(hidden.grad, ref_hidden.grad, atol=1e-5, rtol=1e-4)
-
-
 def test_log_probs_from_logits_gathers_several_targets_per_position():
     torch.manual_seed(0)
     logits = torch.randn(2, 5, 50, dtype=torch.bfloat16)

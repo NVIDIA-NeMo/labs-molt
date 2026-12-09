@@ -144,19 +144,23 @@ def test_forward_scores_token_t_plus_2_plus_d_under_depth_d_of_the_mtp_head(pack
     actor.model.flat_hidden = flat_hidden
     out = actor(SEQUENCES, ACTION_MASK, attention_mask=ATTENTION_MASK)
 
-    assert out["mtp_log_probs"].shape == (2, 6, 2)
-    for depth in range(2):
-        ahead = depth + 2  # the rows left of the last `ahead` are real tokens in both sequences
-        log_probs = TABLE[SEQUENCES[:, :-ahead], SEQUENCES[:, ahead:]]  # a plain cross-entropy: no temperature
-        assert torch.equal(out["mtp_log_probs"][:, :-ahead, depth], log_probs)
-    # A row counts where the token it predicts was generated. ACTION_MASK marks the generated ones among
-    # tokens 3-5: token 3 in the first sequence, all three in the second.
-    assert out["mtp_mask"][..., 0].nonzero().tolist() == [[0, 1], [1, 1], [1, 2], [1, 3]]
-    assert out["mtp_mask"][..., 1].nonzero().tolist() == [[0, 0], [1, 0], [1, 1], [1, 2]]
+    assert torch.allclose(out["mtp_loss"], _expected_mtp_loss(), atol=1e-4)
+    assert out["mtp_tokens"] == 4  # the generated tokens: one in the first sequence, three in the second
 
     # The head's own weights learn from it; the output head it shares with the policy does not.
-    out["mtp_log_probs"].sum().backward()
+    out["mtp_loss"].backward()
     assert actor.model.mtp_scale.grad is not None and actor.model.lm_head.weight.grad is None
+
+
+def _expected_mtp_loss():
+    """Depth d at row t is scored on token t + 2 + d, where the policy generated that token (ACTION_MASK marks
+    the generated ones among tokens 3-5): a plain cross-entropy, no temperature, summed and averaged over depths."""
+    generated = torch.cat([torch.zeros(2, 3, dtype=torch.bool), ACTION_MASK.bool()], dim=1)
+    total = 0.0
+    for ahead in (2, 3):
+        log_probs = TABLE[SEQUENCES[:, :-ahead], SEQUENCES[:, ahead:]]
+        total = total - (log_probs * generated[:, ahead:]).sum()
+    return total / 2
 
 
 def test_the_mtp_head_is_scored_under_the_merged_output_head_of_lora():
@@ -168,4 +172,4 @@ def test_the_mtp_head_is_scored_under_the_merged_output_head_of_lora():
     head.lora_B.weight.data.copy_(2 * torch.eye(V))
     out = actor(SEQUENCES, ACTION_MASK, attention_mask=ATTENTION_MASK)
 
-    assert torch.equal(out["mtp_log_probs"][:, :-2, 0], TABLE[SEQUENCES[:, :-2], SEQUENCES[:, 2:]])
+    assert torch.allclose(out["mtp_loss"], _expected_mtp_loss(), atol=1e-4)
