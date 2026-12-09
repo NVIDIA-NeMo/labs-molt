@@ -279,6 +279,11 @@ def test_eval_filter_keeps_small_powers_and_factorials(answer, target):
         ("<answer>7</answer> then <answer>36</answer> and truncated <answer>9", "36", "36", 1.0),
         ("There were 5 unanswered questions; final answer: 36", "36", "36", 1.0),
         ("The answer is x > 3", "x > 3", "x > 3", 1.0),  # an inequality is kept whole
+        # Markdown bold on the "Answer:" line the DAPO prompts ask for
+        ("**Answer:** 34", "34", "34", 1.0),
+        ("**Answer: 34**", "34", "34", 1.0),
+        ("Answer: **34**", "34", "34", 1.0),
+        ("**Answer:**\n34", "34", "34", 1.0),
     ],
 )
 def test_score_response_extracts_answer_tags_and_word_bounded_phrases(
