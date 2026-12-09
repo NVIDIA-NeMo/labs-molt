@@ -146,3 +146,22 @@ def test_a_new_best_hf_export_replaces_the_previous_one(tmp_path):
     strategy.prune_checkpoints(root, "best_global_step10", max_num=3)
 
     assert set(os.listdir(root)) == {"best_global_step10", "global_step10"}
+
+
+def test_hf_export_dir_is_not_a_checkpoint(tmp_path):
+    """SFT writes its HF exports to ckpt.path/_hf, next to the DCP checkpoints. DCP pruning must not
+    count or evict that dir: the exports have their own --ckpt.max_num, pruned inside _hf."""
+    root = str(tmp_path)
+    cm = _cm()
+    for name, age_s in [("global_step1", 20), ("global_step2", 10), ("global_step3", 0)]:
+        _make_ckpt_dir(root, name, 1024, age_s=age_s)
+        _make_ckpt_dir(os.path.join(root, "_hf"), name, 1024)
+    # The DCP save of a step prunes before that step's HF export lands, so _hf is older than current_tag.
+    stamp = time.time() - 5
+    os.utime(os.path.join(root, "_hf"), (stamp, stamp))
+
+    cm._prune_checkpoints(root, current_tag="global_step3", max_num=2, max_mem=0, is_best=False)
+    assert set(os.listdir(root)) == {"_hf", "global_step2", "global_step3"}
+
+    cm._prune_checkpoints(root, current_tag="global_step3", max_num=1, max_mem=0, is_best=False)
+    assert set(os.listdir(root)) == {"_hf", "global_step3"}
