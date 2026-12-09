@@ -99,11 +99,22 @@ class ActorWeights(WeightSource):
 
     ``shift`` is added to every weight sent. The weight check syncs with it set, to see which engine
     tensors a sync writes.
+
+    ``mtp`` sends the model's MTP head instead of the policy. vLLM holds a trained head
+    (--actor.mtp_loss_coef) as a draft model of its own and updates it in a session of its own; the
+    policy's session never carries it.
     """
 
-    def __init__(self, model: torch.nn.Module, ep_size: int = 1, freeze_ngram_embedding: bool = False):
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        ep_size: int = 1,
+        freeze_ngram_embedding: bool = False,
+        mtp: bool = False,
+    ):
         self.model = model
         self.ep_size = ep_size
+        self.mtp = mtp
         self.shift = 0.0
         # The only weights not sent. The weight check expects exactly these to stay unwritten.
         self.unsent_tables = (
@@ -124,13 +135,16 @@ class ActorWeights(WeightSource):
         # path need not be a state-dict key (see _lora_merge_map).
         params = self.model.state_dict(keep_vars=True)
         unsent = {id(table.weight) for table in self.unsent_tables}
+        # The head by identity too: a model may hold it under an inner module, away from the name "mtp.".
+        mtp = getattr(self.model, "mtp", None)
+        head = {id(tensor) for tensor in (*mtp.parameters(), *mtp.buffers())} if mtp is not None else set()
         lora = _lora_merge_map(self.model, state)
         adapter = getattr(self.model, "state_dict_adapter", None)
         config = getattr(self.model, "config", None)
         for name, tensor in state.items():
             if not torch.is_tensor(tensor) or name.endswith(_NOT_WEIGHTS):
                 continue
-            if id(params[name]) in unsent:
+            if id(params[name]) in unsent or (id(params[name]) in head) != self.mtp:
                 continue
             # An expert that is not a DTensor holds this rank's experts only (BackendConfig
             # experts="te"): gathering it would silently send rank 0's slice.

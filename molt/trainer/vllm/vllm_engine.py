@@ -270,6 +270,11 @@ class RolloutRayActor:
         assert await self.llm.is_paused(), "start_weight_update needs pause_generation first"
         await self.llm.start_weight_update()
 
+    async def start_draft_weight_update(self):
+        # --actor.mtp_loss_coef: the same update, written into the draft model (the MTP head).
+        assert await self.llm.is_paused(), "start_draft_weight_update needs pause_generation first"
+        await self.llm.start_draft_weight_update()
+
     async def update_weights(self, request):
         await self.llm.update_weights(request)
 
@@ -503,8 +508,9 @@ def create_vllm_engines(
         actor_kwargs["max_logprobs"] = max_logprobs
 
     # method="mtp" makes vLLM build the draft from the checkpoint's own MTP head; a bare token count
-    # would mean a separate draft model. The weight sync does not reach that head and it is not
-    # trained, but it shares the embeddings and the LM head with the policy, so it follows it.
+    # would mean a separate draft model. The head shares the embeddings and the LM head with the
+    # policy, so it follows it. Its own block stays at the checkpoint's weights unless
+    # --actor.mtp_loss_coef trains it, in which case every weight sync sends it too.
     if mtp_num_speculative_tokens and mtp_num_speculative_tokens > 0:
         actor_kwargs["speculative_config"] = {
             "method": "mtp",
@@ -512,7 +518,7 @@ def create_vllm_engines(
         }
         if colocated:
             # The engines discard their weights when they sleep through a training step, and the
-            # sync that rewrites them carries no MTP head: keep the draft's own weights.
+            # policy's sync that rewrites them carries no MTP head: keep the draft's own weights.
             actor_kwargs["sleep_preserve_parameter_names"] = ["draft.*"]
 
     # mp: one bundle holding all the GPUs of an engine. Otherwise one-GPU bundles, one per worker, so

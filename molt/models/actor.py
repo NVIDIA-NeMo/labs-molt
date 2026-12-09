@@ -89,24 +89,27 @@ class Actor(BaseModel):
         # pass (one log-softmax per row). They arrive step-major (B, S-1, k) in the caller's
         # coordinates and take the labels' seq-axis transform: the CP shard, or real-token packing.
         # Padded to (B, S, k) like rolled_sequences: row t holds the candidates for token t+1.
-        targets = rolled_sequences
-        if top_ids is not None:
-            if isinstance(logits, DTensor):
-                raise NotImplementedError("top-k log-probs (score centering) need fsdp.tp_size == 1")
-            ids = F.pad(top_ids, (0, 0, 0, 1))
+        def to_label_layout(ids, fill=0):
             if cp_forward:
                 # Same verb as the R3 routing ids: THD layouts shard the flattened [B*S] stream
                 # (token axes leading) after _forward_backbone padded it to a multiple of 2 * cp_size,
                 # so the ids get the same tail; padded layouts shard the seq dim (the sharder pads).
                 if self.packing_samples:
-                    ids = F.pad(ids, (0, 0, 0, -ids.shape[1] % (2 * self.cp_size)))
-                    ids = self._cp_sharder.shard_token_tensor(ids, fill=0)
+                    ids = F.pad(ids, (0, 0, 0, -ids.shape[1] % (2 * self.cp_size)), value=fill)
+                    ids = self._cp_sharder.shard_token_tensor(ids, fill=fill)
                 else:
-                    ids = self._cp_sharder.shard_token_tensor(ids, seq_dim=1, fill=0)
+                    ids = self._cp_sharder.shard_token_tensor(ids, seq_dim=1, fill=fill)
             elif indices is not None:  # packed forward: same real-token order (and pad) as the labels
                 ids = ids.reshape(-1, ids.shape[-1]).index_select(0, indices).unsqueeze(0)
-                ids = F.pad(ids, (0, 0, 0, rolled_sequences.shape[1] - ids.shape[1]))
-            targets = torch.cat([rolled_sequences.unsqueeze(-1), ids.reshape(*rolled_sequences.shape, -1)], dim=-1)
+                ids = F.pad(ids, (0, 0, 0, rolled_sequences.shape[1] - ids.shape[1]), value=fill)
+            return ids.reshape(*rolled_sequences.shape, -1)
+
+        targets = rolled_sequences
+        if top_ids is not None:
+            if isinstance(logits, DTensor):
+                raise NotImplementedError("top-k log-probs (score centering) need fsdp.tp_size == 1")
+            ids = to_label_layout(F.pad(top_ids, (0, 0, 0, 1)))
+            targets = torch.cat([rolled_sequences.unsqueeze(-1), ids], dim=-1)
         if isinstance(logits, DTensor):
             all_log_probs = log_probs_from_vocab_parallel_logits(logits, targets, temperature=self.temperature)
         else:
@@ -124,6 +127,40 @@ class Actor(BaseModel):
         log_probs = self._restore_full_sequence(
             log_probs, cp_forward=cp_forward, batch=batch, seqlen=seqlen, indices=indices
         )
+
+        # --actor.mtp_loss_coef: AutoModel's MTP loss, the one of Megatron-Core that slime and verl train
+        # with, summed over the tokens here (the trainer divides by the tokens of the update). Depth d of
+        # the head, at row t, is scored on token t + 2 + d where the policy generated it; the targets take
+        # the labels' layout. The output head the head shares with the policy is read without gradient,
+        # merged with its LoRA adapter if it has one, so the loss cannot reach it (Megatron's
+        # mtp_detach_heads).
+        mtp_hidden = output.get("mtp_per_depth_h")
+        if mtp_hidden and action_mask is not None:
+            from nemo_automodel.components.loss.chunked_ce import ChunkedCrossEntropy
+            from nemo_automodel.components.loss.mtp import calculate_mtp_loss
+
+            generated = F.pad(action_mask.bool(), (seqlen - action_mask.shape[1], 0))
+            wanted = sequences.masked_fill(~generated, -100)
+            ahead = [F.pad(wanted[:, depth + 2 :], (0, depth + 2), value=-100) for depth in range(len(mtp_hidden))]
+            # The same tokens in the same order as the head's hidden states, which a packed model may return
+            # without the batch axis the labels have.
+            targets = to_label_layout(torch.stack(ahead, dim=-1), fill=-100)
+            targets = targets.reshape(*mtp_hidden[0].shape[:-1], -1).unbind(-1)
+            head = self.model.get_output_embeddings()
+            weight = unshard_dtensor(head.weight)
+            if getattr(head, "lora_A", None) is not None:
+                delta = unshard_dtensor(head.lora_B.weight) @ unshard_dtensor(head.lora_A.weight)
+                weight = weight + head.scale * delta
+            output["mtp_loss"] = calculate_mtp_loss(
+                ChunkedCrossEntropy(compile=False),
+                mtp_per_depth_h=mtp_hidden,
+                mtp_per_depth_targets=targets,
+                labels=targets[0],
+                model=self.model,
+                scaling_factor=1.0,
+                lm_weight=weight.detach(),
+            )
+            output["mtp_tokens"] = (targets[0] != -100).sum()
 
         # Drop the final column: logits[t] predicts token[t+1], so the last
         # position has no target. log_probs / action_log_probs / entropy are all

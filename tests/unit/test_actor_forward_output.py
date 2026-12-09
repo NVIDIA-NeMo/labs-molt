@@ -114,3 +114,62 @@ def test_forward_scores_token_t_plus_1_under_the_logits_of_token_t(packing, top_
     if top_k:
         top_log_probs = TABLE[SEQUENCES[:, :-1, None], TOP_IDS] / TEMPERATURE * real[..., None]
         assert torch.equal(out["action_top_log_probs"], top_log_probs[:, -3:])
+
+
+class _TableMtpLM(_TableLM):
+    """The table model with an MTP head (--actor.mtp_loss_coef): at every depth the head's hidden state
+    is the table row of the current token, and the output head, an identity, makes it the logits."""
+
+    def __init__(self):
+        super().__init__()
+        self.lm_head = nn.Linear(V, V, bias=False)
+        self.lm_head.weight.data.copy_(torch.eye(V))
+        self.mtp_scale = nn.Parameter(torch.ones(()))
+
+    def get_output_embeddings(self):
+        return self.lm_head
+
+    flat_hidden = False  # a packed model may return the head's hidden states without the batch axis
+
+    def forward(self, input_ids, **kwargs):
+        hidden = (self.mtp_scale * TABLE[input_ids]).to(torch.bfloat16)
+        if self.flat_hidden:
+            hidden = hidden.flatten(0, 1)
+        return {"logits": TABLE[input_ids].to(torch.bfloat16), "mtp_per_depth_h": [hidden, hidden]}
+
+
+@pytest.mark.parametrize("packing, flat_hidden", [(False, False), (True, False), (True, True)])
+def test_forward_scores_token_t_plus_2_plus_d_under_depth_d_of_the_mtp_head(packing, flat_hidden):
+    actor = Actor(_TableMtpLM(), packing_samples=packing, temperature=TEMPERATURE)
+    actor.model.flat_hidden = flat_hidden
+    out = actor(SEQUENCES, ACTION_MASK, attention_mask=ATTENTION_MASK)
+
+    assert torch.allclose(out["mtp_loss"], _expected_mtp_loss(), atol=1e-4)
+    assert out["mtp_tokens"] == 4  # the generated tokens: one in the first sequence, three in the second
+
+    # The head's own weights learn from it; the output head it shares with the policy does not.
+    out["mtp_loss"].backward()
+    assert actor.model.mtp_scale.grad is not None and actor.model.lm_head.weight.grad is None
+
+
+def _expected_mtp_loss():
+    """Depth d at row t is scored on token t + 2 + d, where the policy generated that token (ACTION_MASK marks
+    the generated ones among tokens 3-5): a plain cross-entropy, no temperature, summed and averaged over depths."""
+    generated = torch.cat([torch.zeros(2, 3, dtype=torch.bool), ACTION_MASK.bool()], dim=1)
+    total = 0.0
+    for ahead in (2, 3):
+        log_probs = TABLE[SEQUENCES[:, :-ahead], SEQUENCES[:, ahead:]]
+        total = total - (log_probs * generated[:, ahead:]).sum()
+    return total / 2
+
+
+def test_the_mtp_head_is_scored_under_the_merged_output_head_of_lora():
+    actor = Actor(_TableMtpLM(), temperature=TEMPERATURE)
+    head = actor.model.lm_head
+    head.weight.data.zero_()  # the base weight alone would score every token alike
+    head.lora_A, head.lora_B, head.scale = nn.Linear(V, V, bias=False), nn.Linear(V, V, bias=False), 0.5
+    head.lora_A.weight.data.copy_(torch.eye(V))
+    head.lora_B.weight.data.copy_(2 * torch.eye(V))
+    out = actor(SEQUENCES, ACTION_MASK, attention_mask=ATTENTION_MASK)
+
+    assert torch.allclose(out["mtp_loss"], _expected_mtp_loss(), atol=1e-4)
