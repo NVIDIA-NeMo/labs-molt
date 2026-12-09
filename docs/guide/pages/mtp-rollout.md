@@ -58,8 +58,10 @@ exported checkpoint, and nothing is sent to the engines.
 
 It logs `mtp_loss`. Watch the engines' own `SpecDecoding metrics` lines for the acceptance rate.
 
-Joint training, where the MTP loss also updates the policy, is not offered: the head serves the
-rollout engine, and its loss should not compete with the RL update.
+Joint training, where the MTP loss also updates the policy, is off by default: the head serves the
+rollout engine, and its loss should not compete with the RL update. `--no-actor.mtp_detach_heads`
+turns it on: the hidden states and the embeddings then carry the MTP gradient into the policy. The
+output head is read without gradient either way.
 
 ## Limits
 

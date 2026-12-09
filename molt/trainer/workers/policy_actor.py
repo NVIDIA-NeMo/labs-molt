@@ -759,6 +759,7 @@ class PolicyModelActor(BaseModelActor):
             lora_alpha=args.actor.lora_alpha,
             lora_target_modules=args.actor.lora_target_modules,
             train_mtp_head=getattr(args.actor, "mtp_loss_coef", 0) > 0,
+            mtp_detach_heads=getattr(args.actor, "mtp_detach_heads", True),
         )
         if actor.peft_config is not None:
             # Two target sets the vLLM refit cannot merge: training them would leave the

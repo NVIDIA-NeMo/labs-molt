@@ -284,6 +284,7 @@ class BaseModel(nn.Module):
         lora_alpha: int = 32,
         lora_target_modules: list[str] | None = None,
         train_mtp_head: bool = False,
+        mtp_detach_heads: bool = True,
         **kwargs,
     ) -> None:
         super().__init__()
@@ -487,7 +488,8 @@ class BaseModel(nn.Module):
         if train_mtp_head:
             if getattr(self.model, "mtp", None) is None:
                 raise ValueError("--actor.mtp_loss_coef: this checkpoint has no MTP head that AutoModel builds.")
-            self.model.mtp.register_forward_pre_hook(_detach_mtp_inputs, with_kwargs=True)
+            if mtp_detach_heads:
+                self.model.mtp.register_forward_pre_hook(_detach_mtp_inputs, with_kwargs=True)
             # Under LoRA the head trains through its own adapters, like every other layer.
             if not any(p.requires_grad for p in self.model.mtp.parameters()):
                 raise ValueError("--actor.mtp_loss_coef: no LoRA target module lies in the MTP head.")

@@ -371,6 +371,14 @@ if __name__ == "__main__":
         "policy weight. With speculative decoding on, every weight sync also sends the head to the engines' "
         "draft. Logs mtp_loss.",
     )
+    parser.add_argument(
+        "--actor.mtp_detach_heads",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="With --actor.mtp_loss_coef: detach the hidden states and the embeddings that enter the MTP head, so "
+        "that its loss trains the MTP block alone (Megatron's mtp_detach_heads). --no-actor.mtp_detach_heads lets "
+        "the loss also train the policy through them. The output head is read without gradient either way.",
+    )
 
     # LoRA (0 = off, full fine-tune)
     parser.add_argument("--actor.lora_dim", type=int, default=0, help="LoRA rank; 0 disables LoRA.")
