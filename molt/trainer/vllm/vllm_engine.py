@@ -20,6 +20,7 @@ import asyncio
 import ctypes
 import dataclasses
 import inspect
+import json
 import os
 from typing import Any, List, Optional
 
@@ -271,7 +272,8 @@ class RolloutRayActor:
         await self.llm.start_weight_update()
 
     async def start_draft_weight_update(self):
-        # --actor.mtp_loss_coef: the same update, written into the draft model (the MTP head).
+        # The same update, written into the draft model: the MTP head of --actor.mtp_loss_coef or the
+        # DFlash 2 drafter of --actor.dflash_lr.
         assert await self.llm.is_paused(), "start_draft_weight_update needs pause_generation first"
         await self.llm.start_draft_weight_update()
 
@@ -354,6 +356,7 @@ def create_vllm_engines(
     dtype: str = "bfloat16",
     block_size: Optional[int] = None,
     mtp_num_speculative_tokens: int = 0,
+    dflash_model: Optional[str] = None,
     enable_return_routed_experts: bool = False,
     pipeline_parallel_size: int = 1,
     data_parallel_size: int = 1,
@@ -516,10 +519,22 @@ def create_vllm_engines(
             "method": "mtp",
             "num_speculative_tokens": mtp_num_speculative_tokens,
         }
-        if colocated:
-            # The engines discard their weights when they sleep through a training step, and the
-            # policy's sync that rewrites them carries no MTP head: keep the draft's own weights.
-            actor_kwargs["sleep_preserve_parameter_names"] = ["draft.*"]
+    elif dflash_model:
+        # A DFlash 2 drafter is a model of its own that drafts one block per step. The block's first
+        # position holds the last accepted token, so vLLM takes one speculative token less than the
+        # block. The drafter reads text only, hence the language-model-only engine.
+        with open(os.path.join(dflash_model, "config.json")) as f:
+            draft_block = json.load(f)["block_size"]
+        actor_kwargs["speculative_config"] = {
+            "method": "dflash",
+            "model": dflash_model,
+            "num_speculative_tokens": draft_block - 1,
+        }
+        actor_kwargs["language_model_only"] = True
+    if "speculative_config" in actor_kwargs and colocated:
+        # The engines discard their weights when they sleep through a training step. The sync rewrites
+        # the policy's, and the draft's only when it is trained: keep the draft's own weights.
+        actor_kwargs["sleep_preserve_parameter_names"] = ["draft.*"]
 
     # mp: one bundle holding all the GPUs of an engine. Otherwise one-GPU bundles, one per worker, so
     # that a ray engine can span nodes. Neither the bundles nor the actors (num_cpus=0) reserve CPU:

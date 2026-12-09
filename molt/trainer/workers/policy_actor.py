@@ -16,15 +16,19 @@
 # Adapted from OpenRLHF (https://github.com/OpenRLHF/OpenRLHF),
 # Copyright (c) OpenRLHF contributors, licensed under the Apache License, Version 2.0.
 
+import json
 import os
+import shutil
 import time
 from contextlib import ExitStack
 from dataclasses import fields
+from functools import partial
 from typing import Dict, List, Optional
 
 import ray
 import torch
 import torch.distributed
+import torch.nn.functional as F
 from torch.optim import Optimizer
 from torch.utils.data import DataLoader
 from tqdm import tqdm
@@ -37,11 +41,13 @@ from molt.models import Actor, PolicyLoss, agg_loss
 from molt.models.utils import compute_approx_kl, masked_mean, mismatch_metrics, split_moe_aux_loss
 from molt.trainer.algorithm.experience import Experience, get_model_parallel_size
 from molt.trainer.fsdp import FsdpStrategy
+from molt.trainer.fsdp.packing import unshard_dtensor
 from molt.trainer.fsdp.refit import ActorWeights
 from molt.trainer.vllm.vllm_engine import batch_vllm_engine_call
 from molt.utils import get_tokenizer
 from molt.utils.distributed_util import torch_dist_barrier_and_cuda_sync
 from molt.utils.logging_utils import init_logger
+from molt.utils.utils import convert_to_torch_dtype
 from molt.utils.vlm_utils import merge_mm_train_inputs
 
 from ..algorithm import NaiveReplayBuffer
@@ -49,9 +55,15 @@ from .actor_group import BaseModelActor
 
 logger = init_logger(__name__)
 
+# How fast the DFlash loss decays over the positions of a block, by block size: the paper's values, which
+# AutoModel's recipes and the published drafters train with. A later position counts less, since a
+# verifier reaches it only when every earlier one was accepted.
+_DFLASH_GAMMA = {16: 7.0, 10: 5.0, 8: 4.0}
+
 
 class _DraftSyncClient(RayVLLMWeightSyncClient):
-    """Opens a weight update on the engines' draft model, the MTP head, instead of the policy."""
+    """Opens a weight update on the engines' draft model (the MTP head or a DFlash 2 drafter) instead of
+    the policy."""
 
     def start_weight_update(self) -> None:
         ray.get([handle.start_draft_weight_update.remote() for handle in self.handles])
@@ -59,6 +71,8 @@ class _DraftSyncClient(RayVLLMWeightSyncClient):
 
 class PolicyTrainer:
     """Owns actor-side policy optimization on each Ray/FSDP worker."""
+
+    draft = None  # --actor.dflash_lr: the DFlash 2 drafter under training (_init_draft)
 
     def __init__(
         self,
@@ -121,6 +135,9 @@ class PolicyTrainer:
             dynamic_batch=self.args.train.dynamic_batch_enable,
         )
 
+        if self.args.actor.dflash_lr > 0:
+            self._init_draft()
+
         # Weight sync to vLLM: NCCL to engines on GPUs of their own, CUDA IPC to colocated ones.
         if self.vllm_engines is not None:
             self._init_vllm_weight_transfer()
@@ -136,6 +153,103 @@ class PolicyTrainer:
             logger.warning(f"perf: MFU unavailable ({exc!r}); reporting memory only.")
 
         torch_dist_barrier_and_cuda_sync()
+
+    def _init_draft(self):
+        """--actor.dflash_lr: the engines' DFlash 2 drafter (--vllm.dflash_model), as a model to train.
+
+        AutoModel's drafter, loaded from the checkpoint the engines serve. It is small, so every rank holds
+        a whole copy. The weights stay in fp32 while the forward runs in the policy's compute dtype: at a
+        fine-tuning learning rate an update is smaller than the spacing of bf16 weights. The AdamW has the
+        betas and the weight decay of AutoModel's DFlash 2 recipe, at a constant learning rate; the strategy
+        clips its gradient at 1.0, its norm for an optimizer without one of its own and the recipe's too.
+        """
+        from nemo_automodel.components.speculative.dflash.draft_qwen3_dflash2 import Qwen3DFlash2DraftModel
+        from safetensors.torch import load_file
+        from vllm.transformers_utils.configs.speculators.base import SpeculatorsConfig
+
+        path = self.args.vllm.dflash_model
+        with open(os.path.join(path, "config.json")) as f:
+            config = json.load(f)
+        if "speculators_model_type" in config:
+            # The layout of the drafters published for vLLM. vLLM's own reader turns it into the draft's
+            # config, so the trainer reads the same target layers as the engines; the block size is the
+            # one entry that reader leaves behind.
+            block_size = config["block_size"]
+            config = {**SpeculatorsConfig.extract_transformers_pre_trained_config(config), "block_size": block_size}
+        # AutoModel reads num_target_layers even from a config that names the target layers.
+        config = Qwen3DFlash2DraftModel.config_class.from_dict(
+            {**config, "num_target_layers": len(self.actor.model.model.layers)}
+        )
+        config._attn_implementation = "sdpa"
+        draft = Qwen3DFlash2DraftModel(config)
+        draft.load_state_dict(load_file(os.path.join(path, "model.safetensors")))
+        self.draft = draft.cuda()
+        self.draft_optim = torch.optim.AdamW(
+            self.draft.parameters(), lr=self.args.actor.dflash_lr, betas=(0.9, 0.95), weight_decay=0.0
+        )
+
+    def _draft_step(self, experience: Experience, context: torch.Tensor, num_microbatches: int, step_now: bool):
+        """--actor.dflash_lr: one micro-batch of the drafter's training, and its update at the window's end.
+
+        AutoModel's DFlash 2 loss on the rollouts themselves, every rollout alike: from generated tokens
+        drawn at random the drafter drafts the block that follows each, reading the policy's hidden
+        states before it (``context``), and is scored on the tokens the policy generated there. Nothing
+        reaches the policy: the hidden states, the embeddings and the output head are read without
+        gradient.
+        """
+        from nemo_automodel.components.speculative.dflash.core import NoValidAnchorsError
+        from nemo_automodel.components.speculative.dflash.dflash2_core import DFlash2TrainerModule
+
+        draft, sequences = self.draft, experience.sequences
+        seqlen, dtype = sequences.shape[1], context.dtype
+        # The drafter owns neither table: it embeds through the policy's and is scored under the policy's
+        # output head. Both are gathered from their shards here, by every rank on every micro-batch.
+        embed = unshard_dtensor(self.actor.model.get_input_embeddings().weight).detach().to(sequences.device, dtype)
+        head = self.actor.output_head_weight().to(sequences.device, dtype)
+        loss_fn = DFlash2TrainerModule(
+            draft,
+            partial(F.linear, weight=head),
+            partial(F.embedding, weight=embed),
+            draft.mask_token_id,
+            draft.block_size,
+            attention_backend="sdpa",
+            # The logits of the blocks drive the memory. 64 blocks a sequence is what AutoModel's recipe
+            # takes for a vocabulary of this size, and no more than tile the sequence once: the drafter
+            # then scores at most as many positions as the policy does on the same micro-batch.
+            num_anchors=max(1, min(64, seqlen // draft.block_size)),
+            loss_decay_gamma=_DFLASH_GAMMA[draft.block_size],
+        ).to(sequences.device)
+        generated = F.pad(experience.action_mask, (seqlen - experience.action_mask.shape[1], 0))
+        try:
+            with torch.autocast("cuda", dtype=dtype):
+                step = loss_fn(sequences, context, generated.to(dtype))
+            (step.loss / num_microbatches).backward()
+            experience.info["dflash_loss"] = step.loss.detach()
+            experience.info["dflash_accept_len"] = step.accept_len
+        except NoValidAnchorsError:
+            pass  # every response of this micro-batch is shorter than a block
+        if step_now:
+            params = list(draft.parameters())
+            for param in params:
+                # A rank whose window held no block still takes part in the gradient sync.
+                if param.grad is None:
+                    param.grad = torch.zeros_like(param)
+            self.strategy.sync_replicated_grads(params)
+            self.strategy.optimizer_step(self.draft_optim, draft, None, name="draft", accumulate=False)
+
+    def export_draft(self, model_dir: str):
+        """--actor.dflash_lr: write the trained drafter into an exported policy's directory, as a directory
+        to serve: the config of the drafter's own checkpoint, the weights of this run in the export's dtype."""
+        if self.draft is None or not self.strategy.is_rank_0():
+            return
+        from safetensors.torch import save_file
+
+        path = os.path.join(model_dir, "dflash")
+        os.makedirs(path, exist_ok=True)
+        shutil.copy(os.path.join(self.args.vllm.dflash_model, "config.json"), path)
+        dtype = convert_to_torch_dtype(self.args.fsdp.param_dtype)
+        weights = {name: weight.to(dtype) for name, weight in self.draft.state_dict().items()}
+        save_file(weights, os.path.join(path, "model.safetensors"))
 
     def _init_vllm_weight_transfer(self):
         """Join vLLM's weight transfer (vLLM docs: training/weight_updates); every trainer rank calls this.
@@ -173,10 +287,14 @@ class PolicyTrainer:
         self._weight_transfer = WeightTransferTrainerFactory.trainer_init(
             init_info=init_info, client=RayVLLMWeightSyncClient(self.vllm_engines), source=self._actor_weights
         )
-        # --actor.mtp_loss_coef: the head travels apart from the policy (broadcast_to_vllm), to engines
-        # that hold it as their draft.
-        drafted = getattr(self.args.actor, "mtp_loss_coef", 0) > 0 and self.args.vllm.mtp_num_speculative_tokens > 0
-        self._mtp_weights = ActorWeights(self.actor.model, self.strategy.ep_size, mtp=True) if drafted else None
+        # A trained draft travels apart from the policy (broadcast_to_vllm), to engines that hold it as
+        # their draft model: the DFlash 2 drafter of --actor.dflash_lr, or the MTP head of
+        # --actor.mtp_loss_coef when the rollouts use it.
+        self._draft_weights = None
+        if self.draft is not None:
+            self._draft_weights = ActorWeights(self.draft)
+        elif getattr(self.args.actor, "mtp_loss_coef", 0) > 0 and self.args.vllm.mtp_num_speculative_tokens > 0:
+            self._draft_weights = ActorWeights(self.actor.model, self.strategy.ep_size, mtp=True)
 
     def verify_weight_sync(self):
         """--train.check_weight_update_equal: prove the sync before the first update.
@@ -474,6 +592,8 @@ class PolicyTrainer:
             routed_experts=experience.routed_experts,
             # Score centering: also score the sampler's top-k ids in the same pass (None otherwise).
             top_ids=rollout_top_ids,
+            # --actor.dflash_lr: also hand out the hidden states the drafter reads.
+            draft_layers=self.draft.target_layer_ids if self.draft is not None else (),
             **multimodal_inputs,
         )
         action_log_probs = model_output["action_log_probs"]
@@ -636,6 +756,11 @@ class PolicyTrainer:
         finally:
             cp_context_stack.close()
 
+        if self.draft is not None:
+            # Between the policy's backward and its update: the graph is freed, and the embeddings and the
+            # output head still are those of the weights that computed the drafter's context.
+            self._draft_step(experience, model_output["draft_context"], num_microbatches, is_optimizer_step)
+
         # The window loop owns the optimizer-step boundary (is_optimizer_step) for
         # every batching mode — grad-accum, dynamic token-budget, and
         # force-on-policy alike. Accumulate until then; step on the final
@@ -703,13 +828,13 @@ class PolicyTrainer:
         torch.cuda.empty_cache()
         transfer = self._weight_transfer
         transfer.send_weights()
-        if self._mtp_weights is not None:
-            # --actor.mtp_loss_coef: to vLLM the MTP head is a draft model of its own, which a weight
-            # update reaches in a session of its own. The same transfer runs it, with the head as the
-            # source and the draft as the target. The embeddings and the output head the draft reads are
-            # the policy's own tensors in the engine, already written above.
+        if self._draft_weights is not None:
+            # To vLLM a trained draft (the MTP head, a DFlash 2 drafter) is a model of its own, which a
+            # weight update reaches in a session of its own. The same transfer runs it, with the draft's
+            # weights as the source and the engines' draft as the target. The embeddings and the output
+            # head the draft reads are the policy's own tensors in the engine, already written above.
             policy = transfer.client, transfer.source
-            transfer.client, transfer.source = _DraftSyncClient(self.vllm_engines), self._mtp_weights
+            transfer.client, transfer.source = _DraftSyncClient(self.vllm_engines), self._draft_weights
             try:
                 transfer.send_weights()
             finally:
@@ -814,6 +939,7 @@ class PolicyModelActor(BaseModelActor):
 
         # load checkpoint
         self.checkpoint_states = {}
+        load_dir = None
         ckpt_path = os.path.join(args.ckpt.path, "_actor")
         if args.ckpt.load_enable and os.path.exists(ckpt_path):
             strategy.print(f"Loading the checkpoint: {ckpt_path}")
@@ -821,7 +947,7 @@ class PolicyModelActor(BaseModelActor):
             # (e.g. Adam ckpt → Muon resume). LambdaLR's strict-zip on get_lr breaks when
             # base_lrs (loaded, 1 entry for Adam) mismatches lr_lambdas (fresh, 4 entries for Muon).
             model_only = os.environ.get("LOAD_MODEL_ONLY", "0") == "1"
-            _, states = strategy.load_ckpt(
+            load_dir, states = strategy.load_ckpt(
                 self.actor.model,
                 ckpt_path,
                 optimizer=None if model_only else self.actor_optim,
@@ -839,6 +965,16 @@ class PolicyModelActor(BaseModelActor):
             tokenizer=self.tokenizer,
             vllm_engines=self.vllm_engines,
         )
+        # --actor.dflash_lr: the drafter resumes from the file save_checkpoint writes into the actor's
+        # checkpoint. A checkpoint without one, made before the flag was on, leaves the drafter as loaded.
+        if self.trainer.draft is not None and load_dir and os.path.isfile(os.path.join(load_dir, "draft.pt")):
+            strategy.print(f"Loading the drafter: {load_dir}/draft.pt")
+            state = torch.load(os.path.join(load_dir, "draft.pt"), map_location="cuda")
+            self.trainer.draft.load_state_dict(state["draft"])
+            # The moments alone: the learning rate and the other settings stay the command line's.
+            optim = self.trainer.draft_optim
+            optim.load_state_dict({**optim.state_dict(), "state": state["moments"]})
+            strategy.offload_moments_to_cpu(optim)
         if self.vllm_engines is not None and args.train.check_weight_update_equal:
             if self.checkpoint_states:
                 strategy.print(
@@ -847,6 +983,12 @@ class PolicyModelActor(BaseModelActor):
                 )
             else:
                 self.trainer.verify_weight_sync()
+
+    def to_device(self, device: str) -> None:
+        super().to_device(device)
+        trainer = getattr(self, "trainer", None)  # not built yet when the engines leave for the model load
+        if trainer is not None and trainer.draft is not None:
+            self.strategy.to_device(trainer.draft, trainer.draft_optim, device)
 
     def fit(self, kl_ctl: float = 0, train: bool = True):
         """Train actor model with the replay buffer.
@@ -879,6 +1021,7 @@ class PolicyModelActor(BaseModelActor):
             self.tokenizer,
             args.ckpt.output_dir,
         )
+        self.trainer.export_draft(args.ckpt.output_dir)
 
     def forward(self, experience) -> torch.Tensor:
         """Old actor action log-probs for one rollout Experience — the old log-probs used off-policy
@@ -924,6 +1067,16 @@ class PolicyModelActor(BaseModelActor):
     def save_checkpoint(self, tag, client_states=None, metric_value=None, metric_key=None):
         args = self.strategy.args
         client_states = client_states or {}
+        draft = self.trainer.draft
+        if draft is not None and self.strategy.is_rank_0():
+            # --actor.dflash_lr: the drafter, the same on every rank, with its Adam moments, in a file of
+            # its own inside the actor's checkpoint, which is pruned with it. Written whole and first: the
+            # actor's save below is what marks the checkpoint as the one to resume from.
+            state = {"draft": draft.state_dict(), "moments": self.trainer.draft_optim.state_dict()["state"]}
+            path = os.path.join(args.ckpt.path, "_actor", tag, "draft.pt")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            torch.save(state, path + ".tmp")
+            os.replace(path + ".tmp", path)
         self.strategy.save_ckpt(
             self.actor.model,
             os.path.join(args.ckpt.path, "_actor"),
@@ -941,5 +1094,6 @@ class PolicyModelActor(BaseModelActor):
             # recency pruning, so save_hf can run every step without unbounded disk growth.
             hf_root = os.path.join(args.ckpt.path, "_hf")
             self.strategy.save_model(self.actor, self.tokenizer, os.path.join(hf_root, tag))
+            self.trainer.export_draft(os.path.join(hf_root, tag))
             self.strategy.prune_checkpoints(hf_root, tag, args.ckpt.max_num, args.ckpt.max_mem)
         torch_dist_barrier_and_cuda_sync()
