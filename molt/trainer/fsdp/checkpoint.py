@@ -255,10 +255,13 @@ class CheckpointManager:
             max_size_bytes = max_mem * 1024**3
 
         while True:
+            # "_"-prefixed dirs are not checkpoints: SFT keeps its HF exports in ckpt.path/_hf, which
+            # --ckpt.max_num prunes on its own. Counted here, _hf took a DCP slot and, once it was the
+            # oldest dir, was deleted with every export in it.
             subdirs = [
                 (os.path.join(ckpt_path, name), os.path.getmtime(os.path.join(ckpt_path, name)))
                 for name in os.listdir(ckpt_path)
-                if os.path.isdir(os.path.join(ckpt_path, name))
+                if os.path.isdir(os.path.join(ckpt_path, name)) and not name.startswith("_")
             ]
             regular_subdirs = [
                 (path, mtime)
