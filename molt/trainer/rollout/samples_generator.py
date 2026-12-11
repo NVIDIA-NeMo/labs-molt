@@ -268,16 +268,14 @@ class SamplesGenerator:
                 break  # dataloader drained and pool empty — emit whatever finished
 
             # Take the oldest group that has finished; the slow ones keep generating in vLLM. Asked for one
-            # ready ref, Ray returns any of those that are ready, and with a trainer slower than the engines
-            # most of the pool is: a group it keeps passing over reaches the trainer many updates stale.
-            # Asked for all that are ready, it keeps the list's order, which is the order of dispatch.
-            # `fetch_local=False` counts a group as ready once it has finished, wherever its object is.
+            # ready ref Ray names any of them, and a group it keeps passing over reaches the trainer many
+            # updates stale. Asked for all of them it keeps the list's order, which is the order of dispatch.
             pool = self._inflight_groups
-            ready, _ = ray.wait(pool, num_returns=len(pool), timeout=0, fetch_local=False)
+            ready, _ = ray.wait(pool, num_returns=len(pool), timeout=0)
             if not ready:
                 # The rollout client has no timeout, so a wedged engine, agent or grader would wait here
                 # in silence: say so.
-                ready, _ = ray.wait(pool, num_returns=1, timeout=_STALL_WARNING_S, fetch_local=False)
+                ready, _ = ray.wait(pool, num_returns=1, timeout=_STALL_WARNING_S)
             ready = ready[:1]
             self._inflight_groups = [ref for ref in pool if ref not in ready]
             stalled_s = 0 if ready else stalled_s + _STALL_WARNING_S

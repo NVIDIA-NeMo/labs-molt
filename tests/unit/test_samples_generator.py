@@ -95,9 +95,7 @@ def _wire_fake_vllm(generator, monkeypatch, to_sample):
         SimpleNamespace(group_id=prompt) for prompt in prompts
     ]
     monkeypatch.setattr(
-        samples_generator.ray,
-        "wait",
-        lambda handles, num_returns=1, timeout=None, fetch_local=True: ([handles[0]], list(handles[1:])),
+        samples_generator.ray, "wait", lambda handles, num_returns=1, timeout=None: ([handles[0]], list(handles[1:]))
     )
     monkeypatch.setattr(samples_generator.ray, "get", lambda handle: [(to_sample(handle.group_id), None)])
 
@@ -117,10 +115,8 @@ def test_generate_samples_takes_the_oldest_finished_group_first(monkeypatch):
     generator.prompts_dataloader = _prompt_loader(10)
     _wire_fake_vllm(generator, monkeypatch, _sample)
 
-    def wait(handles, num_returns=1, timeout=None, fetch_local=True):
-        # Every rollout has finished, its object on another node: a wait that fetches would not see it.
+    def wait(handles, num_returns=1, timeout=None):
         # Of more ready refs than it is asked for, this Ray names the newest.
-        assert not fetch_local
         ready = handles[-num_returns:]
         return ready, [handle for handle in handles if handle not in ready]
 
@@ -833,7 +829,7 @@ def test_generate_samples_warns_while_no_rollout_finishes(monkeypatch):
     _wire_fake_vllm(generator, monkeypatch, _sample)
     timeouts_left = [2]  # the first two waits end with nothing ready
 
-    def wait(handles, num_returns=1, timeout=None, fetch_local=True):
+    def wait(handles, num_returns=1, timeout=None):
         if not timeouts_left[0]:
             return [handles[0]], list(handles[1:])
         timeouts_left[0] -= bool(timeout)  # a look at what has finished (timeout 0) finds nothing either
