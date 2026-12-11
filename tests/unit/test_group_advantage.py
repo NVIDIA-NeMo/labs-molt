@@ -27,6 +27,7 @@ A multi-group case pins the defining property — each prompt group uses its own
 baseline — which a single global baseline would silently violate.
 """
 
+import pytest
 import torch
 
 from molt.trainer.algorithm.advantage import AdvantageContext
@@ -108,17 +109,19 @@ def test_only_reinforce_baseline_whitens():
         assert torch.allclose(adv, ret), f"{name} should not whiten"
 
 
-def test_grpo_constant_reward_group_is_zero():
-    """All rewards equal -> numerator is 0 everywhere -> advantage 0 (no learning
-    signal from a group the model scored uniformly). Documents current behavior."""
-    _adv, ret = _run("grpo", [0.5, 0.5, 0.5, 0.5], _G)
-    assert torch.allclose(ret, torch.zeros(4))
+@pytest.mark.parametrize("reward", [0.5, 0.1, -0.3])
+def test_grpo_constant_reward_group_is_zero(reward):
+    """All rewards equal -> advantage 0 (no learning signal from a group the model scored
+    uniformly). 0.1 and -0.3 are not exact in float32: the mean of eight of them is an ulp
+    off, which used to leave a ~1e-8 std above eps and an advantage of about 0.9 per rollout."""
+    _adv, ret = _run("grpo", [reward] * 8, [list(range(8))])
+    assert torch.equal(ret, torch.zeros(8))
 
 
 def test_singleton_group_behavior_differs_between_grpo_and_rloo():
     """A group of one has no within-group baseline, and the estimators diverge: grpo
-    returns 0 (std=0 -> (r-mean)/1e-9 = 0), while rloo keeps the raw reward. Documents
-    current behavior."""
+    returns 0 (one reward is a group of equal rewards), while rloo keeps the raw reward.
+    Documents current behavior."""
     _adv_g, ret_g = _run("grpo", [2.0], [[0]])
     _adv_r, ret_r = _run("rloo", [2.0], [[0]])
     assert torch.allclose(ret_g, torch.zeros(1))

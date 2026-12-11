@@ -231,8 +231,12 @@ def grpo(
     advantages = rewards.clone()
     for group in groups:
         group_rewards = rewards[group]
-        std = group_rewards.std() if len(group) > 1 else 0.0
-        advantages[group] = (group_rewards - group_rewards.mean()) / (std + 1e-9)
+        # Equal rewards carry no signal, so they get 0 directly. Normalizing them would divide float32 rounding
+        # error by itself: eight 0.1 rewards have a mean an ulp off and a ~1e-8 std (above eps), so each gets -0.83.
+        if (group_rewards == group_rewards[0]).all():
+            advantages[group] = 0.0
+        else:
+            advantages[group] = (group_rewards - group_rewards.mean()) / (group_rewards.std() + 1e-9)
     returns = broadcast_advantages(advantages, ctx)
     return [ret.clone() for ret in returns], returns
 
