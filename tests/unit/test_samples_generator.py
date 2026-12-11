@@ -100,6 +100,34 @@ def _wire_fake_vllm(generator, monkeypatch, to_sample):
     monkeypatch.setattr(samples_generator.ray, "get", lambda handle: [(to_sample(handle.group_id), None)])
 
 
+def test_generate_samples_takes_the_oldest_finished_group_first(monkeypatch):
+    """With a trainer slower than the engines the whole pool has finished at every call, and Ray, asked
+    for one ready ref, may name any of them: the batch must still be the groups dispatched first."""
+    generator = _new_generator()
+    generator.args = SimpleNamespace(
+        rollout=SimpleNamespace(batch_size=3, n_samples_per_prompt=1, vllm_generate_batch_size=5),
+        algo=SimpleNamespace(dynamic_filtering_enable=False),
+        train=SimpleNamespace(partial_rollout_enable=True),
+        ckpt=SimpleNamespace(warm_resume_rollouts=False),
+        actor=SimpleNamespace(num_nodes=1, num_gpus_per_node=1),
+        fsdp=SimpleNamespace(cp_size=1, tp_size=1),
+    )
+    generator.prompts_dataloader = _prompt_loader(10)
+    _wire_fake_vllm(generator, monkeypatch, _sample)
+
+    def wait(handles, num_returns=1, timeout=None):
+        # Of more ready refs than it is asked for, this Ray names the newest.
+        ready = handles[-num_returns:]
+        return ready, [handle for handle in handles if handle not in ready]
+
+    monkeypatch.setattr(samples_generator.ray, "wait", wait)
+
+    samples, *_ = generator.generate_samples()
+
+    assert [sample.group_ids[0] for sample in samples] == ["p0", "p1", "p2"]
+    assert [handle.group_id for handle in generator._inflight_groups] == ["p3", "p4", "p5", "p6"]
+
+
 def test_generate_samples_returns_batch_as_rollouts_finish_and_keeps_pool_saturated(monkeypatch):
     generator = _new_generator()
     generator.args = SimpleNamespace(
@@ -799,10 +827,13 @@ def test_generate_samples_warns_while_no_rollout_finishes(monkeypatch):
     )
     generator.prompts_dataloader = _prompt_loader(3)
     _wire_fake_vllm(generator, monkeypatch, _sample)
-    timed_out = iter([True, True])  # the first two waits end with nothing ready
+    timeouts_left = [2]  # the first two waits end with nothing ready
 
     def wait(handles, num_returns=1, timeout=None):
-        return ([], handles) if next(timed_out, False) else ([handles[0]], list(handles[1:]))
+        if not timeouts_left[0]:
+            return [handles[0]], list(handles[1:])
+        timeouts_left[0] -= bool(timeout)  # a look at what has finished (timeout 0) finds nothing either
+        return [], handles
 
     monkeypatch.setattr(samples_generator.ray, "wait", wait)
     warnings = []
