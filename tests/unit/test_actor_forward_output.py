@@ -28,6 +28,7 @@ so a one-token shift between the logits, the labels and the action span fails he
 import pytest
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from molt.models import Actor
@@ -161,6 +162,47 @@ def _expected_mtp_loss():
         log_probs = TABLE[SEQUENCES[:, :-ahead], SEQUENCES[:, ahead:]]
         total = total - (log_probs * generated[:, ahead:]).sum()
     return total / 2
+
+
+class _Scale(nn.Module):
+    """A decoder layer that returns ``factor`` times its input, in a tuple as AutoModel's blocks do."""
+
+    def __init__(self, factor):
+        super().__init__()
+        self.factor = factor
+
+    def forward(self, hidden):
+        return self.factor * hidden, None
+
+
+class _LayeredLM(_TableLM):
+    """The table model with decoder layers a DFlash drafter reads (--actor.dflash_lr): layer i returns
+    i + 1 times the one-hot of the current token."""
+
+    def __init__(self):
+        super().__init__()
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleDict({str(i): _Scale(i + 1) for i in range(3)})
+
+    def forward(self, input_ids, **kwargs):
+        for layer in self.model.layers.values():
+            hidden, _ = layer(F.one_hot(input_ids, V).float())
+            assert hidden.requires_grad is False and hidden.dim() == 3  # a hook must not replace the output
+        return super().forward(input_ids)
+
+
+@pytest.mark.parametrize("packing", [False, True])
+def test_forward_hands_out_the_hidden_states_a_drafter_reads(packing):
+    actor = Actor(_LayeredLM(), packing_samples=packing, temperature=TEMPERATURE)
+    out = actor(SEQUENCES, ACTION_MASK, attention_mask=ATTENTION_MASK, draft_layers=[2, 0])
+
+    # The layers' outputs in the order asked for, in the caller's [B, S] layout: a packed forward
+    # drops the pad positions and restores them as zeros.
+    one_hot = F.one_hot(SEQUENCES, V).float()
+    real = ATTENTION_MASK[..., None] if packing else 1
+    assert torch.equal(out["draft_context"], torch.cat([3 * one_hot, one_hot], dim=-1) * real)
+    assert all(not layer._forward_hooks for layer in actor.model.model.layers.values())
+    assert "draft_context" not in actor(SEQUENCES, ACTION_MASK, attention_mask=ATTENTION_MASK)
 
 
 def test_the_mtp_head_is_scored_under_the_merged_output_head_of_lora():
