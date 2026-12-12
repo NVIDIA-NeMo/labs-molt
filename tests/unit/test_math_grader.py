@@ -284,6 +284,14 @@ def test_eval_filter_keeps_small_powers_and_factorials(answer, target):
         ("**Answer: 34**", "34", "34", 1.0),
         ("Answer: **34**", "34", "34", 1.0),
         ("**Answer:**\n34", "34", "34", 1.0),
+        # "is:" before the answer, and the period that ends the sentence
+        ("The final answer is: 12", "12", "12", 1.0),
+        ("The answer is : 12", "12", "12", 1.0),
+        ("Answer: 12.5.", "12.5", "12.5", 1.0),
+        ("Answer: 0.25.", "0.25", "0.25", 1.0),
+        ("Answer: **12.5**.", "12.5", "12.5", 1.0),
+        ("**Answer: 12.5.**", "12.5", "12.5", 1.0),
+        (r"Answer: $\frac{3}{4}$.", r"\frac{3}{4}", r"$\frac{3}{4}$", 1.0),
     ],
 )
 def test_score_response_extracts_answer_tags_and_word_bounded_phrases(
