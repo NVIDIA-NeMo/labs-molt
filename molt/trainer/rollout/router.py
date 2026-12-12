@@ -376,12 +376,22 @@ class AgentRunnerActor:
         return True
 
     async def run_group(
-        self, prompt, label, images, sampling_params, max_length, n_samples, tools=None, group_id=None
+        self,
+        prompt,
+        label,
+        images,
+        sampling_params,
+        max_length,
+        n_samples,
+        tools=None,
+        group_id=None,
+        *,
+        datasource="unknown",
     ):
         """``n_samples`` rollouts of one prompt -> per step-sample ``(experience, drop_reason)``.
 
-        The trainer asks for one rollout per call and passes the prompt's ``group_id``, so the
-        rollouts it spreads over several runners still form one group (see _gather_group).
+        The trainer passes the prompt's ``group_id`` and ``datasource`` with each rollout call so
+        rollouts spread over several runners still share one group and source (see _gather_group).
 
         Each usable trajectory is built into a train-ready Experience HERE, on the producing runner,
         then `offload`ed: its heavy tensors (images / token ids / rollout routing) stay in THIS
@@ -425,6 +435,8 @@ class AgentRunnerActor:
                 if exp is None:
                     results.append((None, drop_reason))
                     continue
+                # Agents can log a metric named datasource in their result info.
+                exp.info["_eval_datasource"] = str(datasource)
                 # Offload the heavy tensors into THIS runner's object store; the controller receives
                 # a lazy Experience (a handle) and only its consuming rank calls reload() to fetch them.
                 results.append((exp.offload(), None))

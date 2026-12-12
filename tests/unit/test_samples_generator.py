@@ -79,8 +79,8 @@ def _sample(group_id):
 
 
 def _prompt_loader(num_prompts):
-    """A dataloader yielding one prompt per item, as (index, prompts, labels, images, tools)."""
-    return [(i, [f"p{i}"], [f"l{i}"], [None], [None]) for i in range(num_prompts)]
+    """A dataloader yielding one prompt per batch."""
+    return [(["default"], [f"p{i}"], [f"l{i}"], [None], [None]) for i in range(num_prompts)]
 
 
 def _wire_fake_vllm(generator, monkeypatch, to_sample):
@@ -309,7 +309,7 @@ def test_generator_keeps_no_checkpoint_state_and_resumes_from_dataloader(monkeyp
     restored.args = generator.args
     # The StatefulDataLoader cursor in the checkpoint already points past the
     # prefetched prompts (p0-p6 were read), so resume starts at p7.
-    restored.prompts_dataloader = [(i, [f"p{i}"], [f"l{i}"], [None], [None]) for i in range(7, 10)]
+    restored.prompts_dataloader = generator.prompts_dataloader[7:]
     _wire_fake_vllm(restored, monkeypatch, _sample)
     restored.load_state_dict(None)  # tolerate a missing payload
     restored.load_state_dict({})  # and an empty one
@@ -660,8 +660,10 @@ def test_dispatch_spreads_each_groups_rollouts_over_runners_and_rejoins_them(mon
     calls = []
 
     def runner(name):
-        def remote(prompt, label, img, sampling_params, max_length, n_samples, tools=None, group_id=None, **_):
-            calls.append((prompt, n_samples, group_id))
+        def remote(
+            prompt, label, img, sampling_params, max_length, n_samples, tools=None, group_id=None, *, datasource
+        ):
+            calls.append((prompt, n_samples, group_id, datasource))
             return f"{name}:{prompt}"
 
         return SimpleNamespace(run_group=SimpleNamespace(remote=remote))
@@ -669,14 +671,14 @@ def test_dispatch_spreads_each_groups_rollouts_over_runners_and_rejoins_them(mon
     generator.agent_runners = [runner("r0"), runner("r1")]
     monkeypatch.setattr(samples_generator, "_gather_group", SimpleNamespace(remote=lambda *parts: list(parts)))
 
-    refs = generator._dispatch_to_agent_runners(["p0", "p1"], ["l0", "l1"])
+    refs = generator._dispatch_to_agent_runners(["p0", "p1"], ["l0", "l1"], datasources=["a", "b"])
 
     # One re-joined ref per prompt group; its n_samples rollouts were dispatched one per call,
     # round-robined across the runners...
     assert refs == [["r0:p0", "r1:p0", "r0:p0", "r1:p0"], ["r0:p1", "r1:p1", "r0:p1", "r1:p1"]]
-    assert all(n_samples == 1 for _, n_samples, _ in calls)
+    assert [(n_samples, source) for _, n_samples, _, source in calls] == [(1, "a")] * 4 + [(1, "b")] * 4
     # ...and all of a prompt's rollouts share one group_id that differs across prompts.
-    group_ids = {prompt: {gid for p, _, gid in calls if p == prompt} for prompt in ("p0", "p1")}
+    group_ids = {prompt: {gid for p, _, gid, _ in calls if p == prompt} for prompt in ("p0", "p1")}
     assert len(group_ids["p0"]) == 1 and len(group_ids["p1"]) == 1 and group_ids["p0"] != group_ids["p1"]
 
 
@@ -785,7 +787,7 @@ def test_dispatch_always_asks_for_the_sampled_tokens_logprob(monkeypatch):
     generator.agent_runners, generator._rr = [runner], 0
     generator.args = SimpleNamespace(rollout=SimpleNamespace(n_samples_per_prompt=1))
 
-    generator._dispatch_to_agent_runners(["p"], ["l"])
+    generator._dispatch_to_agent_runners(["p"], ["l"], datasources=["default"])
 
     assert sent[0].logprobs == 1
 
