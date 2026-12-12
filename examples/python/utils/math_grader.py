@@ -122,14 +122,15 @@ def extract_answer(text: str) -> str | None:
 
     answer_matches = list(
         re.finditer(
-            r"(?<![<\w])(?:final\s+answer|answer|therefore|thus)\b(?:\s*(?:is|:|=)\s*|\s+)([^\n<|]+)",
+            r"(?<![<\w])(?:final\s+answer|answer|therefore|thus)\b(?:\s*(?:is\s*:?|:|=)\s*|\s+)([^\n<|]+)",
             text,
             flags=re.IGNORECASE,
         )
     )
     for match in reversed(answer_matches):
-        # Markdown bold around the phrase or the answer ("**Answer:** 34") is not part of the answer.
-        candidate = match.group(1).strip().strip("*").strip()
+        # Markdown bold around the phrase or the answer ("**Answer:** 34") and the period that
+        # ends the sentence ("Answer: 12.5.") are not part of the answer.
+        candidate = re.sub(r"^[\s*]+|[\s*.]+$", "", match.group(1))
         if candidate:
             return candidate
 
