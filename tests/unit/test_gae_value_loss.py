@@ -13,12 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Numerical-equivalence tests for the PPO `gae` estimator and `ValueLoss`.
+"""Numerical-equivalence tests for the PPO `gae` estimator and its losses.
 
-Both are checked against a plain in-test reference implementation of the standard
-GAE recursion and the PPO clipped value objective. The modules are loaded by file
-path so the test runs on the host without the in-container `nemo_automodel`
-dependency that `molt.models.__init__` would otherwise pull in.
+The tests use direct references for GAE, the actor gradient, and the critic objective.
+The modules are loaded by file path so the test runs on the host without the in-container
+`nemo_automodel` dependency that `molt.models.__init__` would otherwise pull in.
 """
 
 import importlib.util
@@ -149,30 +148,46 @@ def test_gae_recursion_returns_match_reference():
         assert torch.allclose(ret, ref_ret, atol=1e-5), f"ret mismatch at lam={lam}"
 
 
-def test_gae_lambda1_returns_are_montecarlo():
-    """At gamma=lam=1, returns = G_t (the discounted Monte-Carlo return), independent
-    of the interior values — the property that lets us avoid bootstrapping V across
-    multi-turn observation tokens. (Advantages are A_t = G_t - V(s_t) before the
-    whitening that gae applies unconditionally.)"""
-    torch.manual_seed(1)
-    B, L = 3, 6
-    mask = torch.ones(B, L)
-    kl = torch.randn(B, L)
-    values = torch.randn(B, L)
-    reward = torch.randn(B)
+def test_gae_default_matches_fp64_suffix_sums():
+    """Compare both whitening modes with direct sums over the remaining actions."""
+    generator = torch.Generator().manual_seed(1)
+    mask = torch.tensor([[1, 1, 0, 0, 1, 1, 0], [0, 1, 0, 1, 1, 1, 1], [0, 0, 0, 0, 0, 0, 0]], dtype=torch.bool)
+    kl = torch.rand(mask.shape, generator=generator)
+    values = torch.randn(mask.shape, generator=generator)
+    rewards = torch.tensor([1.25, -0.5, 2.0])
     kl_coef = 0.05
 
-    ctx = _ctx([mask], [kl], [values], kl_coef, gamma=1.0, lam=1.0)
-    _adv, ret = gae(reward, [[i] for i in range(B)], ctx)
-    ret = ret[0]
+    ref_returns = torch.zeros_like(values, dtype=torch.float64)
+    for row, actions in enumerate(mask):
+        steps = actions.nonzero(as_tuple=True)[0]
+        for i, step in enumerate(steps):
+            ref_returns[row, step] = rewards[row].double() - kl_coef * kl[row, steps[i:]].double().sum()
+    ref_raw = (ref_returns - values.double()) * mask
+    active = ref_raw[mask]
+    ref_whitened = ((ref_raw - active.mean()) / active.std(unbiased=False)) * mask
 
-    token_reward = -kl_coef * kl
-    token_reward[:, -1] = token_reward[:, -1] + reward
-    # G_t = reverse cumulative sum of token rewards (gamma=1).
-    g = token_reward.flip(1).cumsum(1).flip(1)
-    assert torch.allclose(ret, g, atol=1e-5)
-    # Raw advantage A_t = G_t - V(s_t) is recoverable from the un-whitened return.
-    assert torch.allclose(ret - values, g - values, atol=1e-5)
+    policy_loss = loss_mod.PolicyLoss()
+    value_loss = ValueLoss()
+    num_actions = mask.sum()
+    ctx = _ctx([mask], [kl], [values], kl_coef, gamma=1.0, lam=1.0)
+    for no_whiten, ref_adv in ((False, ref_whitened), (True, ref_raw)):
+        ctx.no_whiten = no_whiten
+        (adv,), (returns,) = gae(rewards, [], ctx)
+        torch.testing.assert_close(returns.double(), ref_returns, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(adv.double(), ref_adv, rtol=1e-6, atol=1e-6)
+        assert (adv[~mask] == 0).all() and (returns[~mask] == 0).all()
+
+        # At the collection policy, the PPO ratio is one and the value clip is inactive.
+        log_probs = torch.full_like(values, -1.0, requires_grad=True)
+        actor_loss, *_ = policy_loss(log_probs, log_probs.detach(), adv, action_mask=mask)
+        (actor_grad,) = torch.autograd.grad(actor_loss, log_probs)
+        torch.testing.assert_close(actor_grad.double(), -ref_adv / num_actions, rtol=1e-6, atol=1e-7)
+
+        prediction = values.clone().requires_grad_()
+        critic_loss, *_ = value_loss(prediction, values, returns, action_mask=mask)
+        (critic_grad,) = torch.autograd.grad(critic_loss, prediction)
+        ref_critic_grad = (values.double() - ref_returns) * mask / num_actions
+        torch.testing.assert_close(critic_grad.double(), ref_critic_grad, rtol=1e-6, atol=1e-7)
 
 
 def _reference_gae_masked(token_reward, values, mask, gamma, lambd):
@@ -300,22 +315,6 @@ def test_length_adaptive_gae_floors_lambda_at_zero_for_short_samples():
     # delta_t = r_t + V(s_{t+1}) - V(s_t), reward 1 on the last token and V = 0 after it
     assert torch.allclose(adv[0], torch.tensor([[-0.3, 0.5, -0.1, 0.7]]), atol=1e-6)
     assert torch.allclose(ret[0], torch.ones(1, 4), atol=1e-6)  # Monte-Carlo target: the outcome reward
-
-
-def test_gae_masks_interior_observation_tokens():
-    """With a multi-turn action_mask (observation tokens masked off), advantages
-    and returns are zero on the non-action steps."""
-    B, L = 2, 6
-    mask = torch.tensor([[1, 1, 0, 0, 1, 1], [1, 1, 1, 0, 0, 1]], dtype=torch.float32)
-    kl = torch.zeros(B, L)
-    values = torch.randn(B, L)
-    reward = torch.tensor([1.0, -1.0])
-
-    ctx = _ctx([mask], [kl], [values], kl_coef=0.0, gamma=1.0, lam=1.0)
-    adv, ret = gae(reward, [[0], [1]], ctx)
-    adv, ret = adv[0], ret[0]
-    off = mask == 0
-    assert torch.all(adv[off] == 0) and torch.all(ret[off] == 0)
 
 
 def test_reinforce_returns_and_advantages():

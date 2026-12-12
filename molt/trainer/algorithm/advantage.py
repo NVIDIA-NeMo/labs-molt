@@ -310,6 +310,14 @@ def gae(
                 1, last[has_action], reward[has_action, None].to(token_reward.dtype)
             )
         token_reward = token_reward * mask
+
+        if ctx.gamma == 1.0 and ctx.lam == 1.0:
+            # The critic values telescope, leaving the undiscounted reward-to-go.
+            seq_returns = token_reward.flip(1).cumsum(1).flip(1)
+            advantages.append((seq_returns - values) * mask)
+            returns.append(seq_returns * mask)
+            continue
+
         # Zero V(s) off the action span: the value target below (returns = A + V) then carries no
         # critic output there, and the recursion carries the next action token's value across it.
         values = values * mask

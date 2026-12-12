@@ -60,6 +60,10 @@ and it uses the same TP, EP, and CP path as the actor.
 | `--critic.model_name_or_path` | Critic initialization. Defaults to the actor checkpoint. |
 | `--critic.adam.lr` | The critic has its own optimizer and learning rate. |
 
+With the default `gamma = lam = 1`, GAE computes the critic targets with a reverse cumulative sum
+over action-token rewards and subtracts the collection-time value baseline before whitening
+the advantages.
+
 ## On-policy distillation
 
 One switch turns the reference model into a teacher:
