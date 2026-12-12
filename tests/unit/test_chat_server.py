@@ -848,24 +848,36 @@ def test_chat_request_cannot_change_rollout_temperature_or_top_p():
 
 
 class _KnobThinkProc(_PositionalThinkProc):
-    """Nemotron-3-style template: drops earlier turns' <think> unless truncate_history_thinking=False."""
+    """A template that drops earlier turns' <think> unless its knob is set to keep them."""
 
-    chat_template = "{% set truncate_history_thinking = truncate_history_thinking | default(true) %}..."
-
-    def __init__(self):
+    def __init__(self, chat_template, knob, keep):
+        self.chat_template, self.knob, self.keep = chat_template, knob, keep
         self.kwargs_seen = []
 
     def apply_chat_template(self, chat, tokenize=False, add_generation_prompt=False, **kwargs):
         self.kwargs_seen.append(kwargs)
-        if kwargs.get("truncate_history_thinking", True):
+        if kwargs.get(self.knob) != self.keep:
             return super().apply_chat_template(chat, tokenize, add_generation_prompt)
         return _DriftyProc.apply_chat_template(self, chat, tokenize, add_generation_prompt)
 
 
-def test_history_thinking_kept_when_the_template_has_the_knob():
+@pytest.mark.parametrize(
+    "chat_template, knob, keep",
+    [
+        # Nemotron 3: history thinking is truncated unless truncate_history_thinking=False.
+        (
+            "{% set truncate_history_thinking = truncate_history_thinking | default(true) %}...",
+            "truncate_history_thinking",
+            False,
+        ),
+        # Qwen3.6: only turns after the last user query keep <think> unless preserve_thinking=True.
+        ("{%- if (preserve_thinking is defined and preserve_thinking is true) or ... %}", "preserve_thinking", True),
+    ],
+)
+def test_history_thinking_kept_when_the_template_has_the_knob(chat_template, knob, keep):
     a1, a2 = "<think>T</think>ANS", "A2"
     engine = _DriftyEngine([_dact(_ids(a1), [-0.1] * len(a1)), _dact(_ids(a2), [-0.2] * len(a2))])
-    proc = _KnobThinkProc()  # chat_template mentions the knob -> rendered with it off
+    proc = _KnobThinkProc(chat_template, knob, keep)  # chat_template mentions the knob -> rendered keeping thinking
     state = ChatServerState(engine, proc, "policy", 10000)
     state.open("sid", "P", "lab", None, _sampling())
     session = state.sessions["sid"]
@@ -875,7 +887,7 @@ def test_history_thinking_kept_when_the_template_has_the_knob():
     msgs = msgs + [{"role": "assistant", "content": act1}, {"role": "user", "content": "OBS1"}]
     _drive(state, session, msgs)
 
-    assert proc.kwargs_seen and all(k.get("truncate_history_thinking") is False for k in proc.kwargs_seen)
+    assert proc.kwargs_seen and all(k.get(knob) is keep for k in proc.kwargs_seen)
     # History renders as generated -> prefix-stable -> one segment with two actions, not one segment per turn.
     assert len(session.trajectories) == 1 and len(session.trajectories[0].action_ranges) == 2
     assert "<think>T</think>" in proc.decode(engine.prompts[1])  # the policy sees its own earlier reasoning
