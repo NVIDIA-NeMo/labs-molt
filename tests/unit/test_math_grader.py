@@ -302,6 +302,11 @@ def test_score_response_extracts_answer_tags_and_word_bounded_phrases(
     assert result["reward"] == expected_reward
 
 
+def test_a_reply_ending_in_a_run_of_newlines_returns() -> None:
+    """With the whitespace after "is" matched in two places, these newlines would take minutes to scan."""
+    assert mg.score_response("The answer is" + "\n" * 300000, "", {"ground_truth": "12"})["reward"] == 0.0
+
+
 @pytest.mark.parametrize(
     "prompt,response,expected_prediction",
     [
