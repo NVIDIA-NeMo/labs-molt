@@ -63,7 +63,7 @@ jobs:
       OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
 
   release:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_library.yml@d98ebd557712eeff155f3ab8e411abab629f4b0c # v1.6.0
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_library.yml@ef5bdc50a769fa69c86be05782f8c03233268d38
     needs: [pre-flight]
     if: |
       (vars.ENABLE_RELEASE_WORKFLOW || 'false') == 'true'
@@ -83,6 +83,5 @@ jobs:
       has-src-dir: false
       skip-test-wheel: true
       skip-wheel-build: true
-      app-id: ${{ vars.BOT_ID }}
       restrict-to-admins: true
     secrets: inherit
