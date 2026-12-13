@@ -121,6 +121,30 @@ def test_numeric_fallback_keeps_dotted_identifiers_as_integers(response, expecte
     assert mg.score_response(response, "", {"ground_truth": "0." + expected})["reward"] == 0.0
 
 
+@pytest.mark.parametrize(
+    "response,expected,target",
+    [
+        ("So there are 1,000 apples.", "1,000", "1000"),
+        ("She has 1,234,567 coins", "1,234,567", "1234567"),
+        ("So x = -1,000", "-1,000", "-1000"),
+        ("It costs 3,000.5 dollars", "3,000.5", "3000.5"),
+        ("from 10,000 up to 20,000", "20,000", "20000"),
+    ],
+)
+def test_numeric_fallback_reads_thousands_separators_as_one_number(response, expected, target):
+    # Split at the comma, the last group alone was the answer: "1,000" scored as 0 and "1,500" as 500.
+    result = mg.score_response(response, "", {"ground_truth": target})
+    assert result["prediction"] == expected
+    assert result["reward"] == 1.0
+    last_group = expected.rsplit(",", 1)[1]
+    assert mg.score_response(response, "", {"ground_truth": last_group})["reward"] == 0.0
+
+
+@pytest.mark.parametrize("response", ["pick 1,2,3", "the roots are 2,5 and 3"])
+def test_numeric_fallback_keeps_comma_lists_split(response):
+    assert mg.score_response(response, "", {"ground_truth": "3"})["prediction"] == "3"
+
+
 @pytest.mark.parametrize("prompt", ["", "What is 1 * 7?"])
 @pytest.mark.parametrize(
     "response,target,reward",
