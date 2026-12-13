@@ -142,6 +142,12 @@ rollout, and every segment still contributes its generated tokens to the gradien
 No agent-side change is needed. This also covers external harnesses whose compaction logic Molt
 cannot see.
 
+Whether earlier turns keep their thinking is the chat template's decision. Molt renders the template
+with its own defaults, as a server does. Some templates have a knob for it: `truncate_history_thinking`
+in Nemotron 3, `preserve_thinking` in Qwen3.6. To train with history thinking kept, and so with one
+segment per episode, set the knob's default in the chat template of the model directory, and serve
+the model with that same template.
+
 ## Chat templates
 
 Assistant spans, for the SFT loss mask and for stitching multi-turn rollouts, are derived from the
