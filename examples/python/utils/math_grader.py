@@ -138,7 +138,10 @@ def extract_answer(text: str) -> str | None:
             return candidate
 
     numeric_matches = re.findall(
-        r"(?:[-+]?(?:\d+(?:\.\d+)?|(?<![\w.])\.\d+)\s*%?)|(?:\\frac\s*{[^{}]+}\s*{[^{}]+})",
+        # A number with thousands separators ("1,000") is one number, not "1" and "000": split at
+        # the comma, its last group would be the answer, and "000" grades as 0.
+        r"(?:[-+]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|(?<![\w.])\.\d+)\s*%?)"
+        r"|(?:\\frac\s*{[^{}]+}\s*{[^{}]+})",
         text,
     )
     if numeric_matches:
