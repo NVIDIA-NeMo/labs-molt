@@ -862,10 +862,10 @@ class _KnobThinkProc(_PositionalThinkProc):
         return _DriftyProc.apply_chat_template(self, chat, tokenize, add_generation_prompt)
 
 
-def test_history_thinking_kept_when_the_template_has_the_knob():
+def test_history_thinking_follows_the_template_default():
     a1, a2 = "<think>T</think>ANS", "A2"
     engine = _DriftyEngine([_dact(_ids(a1), [-0.1] * len(a1)), _dact(_ids(a2), [-0.2] * len(a2))])
-    proc = _KnobThinkProc()  # chat_template mentions the knob -> rendered with it off
+    proc = _KnobThinkProc()  # chat_template has the knob -> still rendered as the model's files define it
     state = ChatServerState(engine, proc, "policy", 10000)
     state.open("sid", "P", "lab", None, _sampling())
     session = state.sessions["sid"]
@@ -875,10 +875,10 @@ def test_history_thinking_kept_when_the_template_has_the_knob():
     msgs = msgs + [{"role": "assistant", "content": act1}, {"role": "user", "content": "OBS1"}]
     _drive(state, session, msgs)
 
-    assert proc.kwargs_seen and all(k.get("truncate_history_thinking") is False for k in proc.kwargs_seen)
-    # History renders as generated -> prefix-stable -> one segment with two actions, not one segment per turn.
-    assert len(session.trajectories) == 1 and len(session.trajectories[0].action_ranges) == 2
-    assert "<think>T</think>" in proc.decode(engine.prompts[1])  # the policy sees its own earlier reasoning
+    assert proc.kwargs_seen and not any(proc.kwargs_seen)  # the server sets no template knob
+    # This template's default drops history thinking -> one segment per turn, as when the model is served.
+    assert len(session.trajectories) == 2
+    assert "<think>T</think>" not in proc.decode(engine.prompts[1])
 
 
 def test_vlm_continuation_failure_or_disconnect_rolls_back_staged_images(monkeypatch):
