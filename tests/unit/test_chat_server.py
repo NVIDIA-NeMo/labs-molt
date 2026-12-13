@@ -740,6 +740,29 @@ def test_decode_anthropic_unwraps_tool_result():
     assert out["messages"][0]["content"] == [{"type": "text", "text": "4"}]
 
 
+def test_decode_anthropic_converts_tools_to_openai_functions():
+    schema = {"type": "object", "properties": {"expr": {"type": "string"}}, "required": ["expr"]}
+    body = {
+        "max_tokens": 64,
+        "tools": [
+            {"name": "calc", "description": "Evaluate an expression.", "input_schema": schema},
+            {"name": "noop", "input_schema": {"type": "object", "properties": {}}},
+            {"type": "function", "function": {"name": "already_openai", "parameters": schema}},
+        ],
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    out = _decode_anthropic(body)
+    assert out["tools"] == [
+        {
+            "type": "function",
+            "function": {"name": "calc", "description": "Evaluate an expression.", "parameters": schema},
+        },
+        {"type": "function", "function": {"name": "noop", "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {"name": "already_openai", "parameters": schema}},
+    ]
+    assert "tools" not in _decode_anthropic({"messages": [{"role": "user", "content": "hi"}]})
+
+
 def test_anthropic_message_body_maps_stop_reason():
     for raw, want in (("stop", "end_turn"), ("length", "max_tokens"), ("tool_calls", "tool_use")):
         assert _anthropic_message_body("policy", "x", raw)["stop_reason"] == want
