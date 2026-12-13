@@ -125,7 +125,10 @@ def extract_answer(text: str) -> str | None:
             # The colon after "is" is optional together with the whitespace before it. Written as
             # "is\s*:?" ahead of the "\s*" that follows, a run of newlines after "is" is split
             # between the two in every possible way, and a reply that ends in one takes quadratic time.
-            r"(?<![<\w])(?:final\s+answer|answer|therefore|thus)\b(?:\s*(?:is(?:\s*:)?|:|=)\s*|\s+)([^\n<|]+)",
+            # A "therefore"/"thus" that leads into "the answer" is not the phrase: matching it would take
+            # the rest of the line, "the answer is 12", as the answer and hide the "answer is 12" inside.
+            r"(?<![<\w])(?:final\s+answer|answer|therefore|thus)\b"
+            r"(?:\s*(?:is(?:\s*:)?|:|=)\s*|\s+(?!(?:the\s+)?(?:final\s+)?answer\b))([^\n<|]+)",
             text,
             flags=re.IGNORECASE,
         )
