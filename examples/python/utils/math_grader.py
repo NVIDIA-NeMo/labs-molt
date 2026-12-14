@@ -125,12 +125,13 @@ def extract_answer(text: str) -> str | None:
             # The colon after "is" is optional together with the whitespace before it. Written as
             # "is\s*:?" ahead of the "\s*" that follows, a run of newlines after "is" is split
             # between the two in every possible way, and a reply that ends in one takes quadratic time.
-            # A "therefore"/"thus" that leads into "the answer" is not the phrase: matching it would take
-            # the rest of the line, "the answer is 12", as the answer and hide the "answer is 12" inside.
-            # The check refuses whitespace too: after two spaces, "\s+" would give one back and the
-            # check would pass on that space.
+            # A phrase that leads into "the answer" is not the phrase: "Therefore the answer is 12" or
+            # "Answer: The answer is 12" would take the rest of the line, "the answer is 12", as the
+            # answer and hide the "answer is 12" inside. The check refuses whitespace too: the "\s"
+            # before it would give one back and the check would pass on that space. Markdown bold
+            # may sit between them ("**Final Answer:** The answer is 8").
             r"(?<![<\w])(?:final\s+answer|answer|therefore|thus)\b"
-            r"(?:\s*(?:is(?:\s*:)?|:|=)\s*|\s+(?!\s|(?:the\s+)?(?:final\s+)?answer\b))([^\n<|]+)",
+            r"(?:\s*(?:is(?:\s*:)?|:|=)\s*|\s+)(?!\s|\**\s*(?:the\s+)?(?:final\s+)?answer\b)([^\n<|]+)",
             text,
             flags=re.IGNORECASE,
         )
