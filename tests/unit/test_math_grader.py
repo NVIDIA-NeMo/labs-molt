@@ -121,6 +121,37 @@ def test_numeric_fallback_keeps_dotted_identifiers_as_integers(response, expecte
     assert mg.score_response(response, "", {"ground_truth": "0." + expected})["reward"] == 0.0
 
 
+@pytest.mark.parametrize(
+    "response,expected,target",
+    [
+        ("So there are 1,000 apples.", "1,000", "1000"),
+        ("She has 1,234,567 coins", "1,234,567", "1234567"),
+        ("So x = -1,000", "-1,000", "-1000"),
+        ("It costs 3,000.5 dollars", "3,000.5", "3000.5"),
+        ("from 10,000 up to 20,000", "20,000", "20000"),
+    ],
+)
+def test_numeric_fallback_reads_thousands_separators_as_one_number(response, expected, target):
+    # Split at the comma, the last group alone was the answer: "1,000" scored as 0 and "1,500" as 500.
+    result = mg.score_response(response, "", {"ground_truth": target})
+    assert result["prediction"] == expected
+    assert result["reward"] == 1.0
+    last_group = expected.rsplit(",", 1)[1]
+    assert mg.score_response(response, "", {"ground_truth": last_group})["reward"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "response,expected",
+    [
+        ("pick 1,2,3", "3"),
+        ("the roots are 2,5 and 3", "3"),
+        ("digits 1,2345", "2345"),  # four digits after the comma: not a thousands group
+    ],
+)
+def test_numeric_fallback_keeps_comma_lists_split(response, expected):
+    assert mg.score_response(response, "", {"ground_truth": expected})["prediction"] == expected
+
+
 @pytest.mark.parametrize("prompt", ["", "What is 1 * 7?"])
 @pytest.mark.parametrize(
     "response,target,reward",
@@ -292,6 +323,12 @@ def test_eval_filter_keeps_small_powers_and_factorials(answer, target):
         ("Answer: **12.5**.", "12.5", "12.5", 1.0),
         ("**Answer: 12.5.**", "12.5", "12.5", 1.0),
         (r"Answer: $\frac{3}{4}$.", r"\frac{3}{4}", r"$\frac{3}{4}$", 1.0),
+        # "therefore"/"thus" leading into "the answer": the answer phrase inside is the one read
+        ("Therefore the answer is 12.", "12", "12", 1.0),
+        ("Thus the final answer is: 12", "12", "12", 1.0),
+        ("Therefore answer: 12", "12", "12", 1.0),
+        ("Therefore  the answer is 12", "12", "12", 1.0),  # two spaces
+        ("Thus x = 5", "5", "x = 5", 1.0),
     ],
 )
 def test_score_response_extracts_answer_tags_and_word_bounded_phrases(
@@ -300,6 +337,11 @@ def test_score_response_extracts_answer_tags_and_word_bounded_phrases(
     result = mg.score_response(response, "", {"ground_truth": target})
     assert result["prediction"] == expected_prediction
     assert result["reward"] == expected_reward
+
+
+def test_a_long_run_of_therefore_the_answer_returns() -> None:
+    """The check after "therefore"/"thus" looks a fixed few words ahead, so a long line stays linear."""
+    assert mg.score_response("therefore the answer " * 50000, "", {"ground_truth": "12"})["reward"] == 0.0
 
 
 def test_a_reply_ending_in_a_run_of_newlines_returns() -> None:

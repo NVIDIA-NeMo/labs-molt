@@ -125,7 +125,12 @@ def extract_answer(text: str) -> str | None:
             # The colon after "is" is optional together with the whitespace before it. Written as
             # "is\s*:?" ahead of the "\s*" that follows, a run of newlines after "is" is split
             # between the two in every possible way, and a reply that ends in one takes quadratic time.
-            r"(?<![<\w])(?:final\s+answer|answer|therefore|thus)\b(?:\s*(?:is(?:\s*:)?|:|=)\s*|\s+)([^\n<|]+)",
+            # A "therefore"/"thus" that leads into "the answer" is not the phrase: matching it would take
+            # the rest of the line, "the answer is 12", as the answer and hide the "answer is 12" inside.
+            # The check refuses whitespace too: after two spaces, "\s+" would give one back and the
+            # check would pass on that space.
+            r"(?<![<\w])(?:final\s+answer|answer|therefore|thus)\b"
+            r"(?:\s*(?:is(?:\s*:)?|:|=)\s*|\s+(?!\s|(?:the\s+)?(?:final\s+)?answer\b))([^\n<|]+)",
             text,
             flags=re.IGNORECASE,
         )
@@ -138,7 +143,11 @@ def extract_answer(text: str) -> str | None:
             return candidate
 
     numeric_matches = re.findall(
-        r"(?:[-+]?(?:\d+(?:\.\d+)?|(?<![\w.])\.\d+)\s*%?)|(?:\\frac\s*{[^{}]+}\s*{[^{}]+})",
+        # A number with thousands separators ("1,000") is one number, not "1" and "000": split at
+        # the comma, its last group would be the answer, and "000" grades as 0. A group is exactly
+        # three digits: "1,2345" is not such a number, and stays "1" and "2345".
+        r"(?:[-+]?(?:\d{1,3}(?:,\d{3})+(?!\d)(?:\.\d+)?|\d+(?:\.\d+)?|(?<![\w.])\.\d+)\s*%?)"
+        r"|(?:\\frac\s*{[^{}]+}\s*{[^{}]+})",
         text,
     )
     if numeric_matches:
