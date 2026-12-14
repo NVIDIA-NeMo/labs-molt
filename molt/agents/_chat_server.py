@@ -104,14 +104,27 @@ def _content_to_text_and_images(content) -> tuple[str, list]:
 def _decode_anthropic(body: dict) -> dict:
     """Anthropic Messages request -> canonical (OpenAI-shaped) body the router
     understands. Top-level ``system`` becomes the first canonical message; content
-    blocks are normalized below."""
+    blocks are normalized below, and tools take the OpenAI function shape."""
     messages = [{"role": "system", "content": body["system"]}] if body.get("system") else []
     for m in body.get("messages", []):
         content = m.get("content")
         if isinstance(content, list):
             content = [out for b in content for out in _anthropic_blocks(b)]
         messages.append({"role": m.get("role"), "content": content})
-    return {**body, "messages": messages}
+    decoded = {**body, "messages": messages}
+    # An Anthropic tool is {name, description, input_schema}; chat templates (and the step path's
+    # dataset tools) take the OpenAI function shape. Passed through as is, a template that reads
+    # `parameters` renders an empty schema (Nemotron 3) and one that dumps the JSON shows the model
+    # a shape it was not trained on (Qwen3.5). Tools without an input_schema pass through unchanged.
+    if body.get("tools"):
+        decoded["tools"] = []
+        for tool in body["tools"]:
+            if isinstance(tool, dict) and "input_schema" in tool:
+                function = {k: tool[k] for k in ("name", "description") if k in tool}
+                function["parameters"] = tool["input_schema"]
+                tool = {"type": "function", "function": function}
+            decoded["tools"].append(tool)
+    return decoded
 
 
 def _anthropic_blocks(block) -> list:
