@@ -140,9 +140,16 @@ def test_numeric_fallback_reads_thousands_separators_as_one_number(response, exp
     assert mg.score_response(response, "", {"ground_truth": last_group})["reward"] == 0.0
 
 
-@pytest.mark.parametrize("response", ["pick 1,2,3", "the roots are 2,5 and 3"])
-def test_numeric_fallback_keeps_comma_lists_split(response):
-    assert mg.score_response(response, "", {"ground_truth": "3"})["prediction"] == "3"
+@pytest.mark.parametrize(
+    "response,expected",
+    [
+        ("pick 1,2,3", "3"),
+        ("the roots are 2,5 and 3", "3"),
+        ("digits 1,2345", "2345"),  # four digits after the comma: not a thousands group
+    ],
+)
+def test_numeric_fallback_keeps_comma_lists_split(response, expected):
+    assert mg.score_response(response, "", {"ground_truth": expected})["prediction"] == expected
 
 
 @pytest.mark.parametrize("prompt", ["", "What is 1 * 7?"])
