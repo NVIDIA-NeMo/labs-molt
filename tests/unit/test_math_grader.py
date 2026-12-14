@@ -327,6 +327,7 @@ def test_eval_filter_keeps_small_powers_and_factorials(answer, target):
         ("Therefore the answer is 12.", "12", "12", 1.0),
         ("Thus the final answer is: 12", "12", "12", 1.0),
         ("Therefore answer: 12", "12", "12", 1.0),
+        ("Therefore  the answer is 12", "12", "12", 1.0),  # two spaces
         ("Thus x = 5", "5", "x = 5", 1.0),
     ],
 )
