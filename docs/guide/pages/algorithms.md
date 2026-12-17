@@ -36,6 +36,9 @@ KL is off by default. Turn it on with a coefficient:
 | `rollout`, the default | The policy that generated the samples, read from the log-probs vLLM returns | No reference workers and no extra memory. Needs `--rollout.top_p 1.0`. |
 | `model` | A frozen reference model | Reference workers, placed with `--ref.num_nodes` and `--ref.num_gpus_per_node` or colocated with `--train.colocate_fsdp_models`. `--ref.model_name_or_path` defaults to the actor checkpoint. |
 
+The `rollout` reference with the `k2` estimator and unclipped importance sampling is
+[REINFORCE-K](is-correction.md#reinforce-k).
+
 ## Loss aggregation
 
 `--actor.loss_agg_mode` decides what weighs the same in the policy loss.

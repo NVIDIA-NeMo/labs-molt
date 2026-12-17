@@ -89,7 +89,7 @@ the variance.
 ```
 
 Start from `0.05`, which works well in most settings. `examples/scripts/quick_start/rl_flash_reinforce_r1d_1p5b.sh`
-runs it on one node with the tighter `5e-3` that the FlashREINFORCE paper uses for that model.
+runs it on one node with a tighter `0.03`.
 
 With several rollouts per prompt, keep the loss and take the group mean as the baseline: replace
 the estimator with `dr_grpo`, as `examples/scripts/slurm/rl_qwen4_35b.sh` does.
@@ -119,6 +119,36 @@ corrects only the weight lag. `main` already ships the metrics, rollout dump and
 kernel-alignment agent skill,
 [`.agents/skills/train-inference-consistency`](https://github.com/NVIDIA-NeMo/labs-molt/blob/main/.agents/skills/train-inference-consistency/SKILL.md).
 
+## REINFORCE-K
+
+[REINFORCE-K](https://www.alphaxiv.org/abs/2612.reinforce-k-asynchronous-rl) keeps the exact,
+unclipped ratio on every token and adds one loss term: a reverse-KL penalty that pulls the trainer
+back toward the log-probs the engine recorded. The penalty acts on the measured ratio, so it covers
+weight lag and kernel mismatch alike. It needs no mask, no reference model, and no aligned kernels.
+
+```bash
+--train.force_on_policy \
+--algo.advantage.estimator dr_grpo \
+--algo.advantage.is_correction_level token \
+--algo.advantage.is_correction_threshold inf \
+--actor.loss_agg_mode seq-mean-token-mean \
+--algo.kl.use_loss --algo.kl.ref rollout \
+--algo.kl.estimator k2 --algo.kl.init_coef 0.001
+```
+
+The first five flags are the unclipped token-level importance sampling of REINFORCE Zero. The last
+two lines are the penalty: `k2` estimates the KL on each sampled token as half the squared
+log-ratio, `(log pi_train - log pi_rollout)^2 / 2`, and the loss takes its mean over all response
+tokens of the batch. The paper uses the coefficient `0.001` in every experiment.
+
+Unclipped importance sampling has no bias; what makes it unstable is the variance of its weights.
+For ratios in a band around one the penalty bounds that variance, while each token's reward update
+stays unbiased. Watch `kl`, the per-token mean of the `k2` estimate, and the effective sample size of
+[Asynchronous training](async-training.md#measure-the-mismatch).
+
+`examples/scripts/quick_start/rl_reinforce_k_r1d_1p5b.sh` runs it on one node. Added to the
+REINFORCE Zero recipe, the same term limits the drift that a large weight lag brings.
+
 ## References
 
 - **TIS**: truncated importance sampling of the train and rollout ratio.
@@ -126,3 +156,4 @@ kernel-alignment agent skill,
 - **MIS**: masked importance sampling at the sequence level (Yingru Li), which motivates the
   `seq` and `geo` filters.
 - **Score Centering**: [arXiv 2609.20807](https://arxiv.org/abs/2609.20807).
+- **REINFORCE-K**: [alphaXiv 2612.reinforce-k](https://www.alphaxiv.org/abs/2612.reinforce-k-asynchronous-rl).

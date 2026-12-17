@@ -55,8 +55,8 @@ requests still in flight, and vLLM frees the routing it captured for a preempted
 
 Every action token keeps the log-probability it was sampled with. That is what makes a sample
 from an older policy usable: [IS correction](is-correction.md) reweights or filters tokens by the
-ratio of the current to the recorded probability. That page also has the two asynchronous
-recipes, FlashREINFORCE and REINFORCE Zero.
+ratio of the current to the recorded probability. That page also has the three asynchronous
+recipes, FlashREINFORCE, REINFORCE Zero and REINFORCE-K.
 
 ## Measure the mismatch
 
