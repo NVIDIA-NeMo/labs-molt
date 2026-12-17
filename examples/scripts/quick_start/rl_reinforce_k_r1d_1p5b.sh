@@ -18,8 +18,7 @@
 # (paper: https://www.alphaxiv.org/abs/2612.reinforce-k-asynchronous-rl)
 # on the paper's reasoning task: DeepSeek-R1-Distill-Qwen-1.5B on sail/Sanity-Test-R1D-1.5B (1,460 MATH
 # problems). 32 prompts x 8 rollouts = 256 rollouts per update, 220 episodes = about 10,000 updates;
-# lr 3e-6 cosine, wd 0.01, temperature 1.0, 8k responses. The learning rate is deliberately large, to make
-# training harder to keep stable; LR=1e-6 gives better accuracy for this model and batch size.
+# lr 3e-6 cosine, wd 0.01, temperature 1.0, 8k responses.
 # 64 prompts (two rollout batches) stay in flight and up to 2 finished batches queue ahead of the trainer,
 # so rollouts start on weights up to two updates old (policy lag 2); the in-flight surplus crosses weight
 # refits (--train.partial_rollout_enable).
