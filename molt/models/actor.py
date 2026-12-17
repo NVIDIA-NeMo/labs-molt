@@ -16,7 +16,7 @@
 # Adapted from OpenRLHF (https://github.com/OpenRLHF/OpenRLHF),
 # Copyright (c) OpenRLHF contributors, licensed under the Apache License, Version 2.0.
 
-from typing import Optional
+from typing import Optional, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -46,6 +46,7 @@ class Actor(BaseModel):
         return_entropy=False,
         routed_experts: Optional[torch.Tensor] = None,
         top_ids: Optional[torch.Tensor] = None,
+        draft_layers: Sequence[int] = (),
         **mm_inputs,
     ) -> _AttrDict:
         """Run the policy forward and return one named output dict.
@@ -61,10 +62,31 @@ class Actor(BaseModel):
                                 candidate ids ``top_ids`` (``[B, S-1, k]``, caller coordinates)
                                 — only when given (score centering).
         - ``aux_loss``:         MoE load-balancing loss — only for NeMo custom MoE.
+        - ``draft_context``:    ``[B, S, len(draft_layers) * H]`` hidden states after the decoder layers
+                                ``draft_layers``, cut from the graph — only when given (a DFlash 2
+                                drafter reads them, --actor.dflash_lr).
         """
+        # The decoder layers' outputs are read off this very forward, so the drafter learns from the
+        # hidden states of the weights being trained, in whatever layout the layers run in.
+        layers = self.model.model.layers if draft_layers else ()
+        layers = list(layers.values()) if isinstance(layers, torch.nn.ModuleDict) else layers
+        hidden = {}
+
+        def keep(layer, _args, out):
+            hidden[layer] = out[0] if type(out) is tuple else out
+
+        hooks = [layers[index].register_forward_hook(keep) for index in draft_layers]
         output, rolled_sequences, cp_forward, indices, batch, seqlen = self._forward_backbone(
             sequences, attention_mask, position_ids, cp_context_stack, mm_inputs, routed_experts=routed_experts
         )
+        for hook in hooks:
+            hook.remove()
+        if draft_layers:
+            # In the labels' layout first: a packed model may return hidden states without the batch axis.
+            context = [hidden[layers[index]].detach().reshape(*rolled_sequences.shape, -1) for index in draft_layers]
+            output["draft_context"] = self._restore_full_sequence(
+                torch.cat(context, dim=-1), cp_forward=cp_forward, batch=batch, seqlen=seqlen, indices=indices
+            )
         logits = output["logits"]
         fp32_logits = None
 
@@ -146,11 +168,6 @@ class Actor(BaseModel):
             # without the batch axis the labels have.
             targets = to_label_layout(torch.stack(ahead, dim=-1), fill=-100)
             targets = targets.reshape(*mtp_hidden[0].shape[:-1], -1).unbind(-1)
-            head = self.model.get_output_embeddings()
-            weight = unshard_dtensor(head.weight)
-            if getattr(head, "lora_A", None) is not None:
-                delta = unshard_dtensor(head.lora_B.weight) @ unshard_dtensor(head.lora_A.weight)
-                weight = weight + head.scale * delta
             output["mtp_loss"] = calculate_mtp_loss(
                 ChunkedCrossEntropy(compile=False),
                 mtp_per_depth_h=mtp_hidden,
@@ -158,7 +175,7 @@ class Actor(BaseModel):
                 labels=targets[0],
                 model=self.model,
                 scaling_factor=1.0,
-                lm_weight=weight.detach(),
+                lm_weight=self.output_head_weight(),
             )
             output["mtp_tokens"] = (targets[0] != -100).sum()
 
@@ -178,3 +195,14 @@ class Actor(BaseModel):
                 output["action_top_log_probs"] = top_log_probs[:, :-1][:, -action_mask.shape[1] :]
 
         return output
+
+    def output_head_weight(self) -> torch.Tensor:
+        """The policy's output head as one plain tensor without gradient: gathered from its shards (every
+        rank calls this in step) and merged with its LoRA adapter, if it has one. A draft of speculative
+        decoding, the MTP head or a DFlash 2 drafter, is scored under it and must not train it."""
+        head = self.model.get_output_embeddings()
+        weight = unshard_dtensor(head.weight)
+        if getattr(head, "lora_A", None) is not None:
+            delta = unshard_dtensor(head.lora_B.weight) @ unshard_dtensor(head.lora_A.weight)
+            weight = weight + head.scale * delta
+        return weight.detach()
