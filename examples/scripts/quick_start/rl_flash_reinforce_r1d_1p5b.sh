@@ -25,7 +25,7 @@
 #   --train.force_on_policy                           PPO ratio == 1 -> plain REINFORCE gradient
 #   --algo.advantage.is_correction_level seq          IS weight pi/mu against the vLLM behavior logprobs,
 #   --algo.advantage.is_correction_gating binary_kl     gated per sequence by the mean sampled-token
-#   --algo.advantage.is_correction_threshold 5e-3       binary KL (two-sided trust region, delta = 5e-3)
+#   --algo.advantage.is_correction_threshold 0.03       binary KL (two-sided trust region, delta = 0.03)
 #   --actor.loss_agg_mode seq-mean-token-mean         sample mean: every rollout weighs the same
 #   --algo.advantage.estimator flash_reinforce        reward minus the rollout-batch mean, no whitening
 # Eval: AIME 2024 + 2025 avg@32 (temperature 0.6 / top-p 0.95) every 128 updates. 8 GPUs: 1 actor + 7 vLLM.
@@ -113,7 +113,7 @@ python3 -u -m molt.cli.train_rl_ray \
   --algo.advantage.estimator flash_reinforce \
   --algo.advantage.is_correction_level seq \
   --algo.advantage.is_correction_gating binary_kl \
-  --algo.advantage.is_correction_threshold "${TRUST_REGION_DELTA:-5e-3}" \
+  --algo.advantage.is_correction_threshold "${TRUST_REGION_DELTA:-0.03}" \
   --algo.kl.init_coef 0 \
   --reward.clip_range -10 10 \
   --train.agent_path "$REPO_ROOT/examples/python/agents/math.py" \
