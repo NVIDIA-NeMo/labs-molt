@@ -24,7 +24,7 @@ from types import SimpleNamespace
 import torch
 import torch.nn as nn
 
-from molt.models.base import _detach_mtp_inputs
+from molt.models.base import _detach_mtp_inputs, _mtp_kwargs
 from molt.trainer.fsdp.refit import ActorWeights
 
 VOCAB, HIDDEN = 11, 6
@@ -101,3 +101,13 @@ def test_a_weight_sync_sends_the_mtp_head_apart_from_the_policy():
 
     assert [m.name for m in ActorWeights(Wrapped()).metadata] == [f"language_model.{name}" for name in policy]
     assert [m.name for m in ActorWeights(Wrapped(), mtp=True).metadata] == [f"language_model.{name}" for name in head]
+
+
+def test_the_trainer_builds_the_head_only_to_train_it(monkeypatch):
+    # Qwen4's config: the head's depth sits in text_config, and AutoModel builds the head only when asked.
+    config = SimpleNamespace(text_config=SimpleNamespace(mtp_num_hidden_layers=1))
+    monkeypatch.setattr("transformers.AutoConfig.from_pretrained", lambda *args, **kwargs: config)
+    assert _mtp_kwargs("checkpoint", build_head=True) == {"num_nextn_predict_layers": 1}
+    assert _mtp_kwargs("checkpoint", build_head=False) == {"text_config": {"mtp_num_hidden_layers": 0}}
+    config.text_config.mtp_num_hidden_layers = 0  # a checkpoint without a head: nothing to ask for
+    assert _mtp_kwargs("checkpoint", build_head=True) == {}

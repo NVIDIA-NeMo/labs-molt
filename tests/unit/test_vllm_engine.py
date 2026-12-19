@@ -166,6 +166,28 @@ def test_engine_leaves_a_rankless_transfer_handshake_alone():
     assert received == [{"packed": True}]
 
 
+def test_engine_takes_the_pause_calls_of_vllms_weight_transfer_engine():
+    """vLLM's trainer-side transfer engine pauses the engines itself, around its handshake and around
+    every update, unless they already are: it calls these on the actor with AsyncLLM's own arguments."""
+    actor_cls = getattr(vllm_engine.RolloutRayActor, "__ray_actor_class__", vllm_engine.RolloutRayActor)
+    paused = []
+
+    class Llm:
+        async def is_paused(self):
+            return bool(paused)
+
+        async def pause_generation(self, **kwargs):
+            paused.append(kwargs)
+
+    actor = actor_cls.__new__(actor_cls)
+    actor.llm = Llm()
+    assert asyncio.run(actor.is_paused()) is False
+    asyncio.run(actor.pause_generation(mode="keep", clear_cache=True))
+    asyncio.run(actor.pause_generation())  # molt's own pause, around the weight-update check
+    assert paused == [{"mode": "keep", "clear_cache": True}] * 2
+    assert asyncio.run(actor.is_paused()) is True
+
+
 def test_colocated_engine_sleeps_with_its_requests_kept_and_wakes_by_tag():
     """Every sleep keeps the requests in flight (partial rollout). It keeps a CPU copy of the weights
     unless told that a weight sync follows; the wake-up brings back what it is asked for."""

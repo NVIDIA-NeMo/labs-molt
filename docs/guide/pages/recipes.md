@@ -20,7 +20,7 @@ the paths.
 | Nemotron-Omni-30B-A3B VLM RL on geo3k, CP8 + EP8 | | `slurm/rl_omni3_30b.sh` |
 | Nemotron-Omni-30B-A3B VLM SFT on geo3k | | `slurm/sft_omni3_30b.sh` |
 | Nemotron-Omni-30B-A3B on-policy distillation | | `slurm/rl_distill_omni3_30b.sh` |
-| Muse-Glimmer-30B dense RL, TP2 | | `slurm/rl_muse_glimmer_30b.sh` |
+| Muse-Glimmer-30B dense RL, TP2; `MODEL_PATH` also takes Muse-Glimmer-1.5-30B | | `slurm/rl_muse_glimmer_30b.sh` |
 | GLM-5.2 RL on text math, EP256 | | `slurm/rl_glm5_2_753b.sh` |
 
 All paths are under `examples/scripts/`.

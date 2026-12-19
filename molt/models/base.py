@@ -222,10 +222,10 @@ def _detach_mtp_inputs(mtp, args, kwargs):
     return cut(args), kwargs
 
 
-def _mtp_off_kwargs(pretrain_or_model) -> dict:
-    """Return the ``from_pretrained`` config-override kwarg that disables the MTP head.
+def _mtp_kwargs(pretrain_or_model, build_head: bool) -> dict:
+    """Return the ``from_pretrained`` kwargs that build the MTP head, or the config override that disables it.
 
-    Unless it trains it (--actor.mtp_loss_coef), the training actor does not use the
+    Unless it trains it (--actor.mtp_loss_coef, ``build_head``), the training actor does not use the
     multi-token-prediction head (rollout spec-decode loads its own copy in vLLM).
     AutoModel deep-merges nested config dicts, so
     ``text_config={...}`` patches just that field (same mechanism as the recipe yaml's
@@ -244,11 +244,18 @@ def _mtp_off_kwargs(pretrain_or_model) -> dict:
     # MoE families name the MTP-depth config key differently (all keys tried below);
     # disable whichever the config enables. Needed even when a checkpoint declares MTP
     # modules but ships no MTP weights (building them would fail the weight load).
-    disabled = {
-        k: 0 for k in ("mtp_num_hidden_layers", "num_nextn_predict_layers", "num_mtp_modules") if getattr(target, k, 0)
+    depths = {
+        k: getattr(target, k)
+        for k in ("mtp_num_hidden_layers", "num_nextn_predict_layers", "num_mtp_modules")
+        if getattr(target, k, 0)
     }
-    if not disabled:
+    if not depths:
         return {}
+    if build_head:
+        # AutoModel takes the head's depth as this argument: its Qwen4 builds no head without it, and
+        # the Qwen3.5 family, which defaults to the config's depth, gets the same value back.
+        return {"num_nextn_predict_layers": max(depths.values())}
+    disabled = dict.fromkeys(depths, 0)
     return {"text_config": disabled} if text_config is not None else disabled
 
 
@@ -480,9 +487,9 @@ class BaseModel(nn.Module):
             force_hf=False,
             freeze_config={"freeze_vision_tower": True} if freeze_visual_encoder else None,
             peft_config=self.peft_config,
-            # Disable the MTP head via AutoModel's config-override deep-merge (see
-            # _mtp_off_kwargs); no-op without MTP.
-            **({} if train_mtp_head else _mtp_off_kwargs(pretrain_or_model)),
+            # Build the MTP head to train it, otherwise disable it via AutoModel's config-override
+            # deep-merge (see _mtp_kwargs); no-op without MTP. A Hugging Face model has no head to build.
+            **_mtp_kwargs(pretrain_or_model, build_head=train_mtp_head and not use_hf_model),
             **backend_kwarg,
         )
         if train_mtp_head:

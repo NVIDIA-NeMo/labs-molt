@@ -22,6 +22,11 @@ export MOLT_PATH="$REPO_ROOT"
 # Dense Muse Glimmer actor: TP is capped at 2 by its two KV heads. Two actor
 # nodes give DP=8, which fits fp32 master weights; the third node hosts four
 # independent TP2 vLLM rollout engines.
+# MODEL_PATH=meta-models/Muse-Glimmer-1.5-30B runs 1.5, which has 1.0's layers and weight names.
+# AutoModel and vLLM do not read its vision_config.use_ij_pos_encoding yet
+# (https://github.com/vllm-project/vllm/pull/75696): both read the image position table as
+# 1.0 does, so rollout and trainer agree with each other, but not with the reading the
+# checkpoint declares for a non-square image.
 export MODEL_PATH="${MODEL_PATH:-meta-models/Muse-Glimmer-30B}"
 export ACTOR_NODES="${ACTOR_NODES:-2}"
 export ACTOR_GPUS_PER_NODE="${ACTOR_GPUS_PER_NODE:-8}"
