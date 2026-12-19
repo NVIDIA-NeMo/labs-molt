@@ -486,6 +486,25 @@ def test_run_turn_ends_truncated_on_context_overflow(monkeypatch):
     assert state.sessions["sid"].trajectories == [] and tp.calls == []
 
 
+def test_new_segment_overflow_ends_truncated():
+    # A Qwen3-style re-render makes a later turn a new segment. When that segment's prompt alone
+    # fills the context, the rollout ends truncated, as it does when a continuation overflows.
+    a1 = "<think>T</think>ANS"
+    engine = _DriftyEngine([_dact(_ids(a1), [-0.1] * len(a1))])
+    proc = _PositionalThinkProc()
+    turn1_msgs = [{"role": "user", "content": "Q0"}]
+    turn1_len = len(_ids(proc.apply_chat_template(turn1_msgs, add_generation_prompt=True))) + len(a1)
+    state = ChatServerState(engine, proc, "policy", turn1_len + 8)
+    state.open("sid", "P", "lab", None, _sampling())
+    session = state.sessions["sid"]
+
+    act1, _ = _drive(state, session, turn1_msgs)
+    msgs = turn1_msgs + [{"role": "assistant", "content": act1}, {"role": "user", "content": "X" * 200}]
+    assert _drive(state, session, msgs) == ("", "length")
+    assert len(engine.prompts) == 1  # the turn that did not fit generated nothing
+    assert [t.truncated for t in stitch_session(state, "sid", Result(reward=0.0))] == [True]
+
+
 def test_run_turn_marks_truncated_on_length_finish(monkeypatch):
     _patch_prompts(monkeypatch, [[1]])
     state, _ = _state([_act([90, 91], [-0.1, -0.2], finish="length")])
