@@ -170,6 +170,35 @@ def test_policy_loss_adds_the_correction_and_its_gradient_is_the_centered_score(
     assert clip_ratio == 0
 
 
+@pytest.mark.parametrize(
+    ("old", "expected"),
+    [((0.5, 0.5), (-0.047, 0.047)), ((0.55, 0.45), (0.0, 0.0))],
+    ids=["ppo-ratio-drift", "old-equals-current"],
+)
+def test_policy_loss_expected_score_centered_gradient(old, expected):
+    # With a stale old policy, the PPO ratio weights the sampled score while the head correction stays fixed.
+    q = torch.tensor([0.8, 0.2])
+    logits = torch.tensor([0.55, 0.45]).log().requires_grad_()
+    log_p = logits.log_softmax(-1).view(1, 1, 2)
+    old_log_p = torch.tensor(old).log().view(1, 1, 2)
+    log_q = q.log().view(1, 1, 2)
+    advantage = torch.ones(1, 1)
+    mask = torch.ones_like(advantage, dtype=torch.bool)
+    loss_fn = PolicyLoss(score_centering=True, is_correction_level="off")
+    mean_gradient = torch.zeros_like(logits)
+    for y in range(2):
+        loss, *_ = loss_fn(
+            log_p[..., y],
+            old_log_p[..., y],
+            advantage,
+            action_mask=mask,
+            top_log_probs=log_p,
+            rollout_top_log_probs=log_q,
+        )
+        mean_gradient += q[y] * _grad(loss, logits)
+    torch.testing.assert_close(mean_gradient, torch.tensor(expected), atol=1e-6, rtol=0)
+
+
 def test_policy_loss_weights_the_sampled_token_and_the_head_with_the_same_truncated_ratio():
     # TIS variant (paper App. A.2): is_correction token/trunc caps p_y/q_y at `high`, and the head term
     # must use the same cap -- the loss passes its own IS config to score_centering_correction.
