@@ -63,6 +63,56 @@ rollout engine, and its loss should not compete with the RL update. `--no-actor.
 turns it on: the hidden states and the embeddings then carry the MTP gradient into the policy. The
 output head is read without gradient either way.
 
+## A drafter of its own: DFlash 2
+
+A DFlash 2 drafter is a small model apart from the checkpoint. It reads the policy's hidden states and
+drafts a whole block of tokens in one pass. Point the engines at its directory:
+
+```bash
+--vllm.dflash_model /path/to/Qwen3.5-4B-DFlash2
+```
+
+It takes the place of the MTP head as the draft, so use one or the other. The target verifies its
+tokens in the same way, and the rollout log-probs stay those of the policy. The drafter reads text
+only, so the engines load the language model alone.
+
+### Train the drafter
+
+```bash
+--actor.dflash_lr 1e-5
+```
+
+`0` is off and the default: the drafter keeps its checkpoint weights, and as RL moves the policy away
+fewer of its tokens pass verification. With a learning rate, a DFlash 2 drafter is trained during RL
+on the rollouts themselves:
+
+- **The loss** is AutoModel's DFlash 2 loss, on every rollout alike, with no reward. From generated
+  tokens drawn at random the drafter drafts the block that follows each, and is scored on the tokens
+  the policy generated there, with the paper's decay over the positions of a block: a later position
+  counts less, as the verifier reaches it only when every earlier one passed. A sequence gives at
+  most 64 blocks, and no more than tile it once, so the drafter's logits take at most as many rows as
+  the policy's.
+- **It reads the policy and never trains it.** The hidden states after the decoder layers that the
+  drafter's config names come from the training forward itself, in any trainer layout; the embeddings
+  and the output head are the policy's. All three are read without gradient.
+- **It has an optimizer of its own**: AdamW with the betas of AutoModel's DFlash 2 recipe, at this
+  constant learning rate, with its own gradient clip at norm 1. The policy's update never sees the
+  drafter.
+  A drafter that is already trained takes a small rate, around `1e-5`; the recipe's `6e-4` is for
+  training one from scratch.
+- **Every rank holds a whole drafter**, which is small. Its weights stay in fp32, where a small update
+  is not rounded away, and the forward runs in the dtype the policy computes in. The gradients are
+  averaged over the ranks.
+- **Every weight sync sends the drafter too**, in a second update session after the policy, like a
+  trained MTP head.
+- **Checkpoints carry it.** A resume restores the drafter and its Adam moments, and an exported model
+  holds the trained drafter in a `dflash` directory, ready to serve.
+
+It logs `dflash_loss` and `dflash_accept_len`, the acceptance length on the training blocks, counted
+as the engines count it: the tokens at the start of a block that the drafter gets right, plus the one
+the target adds. A drafter that gets nothing right reads 1. Watch the engines' `SpecDecoding metrics`
+lines for the acceptance in the rollouts.
+
 ## Limits
 
 - **The losses use the main head.** The RL and SFT losses never read the MTP head; with
