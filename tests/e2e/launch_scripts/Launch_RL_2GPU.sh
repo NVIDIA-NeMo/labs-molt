@@ -9,6 +9,10 @@
 # last / min / max / change lands in metrics_summary.md, which the workflow posts as the job summary).
 set -xeuo pipefail
 cd "$(dirname "$0")/../../.."
+
+# The actor below uses one GPU, so check the TP scorer on both GPUs first.
+python3 -m torch.distributed.run --standalone --nproc-per-node=2 --module tests.unit.test_fsdp_packing
+
 WORK="${E2E_WORK_DIR:-.tmp/e2e_rl_2gpu}"
 MODEL_PATH="${MODEL_PATH:-$WORK/Qwen2.5-Math-1.5B-Instruct}"
 mkdir -p "$WORK"
