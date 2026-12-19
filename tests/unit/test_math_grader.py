@@ -329,6 +329,10 @@ def test_eval_filter_keeps_small_powers_and_factorials(answer, target):
         ("Therefore answer: 12", "12", "12", 1.0),
         ("Therefore  the answer is 12", "12", "12", 1.0),  # two spaces
         ("Thus x = 5", "5", "x = 5", 1.0),
+        # an "Answer:" line that restates the phrase: the inner phrase is the one read
+        ("Answer: The answer is 12.", "12", "12", 1.0),
+        ("Final Answer: The final answer is 8", "8", "8", 1.0),
+        ("**Final Answer:** The answer is 8.", "8", "8", 1.0),
     ],
 )
 def test_score_response_extracts_answer_tags_and_word_bounded_phrases(
@@ -340,8 +344,9 @@ def test_score_response_extracts_answer_tags_and_word_bounded_phrases(
 
 
 def test_a_long_run_of_therefore_the_answer_returns() -> None:
-    """The check after "therefore"/"thus" looks a fixed few words ahead, so a long line stays linear."""
+    """The check after a phrase looks a fixed few words ahead, so a long line stays linear."""
     assert mg.score_response("therefore the answer " * 50000, "", {"ground_truth": "12"})["reward"] == 0.0
+    assert mg.score_response("answer: the answer " * 50000, "", {"ground_truth": "12"})["reward"] == 0.0
 
 
 def test_a_reply_ending_in_a_run_of_newlines_returns() -> None:
