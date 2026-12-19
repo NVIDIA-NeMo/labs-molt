@@ -156,7 +156,7 @@ def _collect_rollout_rewards(rollout_samples):
     )
 
 
-def compute_eval_metrics(eval_dataloader, samples_list, n_samples_per_prompt):
+def compute_eval_metrics(samples_list, n_samples_per_prompt):
     """Compute pass@k eval metrics from generated samples.
 
     Robust to dropped rollouts: samples are grouped by their rollout ``group_id``
@@ -170,29 +170,19 @@ def compute_eval_metrics(eval_dataloader, samples_list, n_samples_per_prompt):
     if not samples_list:
         return {}
 
-    prompt_to_datasource = {}
-    for datasources, prompts, _labels, _images, _tools in eval_dataloader:
-        for prompt, datasource in zip(prompts, datasources):
-            if isinstance(prompt, list):
-                # Chat rows pass through as messages; key on the last user turn's text —
-                # the same scalar ChatAgentRunner stores as Trajectory.prompt.
-                texts = [
-                    m.get("content") for m in prompt if m.get("role") == "user" and isinstance(m.get("content"), str)
-                ]
-                prompt = texts[-1] if texts else str(prompt)
-            prompt_to_datasource[prompt] = datasource
-
-    # Each sample is one rollout (B=1). Group by group_id, not by the prompt string: two eval rows
-    # that render to the same string (a question in two blended sets, duplicate rows) would merge
-    # into one pass@k group. The datasource is still looked up by the prompt string, which is
-    # harmless for true duplicates.
+    # Each sample is one rollout segment (B=1). Rows with identical text have separate group ids
+    # and carry the datasource assigned at dispatch.
     grouped: Dict[str, dict] = {}
     seen_episodes = set()
     for s in samples_list:
-        prompt = s.prompts[0]
-        key = s.group_ids[0] if getattr(s, "group_ids", None) else prompt
+        key = s.group_ids[0] if getattr(s, "group_ids", None) else s.prompts[0]
         if key not in grouped:
-            grouped[key] = {"prompt": prompt, "rewards": [], "lengths": [], "truncated": []}
+            grouped[key] = {
+                "datasource": s.info.get("_eval_datasource", "unknown"),
+                "rewards": [],
+                "lengths": [],
+                "truncated": [],
+            }
         # Multi-turn flatten emits one sample per trajectory segment, each repeating the
         # episode-level reward — count each episode (rollout_id) once, or pass@k becomes
         # turn-weighted and long failing episodes dominate. Lengths/truncated stay
@@ -209,7 +199,7 @@ def compute_eval_metrics(eval_dataloader, samples_list, n_samples_per_prompt):
         rewards = [r for r in g["rewards"] if r is not None]
         if not rewards:
             continue
-        ds = prompt_to_datasource.get(g["prompt"], "unknown")
+        ds = g["datasource"]
         if ds not in metrics:
             metrics[ds] = {"pass_k": 0.0, "pass1": 0.0, "count": 0, "lengths": [], "truncated": []}
         metrics[ds]["pass_k"] += max(rewards)
@@ -296,6 +286,7 @@ class BaseRLTrainer:
         # Best eval metric tracking
         self.best_eval_metric_value = float("-inf")
         self.best_eval_metric_key = self.args.ckpt.best_metric_key
+        self._restored_unknown_metric = False
         self._latest_eval_metric_value = None
 
     def restore_checkpoint_states(self, checkpoint_states) -> None:
@@ -307,11 +298,14 @@ class BaseRLTrainer:
         checkpoint_metric_key = checkpoint_states.get("best_eval_metric_key")
         checkpoint_metric_value = checkpoint_states.get("best_eval_metric_value")
 
-        if checkpoint_metric_key:
+        if checkpoint_metric_key and self.best_eval_metric_key in ("", checkpoint_metric_key):
+            self._restored_unknown_metric = (
+                not self.best_eval_metric_key and checkpoint_metric_key == "eval_unknown_pass1"
+            )
             self.best_eval_metric_key = checkpoint_metric_key
-        if checkpoint_metric_value is not None:
-            self.best_eval_metric_value = checkpoint_metric_value
-            self._latest_eval_metric_value = checkpoint_metric_value
+            if checkpoint_metric_value is not None and not getattr(self.args.ckpt, "reset_best_metric", False):
+                self.best_eval_metric_value = checkpoint_metric_value
+                self._latest_eval_metric_value = checkpoint_metric_value
         if self.args.algo.kl.target and "kl_coef" in checkpoint_states:
             self.kl_ctl.value = checkpoint_states["kl_coef"]
 
@@ -474,15 +468,16 @@ class BaseRLTrainer:
         if not eval_metrics or self.best_eval_metric_key == "none":
             return
 
-        if self.best_eval_metric_key:
-            metric_key = self.best_eval_metric_key if self.best_eval_metric_key in eval_metrics else None
-        else:
-            # Auto-detect: prefer eval_*_pass1 metric.
+        metric_key = self.best_eval_metric_key
+        # Older runs could auto-select eval_unknown_pass1 when attribution failed.
+        if not metric_key or (self._restored_unknown_metric and metric_key not in eval_metrics):
             metric_key = next((k for k in sorted(eval_metrics) if k.endswith("_pass1")), None)
-            if metric_key is not None:
-                self.best_eval_metric_key = metric_key
-        if metric_key is None:
+        if metric_key not in eval_metrics:
             return
+        self._restored_unknown_metric = False
+        if metric_key != self.best_eval_metric_key:
+            self.best_eval_metric_key = metric_key
+            self.best_eval_metric_value = float("-inf")
 
         current_value = eval_metrics[metric_key]
         self._latest_eval_metric_value = current_value
@@ -777,7 +772,7 @@ class GenerateSamplesActor:
             if override is not None:
                 eval_kwargs[key] = override
         samples_list = self.samples_generator.generate_eval_samples(**eval_kwargs)
-        return compute_eval_metrics(self.eval_dataloader, samples_list, eval_n)
+        return compute_eval_metrics(samples_list, eval_n)
 
     def run_eval_only(self) -> dict:
         # eval-only entrypoint: one eval pass, no vllm_lock/queue (no training runs alongside).
