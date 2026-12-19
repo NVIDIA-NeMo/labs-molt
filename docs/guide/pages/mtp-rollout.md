@@ -70,11 +70,10 @@ output head is read without gradient either way.
 - **One MTP layer is trained for the token it predicts**, so `1` speculative token matches what
   the head has learned.
 - **`--train.check_weight_update_equal` covers the policy's weights**, not the draft's.
-- **Model support is on the vLLM side.** Qwen3.6-MoE works out of the box. vLLM raises an error at
-  engine start if the setting is enabled on a checkpoint without a supported MTP head. The
-  official Nemotron-Nano-Omni checkpoint ships none, so MTP rollout is unavailable for it until
-  upstream adds support.
+- **Model support is on the vLLM side.** Qwen3.6-MoE and Qwen4 work out of the box. vLLM raises an
+  error at engine start if the setting is enabled on a checkpoint without a supported MTP head.
+  The official Nemotron-Nano-Omni checkpoint ships none, so MTP rollout is unavailable for it
+  until upstream adds support.
 - **Training the head also needs AutoModel to build it**, as a block that returns hidden states for
-  the policy's output head, as it does for the Qwen3.5 family, dense and MoE. AutoModel builds no MTP
-  block for Qwen4, whose rollouts can use the checkpoint's head but cannot train it; the flag stops
-  such a run when the trainer loads the model.
+  the policy's output head, as it does for the Qwen3.5 family, dense and MoE, and for Qwen4. On any
+  other checkpoint the flag stops the run when the trainer loads the model.
