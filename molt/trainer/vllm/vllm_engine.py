@@ -256,7 +256,8 @@ class RolloutRayActor:
             os.environ["RAY_ADDRESS"] = global_worker.gcs_client.address
 
     # vLLM's weight-update control plane (vLLM docs: training/weight_updates), with AsyncLLM's own
-    # signatures: the trainer's transfer engine drives these four through a RayVLLMWeightSyncClient.
+    # signatures: the trainer's transfer engine drives these through a RayVLLMWeightSyncClient, and
+    # pauses the engines around its handshake and around every update unless they already are.
     async def init_weight_transfer_engine(self, request):
         # molt's engines are separate vLLM instances, each numbering its workers from zero: this
         # one's workers take the transfer ranks after those of the engines before it. The IPC
@@ -286,11 +287,14 @@ class RolloutRayActor:
         """SHA-256 of every parameter on every worker of this engine, keyed by worker and name."""
         return {key: digest for worker in await self.llm.compute_weight_checksums() for key, digest in worker.items()}
 
-    async def pause_generation(self):
-        await self.llm.pause_generation(mode="keep")
+    async def pause_generation(self, mode: str = "keep", clear_cache: bool = True):
+        await self.llm.pause_generation(mode=mode, clear_cache=clear_cache)
 
     async def resume_generation(self):
         await self.llm.resume_generation()
+
+    async def is_paused(self) -> bool:
+        return await self.llm.is_paused()
 
     # --train.colocate_all_models: the engine shares its GPUs with the FSDP models and sleeps in their turn.
     async def sleep(self, drop_weights: bool = False):

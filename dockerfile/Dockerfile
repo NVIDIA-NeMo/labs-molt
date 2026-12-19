@@ -196,8 +196,8 @@ RUN apt-get update && apt-get install -y --allow-change-held-packages rdma-core 
 # vision-only RL and the encoder is frozen — but the weights must load. Torch-pinned so the
 # [audio] extra (librosa/soundfile; torchaudio already in base) can't swap the torch trio.
 # Baking it here removes the per-run, per-node rl_omni3 MOLT_INSTALL_AUDIO install.
-ARG VLLM_COMMIT=8a2b2f0de14ca4c3f4c8d1ce71ef0493c8d4a3a1
-ARG VLLM_VERSION=0.35.0rc1.dev354+g8a2b2f0de
+ARG VLLM_COMMIT=f29d4b85cbd206a23d36fe7f145f739351011f82
+ARG VLLM_VERSION=0.36.0rc1.dev406+gf29d4b85c
 RUN python -m pip install -c /opt/torch-pin.txt --extra-index-url "https://wheels.vllm.ai/${VLLM_COMMIT}" "vllm[audio]==${VLLM_VERSION}"
 
 # --- VLM modeling-code runtime deps + molt requirements + fla -----------
