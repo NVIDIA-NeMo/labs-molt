@@ -180,20 +180,21 @@ def test_experience_offload_reload_roundtrip(monkeypatch):
     exp.reload()  # idempotent — second call is a no-op
 
 
-def _kl_args(ref, use_loss):
+def _kl_args(ref, use_loss, force_on_policy):
     return SimpleNamespace(
         algo=SimpleNamespace(
             kl=SimpleNamespace(ref=ref, use_loss=use_loss, estimator="k1", init_coef=0.1),
             advantage=SimpleNamespace(estimator="reinforce"),
         ),
-        train=SimpleNamespace(force_on_policy=False),
+        train=SimpleNamespace(force_on_policy=force_on_policy),
     )
 
 
-def _make_experience_with_rollout_reference(monkeypatch, use_loss, rollout_log_probs):
+def _make_experience_with_rollout_reference(monkeypatch, use_loss, rollout_log_probs, force_on_policy=False):
     """make_experience with --algo.kl.ref rollout: no reference group exists; the actor forward is
     stubbed, and asking for a reference forward is the failure the test guards against."""
-    maker = RemoteExperienceMaker(object(), None, None, SimpleNamespace(args=_kl_args("rollout", use_loss)), None)
+    args = _kl_args("rollout", use_loss, force_on_policy)
+    maker = RemoteExperienceMaker(object(), None, None, SimpleNamespace(args=args), None)
     action_log_probs = torch.tensor([[-1.0, -2.0, -0.5]])
 
     def _fake_dispatch(experiences, group, result_attr):
@@ -219,6 +220,23 @@ def test_rollout_reference_kl_uses_the_rollout_log_probs_without_a_reference_mod
 
     exp, _ = _make_experience_with_rollout_reference(monkeypatch, use_loss=True, rollout_log_probs=rollout)
     torch.testing.assert_close(exp.base_action_log_probs, rollout)  # KL-in-loss: policy_train reads them
+
+
+def test_force_on_policy_runs_the_old_log_prob_forward_only_for_a_kl_reward(monkeypatch):
+    rollout = torch.tensor([[-1.5, -1.0, -0.5]])
+
+    # KL in the loss: policy_train takes old from its own forward, so none runs here.
+    exp, _ = _make_experience_with_rollout_reference(
+        monkeypatch, use_loss=True, rollout_log_probs=rollout, force_on_policy=True
+    )
+    assert exp.action_log_probs is None
+    torch.testing.assert_close(exp.base_action_log_probs, rollout)
+
+    # KL as a reward: the advantage compares old with the reference.
+    exp, action = _make_experience_with_rollout_reference(
+        monkeypatch, use_loss=False, rollout_log_probs=rollout, force_on_policy=True
+    )
+    torch.testing.assert_close(exp.kl, action - rollout)
 
 
 def test_rollout_reference_kl_requires_rollout_log_probs(monkeypatch):
