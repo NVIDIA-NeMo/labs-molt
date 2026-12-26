@@ -26,6 +26,7 @@ The second half covers the VLM path: which token ids the truncation guard treats
 image placeholders, and what that means for `--data.max_len`.
 """
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -304,8 +305,8 @@ def test_truncation_honors_max_len_when_the_video_token_is_unk(monkeypatch):
         "process_prompt_with_images",
         lambda processor, text, images: (token_ids, {"pixel_values": None}, ["img"]),
     )
-    kept, _ = ds._tokenize("rendered", ["img.png"])
-    assert len(kept) == MAX_LEN
+    _, _, keep_len = ds._tokenize("rendered", ["img.png"])
+    assert keep_len == MAX_LEN
 
 
 def test_truncation_still_never_splits_a_trailing_image_run(monkeypatch):
@@ -319,5 +320,33 @@ def test_truncation_still_never_splits_a_trailing_image_run(monkeypatch):
         "process_prompt_with_images",
         lambda processor, text, images: (token_ids, {"pixel_values": None}, ["img"]),
     )
-    kept, _ = ds._tokenize("rendered", ["img.png"])
-    assert len(kept) == run_start + 5
+    _, _, keep_len = ds._tokenize("rendered", ["img.png"])
+    assert keep_len == run_start + 5
+
+
+def test_last_turn_only_never_trains_an_earlier_reply_when_the_last_is_cut(monkeypatch):
+    # Wherever max_length cuts the sample, the supervised tokens are those of the uncut sample that
+    # are left. Once the final reply is gone, that is none: the earlier reply is only context.
+    processor, ds = _vlm_dataset()
+    tok = processor.tokenizer
+    monkeypatch.setattr(
+        vlm_utils, "process_prompt_with_images", lambda processor, text, images: (tok(text)["input_ids"], None, [])
+    )
+    ds.train_on_last_turn_only = True
+    conv = [
+        {"role": "user", "content": "a"},
+        {"role": "assistant", "content": "first"},
+        {"role": "user", "content": "b"},
+        {"role": "assistant", "content": "last"},
+    ]
+    ds.rows = [{"conversation": json.dumps(conv), "images": images} for images in (["img.png"], None)]
+
+    def supervised(row, max_length):
+        ds.max_length = max_length
+        ids, _, loss_mask, _ = ds[row]
+        return ids.size(1), [t + 1 for t in range(ids.size(1)) if loss_mask[0, t]]
+
+    for row in range(2):
+        full_len, full = supervised(row, 1000)
+        for max_length in range(1, full_len + 1):
+            assert supervised(row, max_length) == (max_length, [t for t in full if t < max_length])

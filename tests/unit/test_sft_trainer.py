@@ -138,7 +138,7 @@ def test_sft_dataset_gives_a_repeated_row_no_loss_tokens():
     dataset = object.__new__(SFTDataset)
     dataset.rows = [{"conversation": json.dumps([5, 6]), "images": None}]
     dataset.text_tokenizer = SimpleNamespace(apply_chat_template=lambda reply, **kwargs: reply)
-    dataset._tokenize = lambda reply, images: ([10, *reply, 11], None)
+    dataset._tokenize = lambda reply, images: ([10, *reply, 11], None, 16)
     dataset.reply_open, dataset.reply_close, dataset.supervise_close = [10], 11, False
     dataset.max_length, dataset.train_on_last_turn_only = 16, False
 
