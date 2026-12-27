@@ -242,8 +242,12 @@ class SFTDataset(Dataset):
         messages = json.loads(row["conversation"])
         images = row["images"]
         text = self.text_tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
-        token_ids, mm_inputs = self._tokenize(text, images)
+        token_ids, mm_inputs, keep_len = self._tokenize(text, images)
+        # Find the replies before the cut: once the cut drops the final reply, train_on_last_turn_only
+        # would take the reply before it, which is only context, for the last one.
         loss_mask = [0.0] * len(token_ids) if is_repeat else self._loss_mask(token_ids)
+        token_ids, loss_mask = token_ids[:keep_len], loss_mask[:keep_len]
+        loss_mask[-1] = 0.0  # the token it predicts is past the cut
         if not is_repeat and not any(loss_mask):
             # No supervised tokens — the sample contributes zero loss. Most often
             # this is VLM over-length truncation in _tokenize keeping only the
@@ -263,27 +267,23 @@ class SFTDataset(Dataset):
         )
 
     def _tokenize(self, text: str, images):
-        """Rendered text -> token ids (capped at max_length). VLM expands the
-        ``<image>`` markers and also returns pixel tensors."""
+        """Rendered text -> all its token ids, and how many of them to keep (max_length at most).
+        VLM expands the ``<image>`` markers and also returns pixel tensors."""
         if images:
             from molt.utils.vlm_utils import process_prompt_with_images
 
             token_ids, mm_inputs, _ = process_prompt_with_images(self.processor, text, images)
+            keep_len = self.max_length
             if len(token_ids) > self.max_length:
                 # Right-truncate to max_length, but never before the last image
                 # placeholder token (cutting placeholders would desync mm_inputs;
                 # see media_token_ids). Samples whose images alone exceed
                 # max_length stay whole — rare, and bounded by max_images_per_prompt.
-                keep_len = self.max_length
                 if self.media_token_ids:
                     last_media = max((i for i, t in enumerate(token_ids) if t in self.media_token_ids), default=-1)
                     keep_len = max(keep_len, last_media + 1)
-                token_ids = token_ids[:keep_len]
-            return token_ids, mm_inputs
-        token_ids = self.text_tokenizer(text, add_special_tokens=False, truncation=True, max_length=self.max_length)[
-            "input_ids"
-        ]
-        return token_ids, None
+            return token_ids, mm_inputs, keep_len
+        return self.text_tokenizer(text, add_special_tokens=False)["input_ids"], None, self.max_length
 
     def _loss_mask(self, ids: List[int]) -> List[float]:
         """1.0 on the tokens the model is trained to predict (assistant replies), else 0.0."""
