@@ -178,14 +178,21 @@ class PolicyTrainer:
         drafted = getattr(self.args.actor, "mtp_loss_coef", 0) > 0 and self.args.vllm.mtp_num_speculative_tokens > 0
         self._mtp_weights = ActorWeights(self.actor.model, self.strategy.ep_size, mtp=True) if drafted else None
 
-    def verify_weight_sync(self):
-        """--train.check_weight_update_equal: prove the sync before the first update.
+    def verify_weight_sync(self, check: bool):
+        """Before the first update: settle the dtype a sync sends the fp32 masters in, and with ``check``
+        (--train.check_weight_update_equal) prove the sync.
 
-        The actor still holds the checkpoint the engines loaded. Two syncs: one of the weights shifted
-        by 1, which shows the engine tensors a sync writes, then one of the weights themselves, after
-        which vLLM's SHA-256 of every parameter on every worker must be what it was (vLLM docs:
-        training/weight_updates/weight_checker). A sync has to write every engine tensor, except the
-        n-gram table that --actor.freeze_ngram_embedding leaves out of it.
+        An engine rounds an fp32 master to its own dtype on load, so the trainer may round it first and
+        send half the bytes, unless the engine reads that weight in fp32. Which weights an engine reads
+        in fp32 is vLLM's business, so it is measured: the weights are synced twice, shifted off every
+        16-bit grid, as the trainer holds them and then with the fp32 masters rounded (ActorWeights).
+        If vLLM's SHA-256 of every parameter on every worker is the same after both (vLLM docs:
+        training/weight_updates/weight_checker), every later sync sends the masters rounded. If not,
+        they go on travelling as held. A third sync puts the weights themselves back.
+
+        ``check``: the actor still holds the checkpoint the engines loaded, so after the third sync the
+        digests must be what they were before the first. And a sync has to write every engine tensor,
+        except the n-gram table that --actor.freeze_ngram_embedding leaves out of it.
         Every trainer rank calls this, as the sync is a collective; the engine calls run on rank 0.
         Colocated, this runs in the FSDP models' first turn on the GPUs, the model load, for which the
         engines went to sleep with a CPU copy of the checkpoint (train() in cli/train_rl_ray.py). They
@@ -198,20 +205,53 @@ class PolicyTrainer:
             batch_vllm_engine_call(engines, "wake_up", ["weights"])
         else:
             batch_vllm_engine_call(engines, "pause_generation")
-        loaded = batch_vllm_engine_call(engines, "weight_checksums")
-        self._actor_weights.shift = 1.0  # the weight source has this attribute for the check alone
+        loaded = batch_vllm_engine_call(engines, "weight_checksums") if check else None
+        held = self._actor_weights
+        rounded = ActorWeights(
+            self.actor.model,
+            self.strategy.ep_size,
+            self.args.actor.freeze_ngram_embedding,
+            # "auto" leaves the engines' dtype to vLLM: not a torch dtype, and nothing is rounded.
+            engine_dtype=getattr(torch, self.args.vllm.dtype, None),
+        )
+        # 1.001 is on neither the bf16 nor the fp16 grid, so the shift takes a tensor of zeros off it too.
+        held.shift = rounded.shift = 1.001  # the weight source has this attribute for these syncs alone
         self.broadcast_to_vllm()
-        self._actor_weights.shift = 0.0
+        as_held = batch_vllm_engine_call(engines, "weight_checksums")
+        self._weight_transfer.source = rounded
+        self.broadcast_to_vllm()
         shifted = batch_vllm_engine_call(engines, "weight_checksums")
+        held.shift = rounded.shift = 0.0
+        # Rank 0 has the digests, and every rank has to send the same tensors: its verdict goes to all.
+        # Without digests nothing was measured, and the masters travel as held.
+        same = [shifted == as_held and any(as_held or ())]
+        torch.distributed.broadcast_object_list(same)
+        if same[0]:
+            self._actor_weights = rounded
+        else:
+            self._weight_transfer.source = held
         self.broadcast_to_vllm()
-        synced = batch_vllm_engine_call(engines, "weight_checksums")
+        synced = batch_vllm_engine_call(engines, "weight_checksums") if check else None
         if not colocated:
             batch_vllm_engine_call(engines, "resume_generation")
-        if synced is None:  # not rank 0
+        if as_held is None:  # not rank 0
             return
 
         # One digest per engine tensor, keyed "<worker>:<name>": dp0:pp0:pcp0:tp1:model.embed_tokens.weight
-        tensors = [(i, key) for i, digests in enumerate(loaded) for key in digests]
+        tensors = [(i, key) for i, digests in enumerate(as_held) for key in digests]
+        if same[0]:
+            logger.info(
+                f"[weight_sync] the fp32 masters travel rounded to --vllm.dtype: all {len(tensors)} vLLM weight "
+                f"tensors ({len(engines)} engines) get the same bytes from them as from the masters themselves"
+            )
+        else:
+            in_fp32 = [f"engine {i} {key}" for i, key in tensors if shifted[i].get(key) != as_held[i][key]]
+            logger.warning(
+                f"[weight_sync] the fp32 masters travel as held: rounded to --vllm.dtype they give {len(in_fp32)} "
+                f"of the {len(tensors)} vLLM weight tensors other bytes: {in_fp32[:10]}"
+            )
+        if not check:
+            return
         if not tensors:
             raise RuntimeError("[check_weight_update] vLLM returned no weight checksums, so nothing was verified")
         wrong = [f"engine {i} {key}" for i, key in tensors if synced[i].get(key) != loaded[i][key]]
@@ -839,14 +879,14 @@ class PolicyModelActor(BaseModelActor):
             tokenizer=self.tokenizer,
             vllm_engines=self.vllm_engines,
         )
-        if self.vllm_engines is not None and args.train.check_weight_update_equal:
-            if self.checkpoint_states:
+        if self.vllm_engines is not None:
+            check = args.train.check_weight_update_equal
+            if check and self.checkpoint_states:
                 strategy.print(
                     "[check_weight_update] skipped: resumed from a checkpoint, so the actor no longer "
                     "holds the weights the engines loaded"
                 )
-            else:
-                self.trainer.verify_weight_sync()
+            self.trainer.verify_weight_sync(check and not self.checkpoint_states)
 
     def fit(self, kl_ctl: float = 0, train: bool = True):
         """Train actor model with the replay buffer.

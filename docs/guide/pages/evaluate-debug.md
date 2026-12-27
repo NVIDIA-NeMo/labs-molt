@@ -58,11 +58,18 @@ generating.
 ## Check weight sync
 
 `--train.check_weight_update_equal` proves the weight sync before the first update. It syncs the
-actor's weights shifted by 1, which shows the vLLM tensors a sync writes, then the weights
+actor's weights shifted by a constant, which shows the vLLM tensors a sync writes, then the weights
 themselves, and compares the SHA-256 of every parameter on every vLLM worker with the loaded
 checkpoint. The run stops if any tensor differs, or if a sync leaves a vLLM tensor unwritten. Use
 it when rollout and trainer log-probs drift apart for no clear reason, or for a new model. It is
 skipped on a resumed run, where the actor no longer holds the checkpoint the engines loaded.
+
+A sync sends each fp32 master weight rounded to the engines' dtype (`--vllm.dtype`): an engine
+rounds it on load anyway, and half the bytes have to move. The weights the model keeps in fp32
+stay fp32. Every run measures once, before the first update, that the engines cannot tell the
+difference: it syncs the shifted weights as fp32 masters and then rounded, and compares the SHA-256
+of every vLLM parameter. If one differs, an engine reads some other weight in fp32: the run logs a
+`[weight_sync]` warning that names the tensors and sends the masters as they are.
 
 A sync sends every weight, frozen or not, with one exception: the n-gram table that
 `--actor.freeze_ngram_embedding` freezes (Qwen4-35B-A3B). The engines keep the table they loaded,

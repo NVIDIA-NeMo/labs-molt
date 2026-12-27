@@ -22,6 +22,7 @@ tensor must carry the checkpoint name vLLM loads it under.
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 import torch.nn as nn
 from nemo_automodel.components._peft.lora import LinearLoRA
@@ -75,6 +76,23 @@ def test_shift_moves_every_weight_sent():
     torch.testing.assert_close(sent["lm_head.weight"], model.lm_head.weight + 1)
 
 
+@pytest.mark.parametrize("fp32_list", ["_keep_in_fp32_modules", "_keep_in_fp32_modules_strict"])
+def test_an_fp32_master_travels_in_the_engines_dtype_unless_the_model_keeps_it_in_fp32(fp32_list):
+    """The engines round an fp32 master to their dtype on load, so the trainer rounds it first: the
+    same bytes arrive and half as many travel. A weight the model keeps in fp32 is one an engine may
+    read in fp32, so it stays fp32; so does whatever is not an fp32 master."""
+    model = _model(tied=False)
+    setattr(model, fp32_list, ["lm_head"])
+    source = ActorWeights(model, ep_size=1, engine_dtype=torch.bfloat16)
+    source.shift = 1.001
+    sent = dict(source.iter_full())
+    assert [weight.dtype for weight in sent.values()] == [torch.bfloat16, torch.float64, torch.float32]
+    assert [m.dtype for m in source.metadata] == [torch.bfloat16, torch.float64, torch.float32]
+    # Shifted, then rounded: what an engine makes of the shifted master.
+    assert torch.equal(sent["embed_tokens.weight"], (model.embed_tokens.weight + 1.001).to(torch.bfloat16))
+    assert torch.equal(sent["lm_head.weight"], model.lm_head.weight + 1.001)
+
+
 def test_tied_lm_head_travels_as_embed_tokens():
     source = ActorWeights(_model(tied=True), ep_size=1)
     assert [m.name for m in source.metadata] == ["embed_tokens.weight", "router.weight"]
@@ -89,6 +107,9 @@ def test_lora_adapter_travels_merged_into_its_base_weight():
     assert list(sent) == ["q_proj.weight"]
     delta = 2.0 * sd["q_proj.lora_B.weight"] @ sd["q_proj.lora_A.weight"]
     torch.testing.assert_close(sent["q_proj.weight"], sd["q_proj.weight"] + delta)
+    # The merge comes before any rounding: a base weight held in fp32 travels merged, in fp32.
+    rounded = dict(ActorWeights(model, ep_size=1, engine_dtype=torch.bfloat16).iter_full())
+    assert torch.equal(rounded["q_proj.weight"], sent["q_proj.weight"])
 
 
 def test_state_dict_adapter_names_the_tensors_and_takes_no_options():
