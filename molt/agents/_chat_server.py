@@ -335,6 +335,10 @@ async def _run_turn(state: ChatServerState, session: _Session, body: dict, gone=
         )
         remaining = state.max_length - len(prompt_ids) - image_budget
         if remaining <= 0:  # prompt alone fills the context -> generate nothing; stitch drops empty rollouts
+            # A later turn that starts a new segment (re-rendered or compacted history) overflows like a
+            # continuation does: the rollout ends truncated, and the last committed segment says so.
+            if session.trajectories:
+                session.trajectories[-1].truncated = True
             return "", "length"
         # Built but NOT yet attached to the session: a failed generate below must leave the session
         # untouched (see "Commit the turn" below) so a client retry re-runs cleanly.
