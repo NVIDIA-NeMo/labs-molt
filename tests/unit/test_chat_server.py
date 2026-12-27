@@ -156,6 +156,7 @@ class _DriftyEngine:
             logprobs=logprobs,
             top_logprobs=None,
             routed_experts=gen_re,
+            weight_versions=[len(self.prompts)],  # a new version with every reply
         )
         return SimpleNamespace(outputs=[gen], prompt_routed_experts=prompt_re), 0
 
@@ -301,6 +302,21 @@ def test_compaction_starts_a_fresh_segment():
     assert len(out) == 2 and all(t.reward == 1.0 and t.scores == 0.5 for t in out)
     # The agent's cut ends the episode: only the last segment is truncated, the first was complete.
     assert [t.truncated for t in out] == [False, True]
+
+
+def test_each_segment_keeps_the_weight_versions_of_its_own_replies():
+    """A segment's weight lag (TrainingActor.fit) counts from its own oldest reply, not the rollout's."""
+    engine = _DriftyEngine([_dact(_ids(a), [-0.1] * len(a)) for a in ("A1", "A2", "A3")])
+    state = ChatServerState(engine, _DriftyProc(), "policy", 10000)
+    state.open("sid", "P", "lab", None, _sampling())
+    session = state.sessions["sid"]
+
+    msgs = [{"role": "user", "content": "Q0"}]
+    r1, _ = _drive(state, session, msgs)
+    _drive(state, session, msgs + [{"role": "assistant", "content": r1}, {"role": "user", "content": "OBS1"}])
+    _drive(state, session, [{"role": "user", "content": "SUMMARY"}])  # rewritten history: a second segment
+
+    assert [t.weight_versions for t in session.trajectories] == [[1, 2], [3]]
 
 
 def test_template_rewritten_history_starts_fresh_segment():

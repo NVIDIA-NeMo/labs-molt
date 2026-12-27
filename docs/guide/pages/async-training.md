@@ -13,12 +13,13 @@ optimization overlap. This page covers the switches and how to keep stale sample
 | `--train.async_queue_size` | `1` | Size of the queue between the sampler and the trainer. Raise it to `2` to decouple them. |
 | `--train.partial_rollout_enable` | off | Pauses and resumes vLLM during weight sync, so generation overlaps with training. |
 | `--train.force_sync_mode` | off | Frees the rollout slot only after the trainer has refit vLLM, so the next batch is generated with the weights the trainer recomputes it under. |
+| `--train.max_weight_lag` | none | Keeps prompt groups generated more than this many weight syncs ago out of training. See [Weight lag](#weight-lag). |
 | `--train.force_on_policy` | off | Accumulates gradients over the whole rollout batch and takes a single optimizer step. |
 
 The queue size bounds how many finished batches wait for the trainer. It does not bound how many
 updates a sample trails the trainer by: under `--train.partial_rollout_enable` the sampler keeps
 `--rollout.vllm_generate_batch_size` prompts in flight, and an unfinished one stays there across
-weight syncs until it completes.
+weight syncs until it completes. `--train.max_weight_lag` is that bound.
 
 ## How the modes combine
 
@@ -39,8 +40,9 @@ them. Keep the engines apart when they need a different number of GPUs, or the `
 
 With `--train.partial_rollout_enable`, a request that is in progress during a weight sync keeps
 its generated prefix and continues under the new weights. One trajectory can then mix policy
-versions. The tokens generated under the old weights are not masked: the rollout path cannot see
-where in a request the weights changed. They are corrected like any other stale token, by
+versions (`rollout/spans_sync_rate` is the fraction of samples that do). The tokens generated under
+the old weights are not masked: the rollout path keeps the versions of a reply, not where in it
+the weights changed. They are corrected like any other stale token, by
 [IS correction](is-correction.md) on the log-probability each token was sampled with. The CLI
 rejects partial rollout when neither IS correction nor score centering is on.
 
@@ -50,6 +52,42 @@ the weight sync. The requests in flight sleep with them and continue in the same
 
 Partial rollout cannot be combined with `--train.routing_replay`. Every weight sync preempts the
 requests still in flight, and vLLM frees the routing it captured for a preempted request.
+
+## Weight lag
+
+The weight version is the number of weight syncs from the trainer to the engines so far. The
+trainer hands the engines the number with each sync, vLLM labels every token it samples with the
+version it has, and a reply returns the labels of its tokens. A sample keeps the oldest and the
+newest of them. Its lag is the number of syncs between the oldest and the step that trains on it.
+
+| Metric | Meaning |
+|---|---|
+| `rollout/weight_lag_mean`, `rollout/weight_lag_max` | Lag of the samples the step trains on, in weight syncs |
+| `rollout/spans_sync_rate` | Fraction of those samples with tokens of more than one weight version |
+| `rollout/dropped/weight_lag` | Samples that `--train.max_weight_lag` kept out of the step |
+
+A synchronous run (`--train.force_sync_mode`) reads 0. An asynchronous one reads the queue size,
+1 by default, because a batch is generated during the update before it. Partial rollout adds to
+it: a rollout that takes several updates to finish trails by as many, and finished groups wait
+for a batch in the order they arrived, so a pool of `--rollout.vllm_generate_batch_size` groups
+several batches large keeps them waiting that many more updates.
+
+`--train.max_weight_lag N` keeps every prompt group with a sample that trails by more than `N`
+out of training. The trainer checks when it takes a batch from the queue, where the lag is final.
+Whole groups go, so that a group's baseline averages all of its rollouts. Starting fewer rollouts
+would not give this bound: one that is already in flight grows older with every sync. The CLI
+rejects a bound below the lag every batch has in the chosen mode, the queue size (one less under
+`--train.force_sync_mode`).
+
+The step trains on the groups that are left, and its batch is not topped up. Set the bound together
+with `--train.force_on_policy`, which trains whatever the batch holds in one step. Without it a
+step runs whole windows of `--train.batch_size` samples only, so a batch that lost a group updates
+less, or not at all. A batch left with fewer samples than data-parallel ranks is skipped. Size
+the pool to the bound: groups that waited longer than it allows were generated for nothing.
+
+The engines label per token, so the versions are exact. A sample that spans a sync keeps the
+oldest and the newest, not the token where they change. A chat rollout whose history was
+rewritten is several samples, each with the versions of its own replies.
 
 ## Stale samples
 

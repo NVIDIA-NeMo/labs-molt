@@ -49,6 +49,7 @@ class _Engine:
         generation = SimpleNamespace(
             token_ids=[65], text="", finish_reason="stop", logprobs=None, top_logprobs=None, routed_experts=None
         )
+        generation.weight_versions = [len(self.seen_sampling_params)]  # a new version with every reply
         return SimpleNamespace(outputs=[generation]), 0
 
 
@@ -148,6 +149,14 @@ def test_step_env_runner_caps_feedback_at_max_length():
     trajectory = _execute(_NeverEndsEnv, max_length=32)
     assert len(trajectory.observation_tokens) == 32
     assert trajectory.truncated is True
+
+
+def test_step_env_runner_keeps_the_weight_versions_of_every_reply():
+    """What the trainer reads the weight lag of the sample from (TrainingActor.fit)."""
+    trajectory = _execute(_NeverEndsEnv, max_length=32)
+    turns = len(trajectory.action_ranges)
+    assert turns > 1
+    assert trajectory.weight_versions == list(range(1, turns + 1))
 
 
 def test_agent_file_with_postponed_annotations_and_a_dataclass_loads(tmp_path):

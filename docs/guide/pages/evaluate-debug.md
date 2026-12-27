@@ -80,5 +80,6 @@ which is faster and fails any sync that does not carry every weight the engine l
 | `vllm_kl` | How far rollout and trainer log-probs are apart |
 | `is_filter_ratio` | How much falls outside the IS-correction band: sequences, or response tokens at `is_correction_level token` |
 | `rollout/truncated_rate` | How often rollouts hit a length or turn limit |
+| `rollout/weight_lag_max` | How many weight syncs the oldest sample of the step trails it by |
 
-[Asynchronous training](async-training.md) lists the mismatch metrics in detail.
+[Asynchronous training](async-training.md) lists the mismatch and weight-lag metrics in detail.

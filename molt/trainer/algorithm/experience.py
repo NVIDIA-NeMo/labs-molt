@@ -128,6 +128,10 @@ class Experience:
     # rollout_id so the trainer dedups to one reward per rollout before grouping by group_id.
     group_ids: list[str] = field(default_factory=list)
     rollout_ids: list[str] = field(default_factory=list)
+    # Per sample, the oldest and the newest weight version of its tokens (Trajectory.weight_versions):
+    # TrainingActor.fit reads the sample's weight lag from them. None on a sample saved before the
+    # versions were recorded.
+    weight_versions: list[tuple[int, int]] = None
 
     # Lazy samples: when set, the HEAVY_FIELDS live in the object store of the runner that generated
     # the sample, and this is the ref to them. The controller groups, scores and length-balances on the

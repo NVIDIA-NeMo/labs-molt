@@ -526,6 +526,23 @@ def test_process_response_preserves_text_info_through_replay_buffer_append():
     assert replay_buffer.items[0].info["feedback"] == "wrong unit"
 
 
+def test_process_response_carries_the_oldest_and_newest_weight_version():
+    experience, _ = SamplesGenerator._process_response_into_experience(
+        Trajectory(
+            prompt="p",
+            label="l",
+            images=None,
+            observation_text="",
+            observation_tokens=list(range(8)),
+            action_ranges=[(2, 4)],
+            weight_versions=[3, 3, 4, 7],
+        ),
+        media_ids=set(),
+        truncate_length=8,
+    )
+    assert experience.weight_versions == [(3, 7)]
+
+
 def test_process_response_rejects_action_ranges_outside_trajectory():
     with pytest.raises(ValueError, match="Invalid action range"):
         SamplesGenerator._process_response_into_experience(

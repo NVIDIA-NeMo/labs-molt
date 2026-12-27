@@ -29,7 +29,7 @@ from tqdm import tqdm
 from molt.agents.base import _first_scalar
 from molt.datasets import PromptDataset
 from molt.datasets.utils import blending_datasets
-from molt.trainer.algorithm.experience import balance_experiences
+from molt.trainer.algorithm.experience import balance_experiences, get_model_parallel_size
 from molt.trainer.algorithm.kl_controller import AdaptiveKLController, FixedKLController
 from molt.trainer.fsdp import FsdpStrategy
 from molt.trainer.placement import offload_fsdp_reload_vllm, offload_vllm_reload_fsdp
@@ -819,6 +819,7 @@ class TrainingActor(BaseRLTrainer):
         self._colocated = strategy.args.train.colocate_all_models
         self._fsdp_groups = [g for g in (actor_model_group, reference_model_group, critic_model_group) if g]
         self._rollout_pause_held = False
+        self._weight_version = 0  # weight syncs so far: the engines label the tokens they sample with it
         self.rollout_queue = rollout_queue
         self.rollout_slots = rollout_slots
 
@@ -851,6 +852,39 @@ class TrainingActor(BaseRLTrainer):
 
             rollout_samples, client_states, rollout_metrics, generation_time, vllm_idle_wait = payload
 
+            # Weight lag. A sample has the oldest and the newest weight version of its tokens, the
+            # number of weight syncs the engines had taken when they sampled them, and trails this step
+            # by the syncs since the oldest. A sample without versions (a rollout dump saved before they
+            # were recorded) counts as older than every sync.
+            versions = torch.tensor([(s.weight_versions or [(0, 0)])[0] for s in rollout_samples])
+            lags = self._weight_version - versions[:, 0]
+            max_lag = self.args.train.max_weight_lag
+            if max_lag is not None:
+                # Whole prompt groups go, like a group that lost a rollout (SamplesGenerator._filter_group).
+                stale_groups = {s.group_ids[0] for s, lag in zip(rollout_samples, lags) if lag > max_lag}
+                fresh = torch.tensor([s.group_ids[0] not in stale_groups for s in rollout_samples])
+                rollout_samples = [s for s, keep in zip(rollout_samples, fresh) if keep]
+                versions, lags = versions[fresh], lags[fresh]
+                dropped = float((~fresh).sum())
+                if dropped:  # reported with the sampler's own drops, and in their total
+                    total = rollout_metrics.get("rollout/dropped/total", 0.0) + dropped
+                    rollout_metrics.update({"rollout/dropped/weight_lag": dropped, "rollout/dropped/total": total})
+                # Fewer samples than DP ranks cannot be spread over them (balance_experiences): the batch
+                # is not trained, and its slot goes back as for a round that returned no samples.
+                dp_ranks = (
+                    self.args.actor.num_nodes * self.args.actor.num_gpus_per_node // get_model_parallel_size(self.args)
+                )
+                if len(rollout_samples) < dp_ranks:
+                    logger.warning(
+                        f"--train.max_weight_lag {max_lag} dropped {int(dropped)} samples of a batch; the "
+                        f"{len(rollout_samples)} left are fewer than the {dp_ranks} DP ranks, so it is skipped."
+                    )
+                    self.rollout_slots.put(global_step, block=True)
+                    continue
+            rollout_metrics["rollout/weight_lag_mean"] = lags.float().mean().item()
+            rollout_metrics["rollout/weight_lag_max"] = float(lags.max())
+            rollout_metrics["rollout/spans_sync_rate"] = (versions[:, 1] > versions[:, 0]).float().mean().item()
+
             # The batch is consumed: free a slot, so that the sampler produces the next one. Under
             # --train.force_sync_mode only after the step and its weight sync: the next batch is then
             # generated with the weights it is trained under.
@@ -870,7 +904,7 @@ class TrainingActor(BaseRLTrainer):
             status["timing/step_total"] = time.time() - step_start_time
             step_start_time = time.time()
 
-            # rollout/dropped/<reason> counts + dynamic_filtering_pass_rate (when enabled).
+            # rollout/dropped/<reason> counts, the weight lag + dynamic_filtering_pass_rate (when enabled).
             status.update(rollout_metrics)
 
             log_status = {k: v for k, v in status.items() if k not in ["generated_samples"]}
@@ -958,6 +992,10 @@ class TrainingActor(BaseRLTrainer):
                 # not compete with the KV cache for GPU memory.
                 batch_vllm_engine_call(self.vllm_engines, "wake_up", ["weights"])
             super().broadcast_to_vllm()
+            # The engines label every token they sample from here on with the number of this sync, and
+            # a reply returns the labels of its tokens: fit reads the weight lag from them.
+            self._weight_version += 1
+            batch_vllm_engine_call(self.vllm_engines, "update_weight_version", str(self._weight_version))
             # A request that straddled the update must not reuse KV from the old weights. A sleep
             # has dropped the caches already.
             if self._prefix_caching_enabled and not self._colocated:

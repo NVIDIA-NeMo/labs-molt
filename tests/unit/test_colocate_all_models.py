@@ -36,6 +36,8 @@ GenerateSamplesActor = getattr(rl_trainer.GenerateSamplesActor, "__ray_actor_cla
 TO_FSDP = [("engines sleep", "weights dropped"), ("fsdp to", "cuda")]
 TO_FSDP_KEEPING_WEIGHTS = [("engines sleep", "weights kept"), ("fsdp to", "cuda")]
 TO_VLLM = [("fsdp to", "cpu"), ("engines wake up",)]
+# A weight sync, then its number: what the engines label the tokens they sample from here on with.
+SYNC = [("broadcast_to_vllm",), ("update_weight_version", "1")]
 
 
 def _trainer(monkeypatch, colocated, prefix_caching=False, freezing_actor_steps=0, freeze_ngram_embedding=False):
@@ -68,6 +70,7 @@ def _trainer(monkeypatch, colocated, prefix_caching=False, freezing_actor_steps=
     trainer._fsdp_groups = [trainer.actor_model_group]
     trainer.freezing_actor_steps = freezing_actor_steps
     trainer._colocated, trainer._prefix_caching_enabled, trainer._rollout_pause_held = colocated, prefix_caching, False
+    trainer._weight_version = 0
     return trainer, calls
 
 
@@ -91,7 +94,7 @@ def test_engines_on_their_own_gpus_pause_for_the_sync_only(monkeypatch):
         ("train",),
         ("lock",),
         ("pause_generation",),
-        ("broadcast_to_vllm",),
+        *SYNC,
         ("reset_prefix_cache",),
         ("resume_generation",),
         ("unlock",),
@@ -109,7 +112,7 @@ def test_colocated_step_is_one_turn_of_the_fsdp_models_ending_with_the_sync(monk
         *TO_FSDP,
         ("train",),
         ("wake_up", ["weights"]),
-        ("broadcast_to_vllm",),
+        *SYNC,
         *TO_VLLM,
         ("unlock",),
     ]
@@ -137,7 +140,7 @@ def test_colocated_sync_outside_a_step_is_a_turn_of_its_own(monkeypatch):
     """The sync of a resumed checkpoint runs before the first step, with the engines awake."""
     trainer, calls = _trainer(monkeypatch, colocated=True)
     trainer.broadcast_to_vllm()
-    assert calls == [("lock",), *TO_FSDP, ("wake_up", ["weights"]), ("broadcast_to_vllm",), *TO_VLLM, ("unlock",)]
+    assert calls == [("lock",), *TO_FSDP, ("wake_up", ["weights"]), *SYNC, *TO_VLLM, ("unlock",)]
 
 
 def test_colocated_checkpoint_save_is_a_turn_of_the_fsdp_models(monkeypatch):

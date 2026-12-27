@@ -694,6 +694,7 @@ class SamplesGenerator:
             mm_train_inputs=[response.mm_train_inputs],
             group_ids=[response.group_id] if response.group_id is not None else [],
             rollout_ids=[response.rollout_id] if response.rollout_id is not None else [],
+            weight_versions=[(min(response.weight_versions, default=0), max(response.weight_versions, default=0))],
             rewards=torch.tensor([reward_val]) if reward_val is not None else None,
             scores=torch.tensor([score_val]) if score_val is not None else None,
             response_length=torch.tensor([response_length]),

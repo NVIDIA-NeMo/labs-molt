@@ -151,6 +151,15 @@ def test_generate_text_parses_choice_and_unified_routing():
     assert lp[0][90].logprob == pytest.approx(-0.1) and lp[1][91].logprob == pytest.approx(-0.2)
 
 
+def test_generate_reads_the_weight_version_of_each_span():
+    """The trainer numbers its weight syncs; an engine that none has reached labels its tokens "default"."""
+    resp = _gen_resp([90, 91, 92])
+    spans = [{"version": "default", "start": 0, "end": 1}, {"version": "3", "start": 1, "end": 3}]
+    resp["choices"][0]["weight_versions"] = spans  # a weight sync landed after the first token
+    ro, _ = asyncio.run(RouterGenerateClient(_FakeHttp({GEN: resp})).generate([1, 2, 3], _sp()))
+    assert ro.outputs[0].weight_versions == [0, 3]
+
+
 def test_generate_posts_inference_endpoint_with_nested_sampling_params():
     # Nothing set on SamplingParams should be silently dropped; they nest inside sampling_params with
     # max_tokens + logprobs. skip_special_tokens is always sent; R3 off by default.
@@ -355,8 +364,6 @@ def test_agent_runner_actor_init_is_synchronous():
     """Ray actor constructors are synchronous; an async __init__ would not be awaited."""
     actor_cls = getattr(AgentRunnerActor, "__ray_actor_class__", AgentRunnerActor)
     assert not inspect.iscoroutinefunction(actor_cls.__init__)
-
-
 
 
 def test_agent_runner_reports_each_failed_rollout():
