@@ -57,11 +57,17 @@ equal: [contracts.md](contracts.md); how to build the trainer side: [training-si
 
 ### Trainer scorer
 
-- Place: `molt/models/utils.py::log_probs_from_logits`: bf16 logits upcast per 256-row chunk to fp32,
-  divided by `--rollout.temperature` in fp32, torch `gather − logsumexp`.
-- The scorer dispatches on the logits dtype. With `--actor.entropy_coef` ≠ 0 (no CP, no score-centering
-  top-k targets, flash-attn importable) the actor passes fp32 logits and the Triton cross-entropy kernel
-  runs instead — two trainer scorer kernels to inventory. The TP variant
+- Place: `molt/models/utils.py::_chunk_log_probs`: bf16 logits upcast per 256-row chunk to fp32, divided by
+  `--rollout.temperature` in fp32, torch `gather − logsumexp`.
+- Two callers run it on the same chunks. `log_probs_from_hidden_states` is the default: the actor takes the
+  final hidden state and runs the output head on each chunk, so the `[tokens, vocab]` logits are never built.
+  `log_probs_from_logits` scores the model's own logits where the head cannot run that way:
+  `--actor.entropy_coef` ≠ 0, a LoRA adapter on the head, an HF model, a forward without `logits_to_keep`.
+  The head GEMM on 256 rows returned the bytes of the same rows of the whole-batch GEMM on every bf16 model
+  measured; cuBLAS does not promise it, so re-measure after a change of the head, its dtype or the chunk.
+- `log_probs_from_logits` dispatches on the logits dtype. With `--actor.entropy_coef` ≠ 0 (no CP, no
+  score-centering top-k targets, flash-attn importable) the actor passes fp32 logits and the Triton
+  cross-entropy kernel runs instead — two trainer scorer kernels to inventory. The TP variant
   `log_probs_from_vocab_parallel_logits` in `molt/trainer/fsdp/packing.py` has an all-reduce order that is
   part of the contract.
 - The engine scorer is a third kernel: the sampler's own logprob kernel over the sampler's logits, which

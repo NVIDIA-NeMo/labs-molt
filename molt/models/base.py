@@ -902,7 +902,9 @@ class BaseModel(nn.Module):
                 **mm_inputs,
             )
             if output_hidden_states:
-                forward_kwargs["output_hidden_states"] = True
+                # AutoModel's convention for a caller that runs the output head itself: the final hidden
+                # state comes back, and the head projects the last position only.
+                forward_kwargs.update(output_hidden_states=True, logits_to_keep=1)
             with replay_ctx:
                 output = self.model(**forward_kwargs)
         # AutoModel's custom MoE/LLM models (e.g. Qwen3MoeForCausalLM) return a
