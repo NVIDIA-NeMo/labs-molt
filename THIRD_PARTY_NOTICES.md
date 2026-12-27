@@ -119,6 +119,7 @@ repository.
 | flash-attn (extra) | BSD-3-Clause | https://github.com/Dao-AILab/flash-attention |
 | grpcio | Apache-2.0 | https://github.com/grpc/grpc |
 | huggingface_hub | Apache-2.0 | https://github.com/huggingface/huggingface_hub |
+| jiter | MIT | https://github.com/pydantic/jiter |
 | jsonlines | BSD-3-Clause | https://github.com/wbolster/jsonlines |
 | nemo-automodel | Apache-2.0 | https://github.com/NVIDIA-NeMo/Automodel |
 | optree | Apache-2.0 | https://github.com/metaopt/optree |

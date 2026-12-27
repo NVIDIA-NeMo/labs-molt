@@ -38,6 +38,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import aiohttp
+import jiter
 import numpy as np
 import ray
 
@@ -257,7 +258,11 @@ class RouterGenerateClient:
             try:
                 async with self.http.post(path, json=body, headers=headers) as resp:
                     resp.raise_for_status()
-                    return await resp.json()
+                    # jiter, not resp.json(): a generate reply holds one log-prob entry per generated token
+                    # (k per token under score centering) and is decoded on this runner's event loop, where
+                    # all its other rollouts wait behind it. jiter reads the same values as the standard
+                    # decoder in under half the time.
+                    return jiter.from_json(await resp.read())
             except (aiohttp.ClientResponseError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError) as e:
                 fatal = isinstance(e, aiohttp.ClientResponseError) and e.status < 500  # 4xx = real bug
                 if fatal or attempt == _POST_ATTEMPTS - 1:

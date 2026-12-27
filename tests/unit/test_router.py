@@ -49,8 +49,8 @@ class _FakeResp:
     def raise_for_status(self):
         pass
 
-    async def json(self):
-        return self._p
+    async def read(self):  # the body as the engine sends it: UTF-8 JSON, non-ASCII text unescaped
+        return json.dumps(self._p, ensure_ascii=False).encode()
 
 
 class _FakeCtx:
@@ -83,8 +83,8 @@ class _RaisingResp:
     def raise_for_status(self):
         raise self._exc
 
-    async def json(self):
-        return {}
+    async def read(self):
+        return b"{}"
 
 
 class _RaisingCtx:
@@ -199,12 +199,12 @@ def test_post_retries_interrupted_response_body(monkeypatch, path, failed_attemp
     async def read_body(response):
         if len(http.calls) <= failed_attempts:
             raise aiohttp.ClientPayloadError("Response payload is not completed")
-        return response._p
+        return json.dumps(response._p).encode()
 
     async def record_backoff(delay):
         backoffs.append(delay)
 
-    monkeypatch.setattr(_FakeResp, "json", read_body)
+    monkeypatch.setattr(_FakeResp, "read", read_body)
     monkeypatch.setattr("molt.trainer.rollout.router.asyncio.sleep", record_backoff)
     request = RouterGenerateClient(http)._post(path, {"token_ids": [1, 2]}, "stable-session")
     if failed_attempts == 20:  # every one of the 20 tries failed
@@ -218,6 +218,16 @@ def test_post_retries_interrupted_response_body(monkeypatch, path, failed_attemp
         call == (path, {"model": "policy", "token_ids": [1, 2]}, {"x-session-id": "stable-session"})
         for call in http.calls
     )
+
+
+def test_post_decodes_a_reply_to_the_standard_decoders_values():
+    """What the engine puts in a reply comes back unchanged: float32 log-probs printed at float64 precision, the
+    -9999.0 it sends in place of a non-finite one, a top-k head, routed experts as base64, non-ASCII text."""
+    reply = _gen_resp([90, 91], routed=_npy_b64(np.arange(12, dtype=np.uint8).reshape(3, 2, 2)), top_k=3)
+    for item, logprob in zip(reply["choices"][0]["logprobs"]["content"], [float(np.float32(-0.1)), -9999.0]):
+        item["logprob"] = logprob
+    reply["choices"][0]["text"] = "日本語 😀"
+    assert asyncio.run(RouterGenerateClient(_FakeHttp({GEN: reply}))._post(GEN, {}, None)) == reply
 
 
 def test_post_fails_fast_on_4xx(monkeypatch):
@@ -355,8 +365,6 @@ def test_agent_runner_actor_init_is_synchronous():
     """Ray actor constructors are synchronous; an async __init__ would not be awaited."""
     actor_cls = getattr(AgentRunnerActor, "__ray_actor_class__", AgentRunnerActor)
     assert not inspect.iscoroutinefunction(actor_cls.__init__)
-
-
 
 
 def test_agent_runner_reports_each_failed_rollout():

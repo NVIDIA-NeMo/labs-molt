@@ -5,6 +5,7 @@ dion @ git+https://github.com/microsoft/dion.git
 einops
 grpcio>=1.74.0
 huggingface_hub>=1.0.0
+jiter
 jsonlines
 optree>=0.15.0
 packaging
