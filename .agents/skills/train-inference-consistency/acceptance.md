@@ -232,9 +232,9 @@ rules](contracts.md#kernel-changes-rules-for-an-operator-author)):
 
 - By phase first (load/JIT, prefill, decode, old-logprob, backward/update, refit); kernel times overlap and
   do not add to wall time. molt logs per step `timing/generation`, `timing/make_experience`,
-  `timing/policy_train`, `timing/broadcast` (= `broadcast_lock_wait` + `broadcast_transfer`),
-  `timing/vllm_idle_wait`, `timing/actor_idle_wait`, `timing/step_total`; molt has no cold-start key: time
-  load, JIT and first capture yourself, outside the training phases.
+  `timing/policy_train`, `timing/broadcast` (= `broadcast_lock_wait` + `broadcast_engine_wake` +
+  `broadcast_transfer`), `timing/vllm_idle_wait`, `timing/actor_idle_wait`, `timing/step_total`; molt has no
+  cold-start key: time load, JIT and first capture yourself, outside the training phases.
 - One profile with enough attribution: verified serving config and I/O statistics, off-by-default NVTX at
   module boundaries, nsys with CUDA-graph node tracing, calls / GPU time / launch / sync / allocation /
   shape per path, ncu on a few kernels, final timing without profiler on the same code.

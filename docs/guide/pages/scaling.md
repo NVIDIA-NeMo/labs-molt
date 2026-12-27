@@ -101,6 +101,9 @@ What else the flag changes:
   grow with the model: the FSDP models' weights and optimizer state cross between GPU and CPU
   memory every step, less the part `--fsdp.offload` already keeps on the CPU. The step's wait for
   a batch still in generation is `timing/step_lock_wait`.
+- `timing/broadcast_engine_wake` is the part of the step's weight sync in which the sleeping
+  engines take their weights back onto the GPUs, and `timing/broadcast_transfer` is the sync
+  itself. The wake is as long as the sync, or longer.
 
 ## Two recipes, one command
 

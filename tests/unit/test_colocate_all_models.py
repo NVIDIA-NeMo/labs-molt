@@ -140,6 +140,28 @@ def test_colocated_sync_outside_a_step_is_a_turn_of_its_own(monkeypatch):
     assert calls == [("lock",), *TO_FSDP, ("wake_up", ["weights"]), ("broadcast_to_vllm",), *TO_VLLM, ("unlock",)]
 
 
+@pytest.mark.parametrize("colocated, engine_wake", [(True, 5.0), (False, 0.0)])
+def test_sync_times_the_engines_wake_apart_from_the_transfer(monkeypatch, colocated, engine_wake):
+    """On a clock that the wake of the engines' weights moves by 5 s and the sync by 3 s."""
+    trainer, calls = _trainer(monkeypatch, colocated)
+    _base_step(monkeypatch, calls)
+    clock = [0.0]
+    monkeypatch.setattr(rl_trainer, "time", SimpleNamespace(time=lambda: clock[0]))
+
+    def engine_call(engines, method, *args):
+        clock[0] += 5.0 if method == "wake_up" else 0.0
+
+    def sync(self):
+        clock[0] += 3.0
+
+    monkeypatch.setattr(rl_trainer, "batch_vllm_engine_call", engine_call)
+    monkeypatch.setattr(rl_trainer.BaseRLTrainer, "broadcast_to_vllm", sync)
+    trainer.train_step([], 0)
+    assert trainer._broadcast_lock_wait_s == 0.0
+    assert trainer._broadcast_engine_wake_s == engine_wake
+    assert trainer._broadcast_transfer_s == 3.0
+
+
 def test_colocated_checkpoint_save_is_a_turn_of_the_fsdp_models(monkeypatch):
     """A save gathers weights on the GPUs, and it runs after the step handed them back to the engines."""
     trainer, calls = _trainer(monkeypatch, colocated=True)

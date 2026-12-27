@@ -390,8 +390,9 @@ class BaseRLTrainer:
         t0 = time.time()
         # Reset per-step so a frozen/skipped broadcast reports 0 (not a stale
         # value); the TrainingActor.broadcast_to_vllm override sets these when
-        # it runs (lock-wait vs actual transfer).
+        # it runs (lock-wait vs engine wake vs actual transfer).
         self._broadcast_lock_wait_s = 0.0
+        self._broadcast_engine_wake_s = 0.0
         self._broadcast_transfer_s = 0.0
         if self.vllm_engines is not None and not actor_frozen:
             self.broadcast_to_vllm()
@@ -408,12 +409,14 @@ class BaseRLTrainer:
             self.kl_ctl.update(status["kl"], self.args.rollout.batch_size * self.args.rollout.n_samples_per_prompt)
 
         # Per-phase timing. timing/broadcast is the total of broadcast_lock_wait (the trainer waiting
-        # for vllm_lock while a rollout batch is generated: wall-clock overlap, not a transfer cost)
-        # and broadcast_transfer (the weight sync itself).
+        # for vllm_lock while a rollout batch is generated: wall-clock overlap, not a transfer cost),
+        # broadcast_engine_wake (colocated: the sleeping engines taking their weights back onto the
+        # GPUs for the sync) and broadcast_transfer (the weight sync itself).
         status["timing/make_experience"] = make_experience_time
         status["timing/policy_train"] = policy_train_time
         status["timing/broadcast"] = broadcast_time
         status["timing/broadcast_lock_wait"] = self._broadcast_lock_wait_s
+        status["timing/broadcast_engine_wake"] = self._broadcast_engine_wake_s
         status["timing/broadcast_transfer"] = self._broadcast_transfer_s
 
         # Merge rollout stats (ground-truth, pre-dynamic-batch)
@@ -952,19 +955,23 @@ class TrainingActor(BaseRLTrainer):
 
     def broadcast_to_vllm(self):
         start = time.time()
+        engine_wake = 0.0
         with self._rollout_paused(sync_follows=True) as lock_wait:
             if self._colocated:
                 # The engines are asleep. Only their weights come back for the sync, which then does
                 # not compete with the KV cache for GPU memory.
+                wake_start = time.time()
                 batch_vllm_engine_call(self.vllm_engines, "wake_up", ["weights"])
+                engine_wake = time.time() - wake_start
             super().broadcast_to_vllm()
             # A request that straddled the update must not reuse KV from the old weights. A sleep
             # has dropped the caches already.
             if self._prefix_caching_enabled and not self._colocated:
                 batch_vllm_engine_call(self.vllm_engines, "reset_prefix_cache")
-        # Report the lock wait separately from the weight transfer.
+        # Report the lock wait and the engines' wake separately from the weight transfer.
         self._broadcast_lock_wait_s = lock_wait
-        self._broadcast_transfer_s = time.time() - start - lock_wait
+        self._broadcast_engine_wake_s = engine_wake
+        self._broadcast_transfer_s = time.time() - start - lock_wait - engine_wake
 
 
 @ray.remote
