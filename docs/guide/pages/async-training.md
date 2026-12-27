@@ -18,7 +18,8 @@ optimization overlap. This page covers the switches and how to keep stale sample
 The queue size bounds how many finished batches wait for the trainer. It does not bound how many
 updates a sample trails the trainer by: under `--train.partial_rollout_enable` the sampler keeps
 `--rollout.vllm_generate_batch_size` prompts in flight, and an unfinished one stays there across
-weight syncs until it completes.
+weight syncs until it completes. A batch takes the finished prompts in the order they were
+dispatched, so a finished one waits for at most as many batches as fit in that pool.
 
 ## How the modes combine
 
