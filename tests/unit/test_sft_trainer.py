@@ -339,6 +339,31 @@ def test_optimizer_step_synchronizes_tp_replica_gradients_once_per_update_before
     assert calls[0][1:] == ([model], "mesh")
 
 
+@pytest.mark.parametrize(
+    "name, lowest_lr",
+    [("linear", 0.0), ("cosine", 0.0), ("cosine_with_min_lr", 0.2), ("cosine_warmup_with_min_lr", 0.2)],
+)
+def test_prepare_passes_min_lr_ratio_only_to_the_schedulers_that_take_it(name, lowest_lr):
+    strat = _bare_strategy(cp_size=1)
+    strat.max_norm, strat._max_norm_by_optimizer, strat.offload_optimizer = 1.0, {}, False
+    cfg = {
+        "optim": "adam",
+        "adam": {"lr": 1.0, "betas": (0.9, 0.95), "eps": 1e-8, "weight_decay": 0.0},
+        "lr_scheduler": name,
+        "min_lr_ratio": 0.2,
+        "scheduler_steps": 4,
+    }
+
+    _, optimizer, scheduler = strat.prepare((torch.nn.Linear(2, 1), cfg))
+
+    lrs = []
+    for _ in range(4):
+        optimizer.step()
+        scheduler.step()
+        lrs.append(scheduler.get_last_lr()[0])
+    assert min(lrs) == pytest.approx(lowest_lr)
+
+
 def test_fit_logs_the_window_token_mean_not_a_microbatch_fraction():
     # Every microbatch loss is divided by the WHOLE window's token count, so one alone is
     # a 1/accum_steps fraction. The step metric must be their sum (the quantity AutoModel's
