@@ -265,16 +265,20 @@ class RemoteExperienceMaker:
         enabled) apply to the merged per-rollout rewards before the clip.
         """
         args = self.args
-        if self.advantage_estimator in PER_SAMPLE_ADVANTAGE_ESTIMATORS:
-            rollouts = self._per_sample_rewards(experiences)
-        else:
-            rollouts = self._merge_rollout_rewards(experiences)
+        merged = self._merge_rollout_rewards(experiences)
+        per_sample = self.advantage_estimator in PER_SAMPLE_ADVANTAGE_ESTIMATORS
+        rollouts = self._per_sample_rewards(experiences) if per_sample else merged
 
+        # Shaping also records each penalty on the samples' info, so the estimator's own rewards go last.
+        # float(): an agent may return int rewards, and torch takes no std of an int tensor.
+        rollout_rewards = shape_length_penalties(args, experiences, merged).float()  # for group_reward_std
         rewards = shape_length_penalties(args, experiences, rollouts)
 
         # Clip the penalized per-rollout reward before the baseline.
         clip = args.reward.clip_range
-        rewards = rewards.clamp(min=clip[0], max=clip[1]) if clip else rewards
+        if clip:
+            rollout_rewards = rollout_rewards.clamp(min=clip[0], max=clip[1])
+            rewards = rewards.clamp(min=clip[0], max=clip[1])
 
         # PPO/gae is the only estimator that consumes a learned value baseline; the
         # critic filled exp.values during make_experience. Other estimators ignore it.
@@ -293,11 +297,12 @@ class RemoteExperienceMaker:
         )
         advantages, returns = get_advantage_estimator(self.advantage_estimator)(rewards, rollouts["groups"], ctx)
 
-        # Per-group reward std (on clipped rewards), broadcast to samples, for logging only.
-        rollout_stds = torch.zeros_like(rewards)
-        for group in rollouts["groups"]:
-            rollout_stds[group] = rewards[group].std() if len(group) > 1 else 0.0
-        sample_stds = rollout_stds[rollouts["sample_to_rollout"]].split(rollouts["exp_len"])
+        # Per-group reward std (on clipped rewards), broadcast to samples, for logging only. Every estimator reads
+        # it off the merged rollouts: the per-sample ones score one-element groups, which have no std.
+        rollout_stds = torch.zeros_like(rollout_rewards)
+        for group in merged["groups"]:
+            rollout_stds[group] = rollout_rewards[group].std() if len(group) > 1 else 0.0
+        sample_stds = rollout_stds[merged["sample_to_rollout"]].split(merged["exp_len"])
 
         # Assemble the experiences from the computed tensors.
         for exp, adv, ret, std in zip(experiences, advantages, returns, sample_stds):
