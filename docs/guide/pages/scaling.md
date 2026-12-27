@@ -21,7 +21,8 @@ round-robin for hybrid SSM and linear-attention models such as Nemotron-Omni and
 flat THD streams for sparse-attention models such as GLM-5.2. Vision towers and routing replay
 shard with the sequence, so `--fsdp.cp_size` composes with `--data.image_key` and
 `--train.routing_replay`. Sample packing, `--fsdp.packing_samples`, is text-only and off by
-default. Under context parallelism it takes the THD path.
+default. Under context parallelism it takes the THD path. Qwen3.5 and Qwen3.6 take no packed
+token stream: with the flag they run padded samples, and say so at startup.
 
 ## Model backend and optimizer
 

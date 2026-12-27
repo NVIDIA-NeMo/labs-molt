@@ -555,6 +555,15 @@ class BaseModel(nn.Module):
             print(
                 f"[R3] Routing replay enabled on {len(gate_layer_ids)} MoE gates at global layer ids {gate_layer_ids}."
             )
+        if self.packing_samples and getattr(self.model, "requires_packed_sequence_metadata", False):
+            # AutoModel's flag for the recurrent-state families (Qwen3.5, Qwen3.6): their layers read a
+            # packed batch through gathered-token metadata, not as the token stream packed here, and the
+            # forward fails on that stream. They run the padded batch, as their recipes do.
+            print(
+                f"[Warning] {self.model.config.model_type} models do not support --fsdp.packing_samples; "
+                "disabling packing for this run."
+            )
+            self.packing_samples = False
         if self.packing_samples:
             print("[Packing] Using AutoModel THD/TE packed path.")
 
