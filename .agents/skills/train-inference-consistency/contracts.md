@@ -228,7 +228,7 @@ facts ([master weights and dtype](molt-integration.md#master-weights-and-dtype))
 | Fact | Rule |
 |---|---|
 | fp32-kept parameters | Parameters the trainer computes in fp32 (router gate via `gate_precision`, whatever the AutoModel class keeps fp32) are fp32 on the engine too or rounded identically before use. FSDP2's `MixedPrecisionPolicy(param_dtype=bf16)` downcasts them unless excluded, and a later `.float()` cannot restore them — measure dtype inside the forward |
-| Refit dtype | The broadcast sends each weight as the training forward reads it, in the `param_dtype` of the innermost FSDP2 unit around it: an fp32 master rounded to bf16 (FSDP2's cast, or the cast of the expert-parallel experts' own forward), a weight in an fp32 unit as fp32. vLLM casts on `load_weights` — equal bytes for plainly copied parameters, not for derived ones; prove the arriving bytes as in [refit](molt-integration.md#refit) |
+| Refit dtype | The broadcast sends the fp32 master and vLLM rounds it to bf16 on `load_weights`, the same cast FSDP2 applies for the training forward — equal bytes for plainly copied parameters, not for derived ones; prove the arriving bytes as in [refit](molt-integration.md#refit) |
 | Mapping | Checked by value and semantics, not shape — fused QKV and gate/up order, expert numbering, tied weights, buffers, derived state; a written reason for every missing or extra item ([training-side.md](training-side.md#call-kernels-do-not-port-the-scheduler)) |
 
 Four-stage chain — `A master (fp32 + declared exceptions) → B weights the training forward sees → C exported

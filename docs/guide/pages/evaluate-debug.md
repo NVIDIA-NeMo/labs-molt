@@ -68,10 +68,6 @@ A sync sends every weight, frozen or not, with one exception: the n-gram table t
 `--actor.freeze_ngram_embedding` freezes (Qwen4-35B-A3B). The engines keep the table they loaded,
 and the check accepts that tensor, and no other, as left unwritten.
 
-A weight travels in the dtype the training forward reads it in: an fp32 master weight as
-`--fsdp.param_dtype`, half the bytes, and a weight the model computes in fp32 as fp32. The engines
-then hold the values the trainer computed with.
-
 `--vllm.reload_mode` selects how vLLM applies a sync. The default, `layerwise`, leaves a weight the
 trainer does not send (a module it never builds) at its checkpoint value. `auto` reloads directly,
 which is faster and fails any sync that does not carry every weight the engine loaded

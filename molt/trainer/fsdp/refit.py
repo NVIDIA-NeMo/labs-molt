@@ -28,7 +28,6 @@ import torch
 from nemo_automodel.components.models.qwen3_8_flash_next.engram import (
     Qwen3_8_FlashNextOwnerShardedEmbedding as NGramTable,  # the n-gram table of every AutoModel model that has one
 )
-from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 from vllm.distributed.weight_transfer import ParamMeta, WeightSource
 
@@ -95,14 +94,8 @@ class ActorWeights(WeightSource):
     and, in Qwen4, an indexer projection that AutoModel freezes) and reloads it whole, so a frozen
     weight left out would be lost on the engine. The one exception is the n-gram table frozen by
     ``--actor.freeze_ngram_embedding``, a tensor of its own that does not fit on one rank: the engines
-    keep the checkpoint's.
-
-    A weight travels as the training forward reads it: in the ``param_dtype`` of the innermost FSDP
-    unit around it. FSDP casts a unit's own weights to that dtype on each rank's shard and then gathers
-    them, and so does the sync. Expert-parallel experts are the EP mesh's, not FSDP's, and their own
-    forward casts them to the activations of the unit they sit in. So the engines hold the values the
-    trainer computed with, and a bf16 weight is half the bytes of its fp32 master to gather and to
-    send. A weight in a unit that computes in fp32 (a gated-delta ``A_log``) travels in fp32.
+    keep the checkpoint's. Every tensor travels in its own dtype: vLLM casts on load, so a weight kept
+    in fp32 (an MoE router) is not rounded to bf16 on the way.
 
     ``shift`` is added to every weight sent. The weight check syncs with it set, to see which engine
     tensors a sync writes.
@@ -148,14 +141,6 @@ class ActorWeights(WeightSource):
         lora = _lora_merge_map(self.model, state)
         adapter = getattr(self.model, "state_dict_adapter", None)
         config = getattr(self.model, "config", None)
-        # The param_dtype of the innermost FSDP unit around each weight: modules() lists an outer unit
-        # before the units inside it, which then overwrite its entries for their own weights.
-        forward_dtype = {
-            id(param): module._get_fsdp_state()._mp_policy.param_dtype
-            for module in self.model.modules()
-            if isinstance(module, FSDPModule)
-            for param in module.parameters()
-        }
         for name, tensor in state.items():
             if not torch.is_tensor(tensor) or name.endswith(_NOT_WEIGHTS):
                 continue
@@ -169,10 +154,6 @@ class ActorWeights(WeightSource):
                     "rank 0's experts would reach vLLM. Build the MoE with BackendConfig "
                     "experts='torch_mm' (the default)."
                 )
-            # A LoRA base weight stays as held: it takes its adapter first.
-            dtype = forward_dtype.get(id(params[name]))
-            if dtype is not None and tensor.is_floating_point() and name not in lora:
-                tensor = tensor.to(dtype)
             weight = gather_full_param(tensor)
             if name in lora:
                 a_name, b_name, scale = lora[name]

@@ -39,12 +39,10 @@ equal: [contracts.md](contracts.md); how to build the trainer side: [training-si
 - Place: `molt/trainer/fsdp/refit.py` (`ActorWeights`, the trainer's `WeightSource`) feeds vLLM's
   weight-transfer engine; `molt/trainer/workers/policy_actor.py` drives it, `molt/trainer/vllm/vllm_engine.py`
   is the engine side (`weight_transfer_config`).
-- The broadcast sends each weight as the training forward reads it, in the `param_dtype` of the
-  innermost FSDP2 unit around it: FSDP2 casts a unit's own fp32 masters on each rank's shard before the
-  gather, as in the forward, expert-parallel experts cast themselves to the unit's activations, and a
-  weight in an fp32 unit (a gated-delta `A_log`) travels in fp32. For parameters vLLM loads with a plain
-  `copy_` the engine bytes therefore equal the training-forward bytes, and half as many travel; derived
-  parameters (Mamba `A = -exp(A_log)`, calibration scales) are not a cast — hash them.
+- The broadcast sends the fp32 master; vLLM rounds it to bf16 on `load_weights` with the same
+  round-to-nearest cast FSDP2's `param_dtype` applies in the training forward. For parameters vLLM loads
+  with a plain `copy_` the engine bytes therefore equal the training-forward bytes; derived parameters
+  (Mamba `A = -exp(A_log)`, calibration scales) are not a cast — hash them.
 - `--train.check_weight_update_equal` proves the sync path before the first update: it zeroes the engine
   weights, syncs the untrained actor, and compares vLLM's SHA-256 of every parameter on every worker with
   the cold-loaded checkpoint. It says nothing about later bytes: prove those by hashing the same tensor on

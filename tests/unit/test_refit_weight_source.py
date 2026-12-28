@@ -22,16 +22,12 @@ tensor must carry the checkpoint name vLLM loads it under.
 
 from types import SimpleNamespace
 
-import pytest
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 from nemo_automodel.components._peft.lora import LinearLoRA
 from nemo_automodel.components.models.qwen3_8_flash_next.engram import Qwen3_8_FlashNextEngramTableConfig
-from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
-from molt.trainer.fsdp.refit import ActorWeights, gather_full_param
+from molt.trainer.fsdp.refit import ActorWeights
 
 
 def _model(tied: bool) -> nn.Module:
@@ -77,32 +73,6 @@ def test_shift_moves_every_weight_sent():
     source.shift = 1.0
     sent = dict(source.iter_full())
     torch.testing.assert_close(sent["lm_head.weight"], model.lm_head.weight + 1)
-
-
-@pytest.fixture
-def one_rank_mesh():
-    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
-    yield init_device_mesh("cpu", (1,))
-    dist.destroy_process_group()
-
-
-def test_a_weight_travels_in_the_dtype_the_forward_reads_it_in(one_rank_mesh):
-    """In the param_dtype of the innermost FSDP unit around it. FSDP casts its own weights to it (the
-    embedding), a unit inside with a policy of its own keeps its own (the router), and a weight FSDP
-    leaves alone meets the unit's activations (the head here, expert-parallel experts in a model)."""
-    model = _model(tied=False)
-    fully_shard(model.router, mesh=one_rank_mesh)
-    bf16 = MixedPrecisionPolicy(param_dtype=torch.bfloat16)
-    fully_shard(model, mesh=one_rank_mesh, mp_policy=bf16, ignored_params={model.lm_head.weight})
-    source = ActorWeights(model, ep_size=1)
-    sent = dict(source.iter_full())
-    assert [weight.dtype for weight in sent.values()] == [torch.bfloat16, torch.float64, torch.bfloat16]
-    assert [m.dtype for m in source.metadata] == [torch.bfloat16, torch.float64, torch.bfloat16]
-    for name in ("embed_tokens", "router", "lm_head"):
-        master = gather_full_param(getattr(model, name).weight)
-        assert torch.equal(sent[f"{name}.weight"], master.to(sent[f"{name}.weight"].dtype))
-    # The masters are not on the bf16 grid: the cast is not a no-op here.
-    assert not torch.equal(sent["embed_tokens.weight"].float(), gather_full_param(model.embed_tokens.weight))
 
 
 def test_tied_lm_head_travels_as_embed_tokens():
