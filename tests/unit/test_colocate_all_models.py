@@ -15,8 +15,10 @@
 
 """--train.colocate_all_models: the vLLM engines and the FSDP models take turns on the same GPUs. What the
 trainer asks of both around a training step, a weight sync and a checkpoint save, next to what it asks
-of engines on GPUs of their own, and what the sampler does with the lock they meet at."""
+of engines on GPUs of their own, and what the sampler does with the lock they meet at. And the weight
+lag a step logs: how many of those syncs its samples trail it by."""
 
+from collections import deque
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +27,7 @@ from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
 from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
 
 from molt.trainer import rl_trainer
+from molt.trainer.algorithm.experience import Experience
 from molt.trainer.fsdp import strategy as fsdp_strategy
 from molt.trainer.workers import policy_actor
 from molt.trainer.workers.actor_group import BaseModelActor
@@ -152,6 +155,58 @@ def test_colocated_checkpoint_save_is_a_turn_of_the_fsdp_models(monkeypatch):
     trainer, calls = _trainer(monkeypatch, colocated=False)
     trainer._save_checkpoint("global_step5", {}, None, None)
     assert calls == [("save_checkpoint",)]
+
+
+def _fit(trainer, batches, force_sync=False):
+    """Run the trainer's queue loop against a sampler that makes its next batch the moment it gets a
+    slot. Returns the status logged for each step."""
+    batches, queue, logged = iter(batches), deque(), []
+
+    def on_slot(global_step=0, block=True):
+        batch = next(batches, None)
+        queue.append("done" if batch is None else (batch, {}, {}, 0.0, 0.0))
+
+    trainer.args.train = SimpleNamespace(force_sync_mode=force_sync)
+    trainer.wandb_logger = trainer.tensorboard_logger = None
+    trainer.rollout_slots = SimpleNamespace(put=on_slot)
+    trainer.rollout_queue = SimpleNamespace(get=lambda block: queue.popleft())
+    trainer.save_logs_and_checkpoints = lambda global_step, status, client_states: logged.append(status)
+    on_slot()  # the slot a run starts with
+    trainer.fit()
+    return logged
+
+
+@pytest.mark.parametrize("colocated", [False, True])
+@pytest.mark.parametrize("force_sync, lags", [(True, [0, 0, 0]), (False, [0, 1, 1])])
+def test_a_batch_trails_by_the_syncs_since_it_was_generated(monkeypatch, colocated, force_sync, lags):
+    """Synchronous: a batch is generated after the sync before it. Otherwise: during the step before it."""
+    trainer, calls = _trainer(monkeypatch, colocated)
+    _base_step(monkeypatch, calls)
+
+    def sampler():  # labels a batch with the syncs so far, as the engines do
+        for _ in lags:
+            yield [Experience(weight_versions=[(trainer._weight_version, trainer._weight_version)])]
+
+    logged = _fit(trainer, sampler(), force_sync)
+    assert [status["rollout/weight_lag_max"] for status in logged] == lags
+    assert [status["rollout/mixed_weights_frac"] for status in logged] == [0, 0, 0]
+
+
+def test_a_sample_trails_by_the_syncs_since_its_oldest_token(monkeypatch):
+    """And it has mixed weights when its newest token has a later version."""
+    trainer, calls = _trainer(monkeypatch, colocated=False, freezing_actor_steps=1)  # the step syncs nothing
+    _base_step(monkeypatch, calls)
+    trainer._weight_version = 3
+    batch = [
+        Experience(weight_versions=[(0, 0)]),  # before every sync
+        Experience(weight_versions=[(1, 2)]),  # in flight during the second sync
+        Experience(weight_versions=[(3, 3)]),  # by the current weights
+        Experience(),  # versions not known (a warm resume, an old dump): before every sync
+    ]
+    (status,) = _fit(trainer, [batch])
+    assert status["rollout/weight_lag_mean"] == (3 + 2 + 0 + 3) / 4
+    assert status["rollout/weight_lag_max"] == 3
+    assert status["rollout/mixed_weights_frac"] == 1 / 4
 
 
 @pytest.mark.parametrize("colocated", [False, True])
