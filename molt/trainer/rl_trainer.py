@@ -697,6 +697,9 @@ class GenerateSamplesActor:
                     rollout_metrics, prompts_consumed, generation_time = {}, 0, 0.0
                     is_exhausted = not os.path.exists(replay_path)
                     rollout_samples = None if is_exhausted else torch.load(replay_path, weights_only=False)
+                    # Their weight versions counted the syncs of the run that dumped them.
+                    for sample in rollout_samples or []:
+                        sample.weight_versions = None
                     logger.info(
                         f"[rollout_replay] exhausted at {replay_path}"
                         if is_exhausted

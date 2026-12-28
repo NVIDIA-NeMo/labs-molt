@@ -131,8 +131,9 @@ class Experience:
     # Per sample, the oldest and the newest weight version of its tokens. The weight version is the
     # number of weight syncs so far: the trainer hands it to the engines with each sync, vLLM labels
     # every token it samples with it, and a reply returns the labels as spans. The trainer reads the
-    # sample's weight lag from the oldest (rollout/weight_lag_*). None where it is not known: a rollout
-    # dump pickled before the field existed reads this default.
+    # sample's weight lag from the oldest (rollout/weight_lag_*). None where it is not known, which
+    # counts as generated before every sync: a batch replayed from a dump (--train.rollout_replay_dir).
+    # A dump pickled before the field existed reads this default.
     weight_versions: list[tuple[int, int]] = None
 
     # Lazy samples: when set, the HEAVY_FIELDS live in the object store of the runner that generated
