@@ -38,10 +38,9 @@ Score centering can correct sampler drift with IS correction off.
 --train.max_epochs 1
 ```
 
-For training, use `--train.force_on_policy` and `--train.max_epochs 1` to accumulate gradients over
-the entire rollout batch, including rows from multi-turn flattening. The optimizer steps after the
-last microbatch, keeping the policy weights fixed while the centered score is computed. Use
-`--rollout.top_p 1.0`, a positive `--rollout.temperature`, and `--fsdp.tp_size 1`.
+Training requires one optimizer step per rollout batch to keep the policy fixed while computing
+the centered score. Use the flags above with `--rollout.top_p 1.0`, a positive
+`--rollout.temperature`, and `--fsdp.tp_size 1`.
 
 **The problem.** The engine and the trainer are two implementations of one model, so they
 disagree slightly on every token's probability. Plain REINFORCE then nudges the trainer toward
