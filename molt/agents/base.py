@@ -137,10 +137,11 @@ class Trajectory:
     # Computed per turn from the processor; tracks the actual model.
     image_budget: int = 0  # extra tokens vLLM injects when it re-expands the multimodal placeholder ids
     action_ranges: list = field(default_factory=list)  # (start, end) in observation_tokens of each generated turn
-    # Tokens that older weights generated (slime's mask_offpolicy_in_partial_rollout). The HTTP
-    # transport cannot see a weight swap inside a request, so every entry is 0 and such tokens are
-    # corrected by --algo.advantage.is_correction_level instead.
+    # Tokens that older weights generated (slime's mask_offpolicy_in_partial_rollout). Not filled from
+    # weight_versions below: every entry is 0 and such tokens are corrected by
+    # --algo.advantage.is_correction_level instead.
     off_policy_action_lens: list = field(default_factory=list)  # per action: leading tokens kept out of the loss
+    weight_versions: list = field(default_factory=list)  # the weight version of each span of the segment's replies
     rollout_log_probs: list | None = None  # the sampler's log-prob per token; 0.0 outside the action ranges
     # One ``(ids [n, k], log_probs [n, k])`` pair per action range, parsed by the transport
     # (``generation.top_logprobs``). None unless requested (sampling_params.logprobs > 1).
@@ -436,6 +437,7 @@ class StepEnvRunner(Runner):
                     off_policy_len=off_policy_len,
                     action_top_logprobs=getattr(generation, "top_logprobs", None),
                 )
+                trajectory.weight_versions += getattr(generation, "weight_versions", ())
                 trajectory.absorb_routing(request_output)  # fills routing by absolute position (R3)
 
                 feedback_tokens = _tokenize_feedback(

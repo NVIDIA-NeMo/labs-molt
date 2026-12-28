@@ -319,6 +319,10 @@ class RouterGenerateClient:
         routed_experts = (
             await asyncio.to_thread(_decode_routed_experts, re_blob) if (re_blob is not None and ids) else None
         )
+        # One weight version per span of the output tokens (Experience.weight_versions). An engine that
+        # no weight sync has reached says "default".
+        spans = c.get("weight_versions") or []
+        weight_versions = [0 if span["version"] == "default" else int(span["version"]) for span in spans]
         gen = SimpleNamespace(
             token_ids=ids,
             text="",  # /inference/v1/generate is token-only; the runner decodes text from token_ids
@@ -326,9 +330,10 @@ class RouterGenerateClient:
             logprobs=logprobs,
             top_logprobs=top_logprobs,
             routed_experts=routed_experts,
+            weight_versions=weight_versions,
         )
-        # off_policy_len=0: the HTTP transport can't observe a mid-request weight-swap boundary and
-        # doesn't need to — each token keeps its generation-time logprob, so per-token IS
+        # off_policy_len=0: the boundary of a mid-request weight swap is in the spans above and is not
+        # needed — each token keeps its generation-time logprob, so per-token IS
         # (models/loss.py) corrects a mixed-weights request and the tis band drops the diverged tokens.
         return SimpleNamespace(outputs=[gen], prompt_routed_experts=None), 0
 

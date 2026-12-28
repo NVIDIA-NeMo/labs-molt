@@ -697,6 +697,9 @@ class GenerateSamplesActor:
                     rollout_metrics, prompts_consumed, generation_time = {}, 0, 0.0
                     is_exhausted = not os.path.exists(replay_path)
                     rollout_samples = None if is_exhausted else torch.load(replay_path, weights_only=False)
+                    # Their weight versions counted the syncs of the run that dumped them.
+                    for sample in rollout_samples or []:
+                        sample.weight_versions = None
                     logger.info(
                         f"[rollout_replay] exhausted at {replay_path}"
                         if is_exhausted
@@ -819,6 +822,7 @@ class TrainingActor(BaseRLTrainer):
         self._colocated = strategy.args.train.colocate_all_models
         self._fsdp_groups = [g for g in (actor_model_group, reference_model_group, critic_model_group) if g]
         self._rollout_pause_held = False
+        self._weight_version = 0  # weight syncs so far
         self.rollout_queue = rollout_queue
         self.rollout_slots = rollout_slots
 
@@ -851,6 +855,15 @@ class TrainingActor(BaseRLTrainer):
 
             rollout_samples, client_states, rollout_metrics, generation_time, vllm_idle_wait = payload
 
+            # Weight lag: how many weight syncs ago the oldest tokens of a sample were generated
+            # (Experience.weight_versions).
+            versions = [s.weight_versions[0] if s.weight_versions else (0, 0) for s in rollout_samples]
+            lags = [self._weight_version - oldest for oldest, _ in versions]
+            mixed = [newest > oldest for oldest, newest in versions]
+            rollout_metrics["rollout/weight_lag_mean"] = sum(lags) / len(lags)
+            rollout_metrics["rollout/weight_lag_max"] = float(max(lags))
+            rollout_metrics["rollout/mixed_weights_frac"] = sum(mixed) / len(mixed)
+
             # The batch is consumed: free a slot, so that the sampler produces the next one. Under
             # --train.force_sync_mode only after the step and its weight sync: the next batch is then
             # generated with the weights it is trained under.
@@ -870,7 +883,7 @@ class TrainingActor(BaseRLTrainer):
             status["timing/step_total"] = time.time() - step_start_time
             step_start_time = time.time()
 
-            # rollout/dropped/<reason> counts + dynamic_filtering_pass_rate (when enabled).
+            # rollout/dropped/<reason> counts, the weight lag + dynamic_filtering_pass_rate (when enabled).
             status.update(rollout_metrics)
 
             log_status = {k: v for k, v in status.items() if k not in ["generated_samples"]}
@@ -958,6 +971,10 @@ class TrainingActor(BaseRLTrainer):
                 # not compete with the KV cache for GPU memory.
                 batch_vllm_engine_call(self.vllm_engines, "wake_up", ["weights"])
             super().broadcast_to_vllm()
+            # From here on the engines label the tokens they sample with the number of this sync
+            # (Experience.weight_versions).
+            self._weight_version += 1
+            batch_vllm_engine_call(self.vllm_engines, "update_weight_version", str(self._weight_version))
             # A request that straddled the update must not reuse KV from the old weights. A sleep
             # has dropped the caches already.
             if self._prefix_caching_enabled and not self._colocated:

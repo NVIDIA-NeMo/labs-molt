@@ -50,6 +50,7 @@ use whichever directly; the server speaks both wires against the same engine.
 | `image_budget` | `int` | `0` | extra tokens vLLM injects when it re-expands the multimodal placeholder ids |
 | `action_ranges` | `list` | `field(default_factory=list)` | (start, end) in observation_tokens of each generated turn |
 | `off_policy_action_lens` | `list` | `field(default_factory=list)` | per action: leading tokens kept out of the loss |
+| `weight_versions` | `list` | `field(default_factory=list)` | the weight version of each span of the segment's replies |
 | `rollout_log_probs` | `list \| None` | `None` | the sampler's log-prob per token; 0.0 outside the action ranges |
 | `rollout_top_logprobs` | `list \| None` | `None` | score centering: the sampler's top-k per generated token |
 | `routed_experts` | `list \| None` | `None` | the rollout's MoE expert ids per token; None when capture is off |

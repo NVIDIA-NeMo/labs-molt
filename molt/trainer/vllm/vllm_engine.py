@@ -282,6 +282,10 @@ class RolloutRayActor:
     async def finish_weight_update(self):
         await self.llm.finish_weight_update()
 
+    async def update_weight_version(self, version: str):
+        # vLLM returns it with every token sampled from here on (the reply's weight_versions).
+        await self.llm.update_weight_version(version)
+
     # vLLM's weight checker, for --train.check_weight_update_equal.
     async def weight_checksums(self) -> dict:
         """SHA-256 of every parameter on every worker of this engine, keyed by worker and name."""
