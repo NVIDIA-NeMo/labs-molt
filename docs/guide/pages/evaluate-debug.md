@@ -30,9 +30,8 @@ On resume, an explicit key takes precedence. If a saved automatic key was `eval_
 and the first scored evaluation no longer reports it, the selector picks a reported pass@1 key
 and starts a new best-score comparison.
 
-If a checkpoint's best score came from the old prompt-based datasource lookup, pass
-`--ckpt.reset_best_metric` on resume to start a new comparison with the selected metric key.
-By default, resume keeps the saved score for the same key.
+On resume, the saved best score is kept for the same metric key. Use
+`--ckpt.reset_best_metric` to start a new comparison.
 
 The best checkpoint holds the trainer's weights at the time the eval result arrives. Training goes
 on while an eval runs, so they are usually ahead of the evaluated weights: by one update by
