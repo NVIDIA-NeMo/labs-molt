@@ -1005,14 +1005,6 @@ if __name__ == "__main__":
         "cost of the generate/train overlap.",
     )
     parser.add_argument(
-        "--train.max_weight_lag",
-        type=int,
-        default=None,
-        help="Do not train on a prompt group generated more than this many weight syncs ago: the step trains "
-        "on the rest of its batch (rollout/weight_lag_max, rollout/dropped/weight_lag). Bounds the lag that "
-        "--train.partial_rollout_enable leaves open. Default: no bound.",
-    )
-    parser.add_argument(
         "--train.routing_replay",
         action="store_true",
         default=False,
@@ -1204,15 +1196,6 @@ if __name__ == "__main__":
             "--train.partial_rollout_enable so the in-flight surplus survives the weight refit."
         )
         args.train.partial_rollout_enable = True
-
-    # A batch generated while the queue was full trails the trainer by the queue size (one less when
-    # its slot is freed after the weight sync): a lower bound would drop every such batch.
-    queue_lag = args.train.async_queue_size - int(args.train.force_sync_mode)
-    if args.train.max_weight_lag is not None and args.train.max_weight_lag < queue_lag:
-        raise ValueError(
-            f"--train.max_weight_lag {args.train.max_weight_lag} is below {queue_lag}, the weight syncs a batch "
-            "trails by from --train.async_queue_size and --train.force_sync_mode alone."
-        )
 
     # --- Algorithm checks ---
     # Group-relative estimators need >1 sample per prompt to form a baseline during training;

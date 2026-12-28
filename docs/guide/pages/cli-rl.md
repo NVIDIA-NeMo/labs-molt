@@ -184,7 +184,6 @@
 | `--train.async_queue_size` | `1` | Queue size for async sampler\<-\>trainer |
 | `--train.partial_rollout_enable` | `False` | Use vLLM pause/resume during weight sync so generation can overlap with training. |
 | `--train.force_sync_mode` | `False` | Strictly on-policy: free the rollout slot only AFTER train_step refits vLLM, so the next batch is generated with the same weights the trainer recomputes it under. Removes the 1-step-stale rollout that inflates vllm_kl on routing-sensitive MoE checkpoints, at the cost of the generate/train overlap. |
-| `--train.max_weight_lag` |  | Do not train on a prompt group generated more than this many weight syncs ago: the step trains on the rest of its batch (rollout/weight_lag_max, rollout/dropped/weight_lag). Bounds the lag that --train.partial_rollout_enable leaves open. Default: no bound. |
 | `--train.routing_replay` | `False` | R3: capture the rollout router's per-token expert selection (vLLM) and replay it in the training forward (AutoModel RouterReplay) so MoE training/rollout routing match. MoE models only; turns on --vllm.enable_prefix_caching (the capture requires it); incompatible with --train.partial_rollout_enable (preemption drops routing). |
 | `--train.rollout_dump_dir` |  | Save each rollout batch to \<dir\>/rollout_step{N}.pt for later train-only replay. |
 | `--train.rollout_replay_dir` |  | Load \<dir\>/rollout_step{N}.pt instead of generating (train-only replay). |

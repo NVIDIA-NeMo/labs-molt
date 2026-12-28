@@ -319,9 +319,8 @@ class RouterGenerateClient:
         routed_experts = (
             await asyncio.to_thread(_decode_routed_experts, re_blob) if (re_blob is not None and ids) else None
         )
-        # vLLM labels each output token with the weight version that sampled it and returns the labels
-        # as spans, oldest first. The trainer numbers its weight syncs (TrainingActor.broadcast_to_vllm);
-        # an engine that none has reached says "default".
+        # One weight version per span of the output tokens (Experience.weight_versions). An engine that
+        # no weight sync has reached says "default".
         spans = c.get("weight_versions") or []
         weight_versions = [0 if span["version"] == "default" else int(span["version"]) for span in spans]
         gen = SimpleNamespace(
@@ -333,8 +332,8 @@ class RouterGenerateClient:
             routed_experts=routed_experts,
             weight_versions=weight_versions,
         )
-        # off_policy_len=0: the boundary of a mid-request weight swap (the spans above) is not applied,
-        # and doesn't need to be — each token keeps its generation-time logprob, so per-token IS
+        # off_policy_len=0: the boundary of a mid-request weight swap is in the spans above and is not
+        # needed — each token keeps its generation-time logprob, so per-token IS
         # (models/loss.py) corrects a mixed-weights request and the tis band drops the diverged tokens.
         return SimpleNamespace(outputs=[gen], prompt_routed_experts=None), 0
 

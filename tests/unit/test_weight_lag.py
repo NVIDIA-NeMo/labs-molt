@@ -13,15 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Weight lag: how many weight syncs a sample trails the step that trains on it by, the metrics that
-report it, and --train.max_weight_lag, which keeps the prompt groups past a bound out of training.
-The versions are the engines' labels of the tokens they sample: test_colocate_all_models hands them
-the number of a sync, test_router reads them from a reply, and test_agents_base and test_chat_server
-keep them per segment."""
+"""Weight lag: how many weight syncs a sample trails the step that trains on it by, and the metrics
+that report it. The versions are the engines' labels of the tokens they sample:
+test_colocate_all_models hands them the number of a sync, test_router reads them from a reply, and
+test_agents_base and test_chat_server keep them per segment."""
 
 import itertools
-import subprocess
-import sys
 from collections import deque
 from types import SimpleNamespace
 
@@ -33,7 +30,7 @@ from molt.trainer.algorithm.experience import Experience
 TrainingActor = getattr(rl_trainer.TrainingActor, "__ray_actor_class__", rl_trainer.TrainingActor)
 
 
-def _trainer(monkeypatch, *, colocated=False, force_sync=False, max_weight_lag=None, syncs=True, dp_ranks=1):
+def _trainer(monkeypatch, *, colocated=False, force_sync=False, syncs=True):
     """A TrainingActor over fakes, and the batches its steps trained on. A step trains, then syncs
     the weights (``syncs=False``: its actor is frozen); the engines keep the number of their last sync."""
     monkeypatch.setattr("ray.get", lambda refs: refs)
@@ -59,9 +56,8 @@ def _trainer(monkeypatch, *, colocated=False, force_sync=False, max_weight_lag=N
 
     trainer = TrainingActor.__new__(TrainingActor)
     trainer.args = SimpleNamespace(
-        train=SimpleNamespace(force_sync_mode=force_sync, max_weight_lag=max_weight_lag),
-        actor=SimpleNamespace(freeze_ngram_embedding=False, num_nodes=1, num_gpus_per_node=dp_ranks),
-        fsdp=SimpleNamespace(cp_size=1, tp_size=1),
+        train=SimpleNamespace(force_sync_mode=force_sync),
+        actor=SimpleNamespace(freeze_ngram_embedding=False),
     )
     lock = SimpleNamespace(remote=lambda: None)
     trainer.vllm_lock = SimpleNamespace(acquire=lock, release=lock)
@@ -73,14 +69,14 @@ def _trainer(monkeypatch, *, colocated=False, force_sync=False, max_weight_lag=N
     return trainer, trained
 
 
-def _fit(trainer, batches, rollout_metrics=()):
+def _fit(trainer, batches):
     """Run the trainer's queue loop against a sampler that makes its next batch the moment it gets a
     slot. Returns the status logged for each step."""
     batches, queue, logged = iter(batches), deque(), []
 
     def on_slot(global_step=0, block=True):
         batch = next(batches, None)
-        queue.append("done" if batch is None else (batch, {}, dict(rollout_metrics), 0.0, 0.0))
+        queue.append("done" if batch is None else (batch, {}, {}, 0.0, 0.0))
 
     trainer.rollout_slots = SimpleNamespace(put=on_slot)
     trainer.rollout_queue = SimpleNamespace(get=lambda block: queue.popleft())
@@ -113,71 +109,21 @@ def test_a_batch_trails_by_what_its_mode_implies(monkeypatch, force_sync, coloca
 
     logged = _fit(trainer, itertools.islice(sampler(), 3))
     assert [status["rollout/weight_lag_max"] for status in logged] == lags
-    assert [status["rollout/spans_sync_rate"] for status in logged] == [0, 0, 0]
+    assert [status["rollout/mixed_weights_frac"] for status in logged] == [0, 0, 0]
 
 
 def test_a_sample_trails_by_the_syncs_since_its_oldest_token(monkeypatch):
-    """And it spans a sync when its newest token has a later version. Without a bound all are trained on."""
+    """And it has mixed weights when its newest token has a later version."""
     trainer, trained = _trainer(monkeypatch, syncs=False)
     trainer._weight_version = 3
     batch = [
         _sample("a", 0, 0),  # before every sync
         _sample("b", 1, 2),  # in flight during the second sync
         _sample("c", 3, 3),  # by the current weights
-        Experience(group_ids=["d"]),  # saved before the versions were recorded: before every sync
+        Experience(group_ids=["d"]),  # versions not known (a warm resume, an old dump): before every sync
     ]
     (status,) = _fit(trainer, [batch])
     assert status["rollout/weight_lag_mean"] == (3 + 2 + 0 + 3) / 4
     assert status["rollout/weight_lag_max"] == 3
-    assert status["rollout/spans_sync_rate"] == 1 / 4
-    assert trained[0] is batch
-    assert not any(name.startswith("rollout/dropped") for name in status)
-
-
-def test_a_group_past_the_bound_is_not_trained_on(monkeypatch):
-    """The segments of a rollout have each their own lag. One past the bound takes its whole prompt
-    group with it, and the step trains on the groups that are left."""
-    trainer, trained = _trainer(monkeypatch, max_weight_lag=1, syncs=False)
-    trainer._weight_version = 3
-    old_segment, new_segment = _sample("stale", 1, 1), _sample("stale", 3, 3)  # lags 2 and 0
-    kept = [_sample("fresh", 2, 2), _sample("fresh", 3, 3)]  # lags 1 and 0
-    batch = [old_segment, kept[0], new_segment, kept[1]]
-    (status,) = _fit(trainer, [batch], rollout_metrics={"rollout/dropped/total": 3.0})
-    assert trained == [kept]
-    assert status["rollout/weight_lag_max"] == 1
-    assert status["rollout/weight_lag_mean"] == 0.5
-    assert status["rollout/dropped/weight_lag"] == 2
-    assert status["rollout/dropped/total"] == 3 + 2  # with what the sampler dropped
-
-
-def test_a_batch_left_with_fewer_samples_than_dp_ranks_is_skipped(monkeypatch):
-    """Its slot goes back, so the sampler makes the next batch and the run goes on."""
-    trainer, trained = _trainer(monkeypatch, max_weight_lag=1, syncs=False, dp_ranks=2)
-    trainer._weight_version = 3
-    mostly_stale = [_sample("a", 0, 0), _sample("b", 3, 3)]
-    current = [_sample("c", 3, 3), _sample("d", 3, 3)]
-    logged = _fit(trainer, [mostly_stale, current])
-    assert trained == [current]
-    assert len(logged) == 1 and "rollout/dropped/weight_lag" not in logged[0]
-
-
-@pytest.mark.parametrize(
-    "flags, message",
-    [
-        (["--train.max_weight_lag", "0"], "--train.max_weight_lag 0 is below 1"),
-        (["--train.max_weight_lag", "1", "--train.async_queue_size", "3", "--train.force_sync_mode"], "is below 2"),
-        # A bound the mode can meet passes, and the check after it speaks.
-        (["--train.max_weight_lag", "0", "--train.force_sync_mode"], "requires n_samples_per_prompt > 1"),
-    ],
-)
-def test_cli_rejects_a_bound_below_the_lag_of_every_batch(flags, message):
-    result = subprocess.run(
-        [sys.executable, "-m", "molt.cli.train_rl_ray", "--actor.model_name_or_path", "unused"]
-        + ["--vllm.num_engines", "1", "--data.max_len", "2048", "--train.agent_path", "unused"]
-        + ["--algo.advantage.estimator", "rloo", "--rollout.n_samples_per_prompt", "1", *flags],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert result.returncode != 0
-    assert message in result.stderr
+    assert status["rollout/mixed_weights_frac"] == 1 / 4
+    assert trained == [batch]

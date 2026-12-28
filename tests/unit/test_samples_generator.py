@@ -636,6 +636,7 @@ def test_warm_resume_state_dict_materializes_lazy_samples(tmp_path, monkeypatch)
         rewards=torch.tensor([1.0]),
         group_ids=["g0"],
         rollout_ids=["r0"],
+        weight_versions=[(5, 7)],
     )
     e.offload()
     assert e.heavy_ref is not None and e.sequences is None  # lazy: heavy tensors in the store
@@ -657,6 +658,7 @@ def test_warm_resume_state_dict_materializes_lazy_samples(tmp_path, monkeypatch)
     assert restored[0].heavy_ref is None  # local, not a dead handle
     assert torch.equal(restored[0].sequences, torch.tensor([[1, 2, 3]]))
     assert restored[0].group_ids == ["g0"]
+    assert restored[0].weight_versions is None  # they counted the syncs of the run that saved them
 
 
 def test_warm_resume_state_dict_noop_when_disabled(tmp_path):

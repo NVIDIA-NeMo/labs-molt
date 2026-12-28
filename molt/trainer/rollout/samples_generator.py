@@ -171,6 +171,8 @@ class SamplesGenerator:
             return  # no file / failed save -> normal resume
         try:
             self._resumed_samples = torch.load(path, map_location="cpu", weights_only=False)
+            for sample in self._resumed_samples:  # their weight versions counted the syncs of the run that saved them
+                sample.weight_versions = None
             logger.info(f"warm-resume: restored {len(self._resumed_samples)} rollout groups")
         except Exception as e:
             logger.warning(f"warm-resume: load skipped ({e})")
