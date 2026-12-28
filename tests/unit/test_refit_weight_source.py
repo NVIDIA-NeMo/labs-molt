@@ -24,11 +24,14 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from nemo_automodel.components._peft.lora import LinearLoRA
 from nemo_automodel.components.models.qwen3_8_flash_next.engram import Qwen3_8_FlashNextEngramTableConfig
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
-from molt.trainer.fsdp.refit import ActorWeights
+from molt.trainer.fsdp.refit import ActorWeights, gather_full_param
 
 
 def _model(tied: bool) -> nn.Module:
@@ -76,21 +79,30 @@ def test_shift_moves_every_weight_sent():
     torch.testing.assert_close(sent["lm_head.weight"], model.lm_head.weight + 1)
 
 
-@pytest.mark.parametrize("fp32_list", ["_keep_in_fp32_modules", "_keep_in_fp32_modules_strict"])
-def test_an_fp32_master_travels_in_the_engines_dtype_unless_the_model_keeps_it_in_fp32(fp32_list):
-    """The engines round an fp32 master to their dtype on load, so the trainer rounds it first: the
-    same bytes arrive and half as many travel. A weight the model keeps in fp32 is one an engine may
-    read in fp32, so it stays fp32; so does whatever is not an fp32 master."""
+@pytest.fixture
+def one_rank_mesh():
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    yield init_device_mesh("cpu", (1,))
+    dist.destroy_process_group()
+
+
+def test_a_weight_travels_in_the_dtype_the_forward_reads_it_in(one_rank_mesh):
+    """In the param_dtype of the innermost FSDP unit around it. FSDP casts its own weights to it (the
+    embedding), a unit inside with a policy of its own keeps its own (the router), and a weight FSDP
+    leaves alone meets the unit's activations (the head here, expert-parallel experts in a model)."""
     model = _model(tied=False)
-    setattr(model, fp32_list, ["lm_head"])
-    source = ActorWeights(model, ep_size=1, engine_dtype=torch.bfloat16)
-    source.shift = 1.001
+    fully_shard(model.router, mesh=one_rank_mesh)
+    bf16 = MixedPrecisionPolicy(param_dtype=torch.bfloat16)
+    fully_shard(model, mesh=one_rank_mesh, mp_policy=bf16, ignored_params={model.lm_head.weight})
+    source = ActorWeights(model, ep_size=1)
     sent = dict(source.iter_full())
-    assert [weight.dtype for weight in sent.values()] == [torch.bfloat16, torch.float64, torch.float32]
-    assert [m.dtype for m in source.metadata] == [torch.bfloat16, torch.float64, torch.float32]
-    # Shifted, then rounded: what an engine makes of the shifted master.
-    assert torch.equal(sent["embed_tokens.weight"], (model.embed_tokens.weight + 1.001).to(torch.bfloat16))
-    assert torch.equal(sent["lm_head.weight"], model.lm_head.weight + 1.001)
+    assert [weight.dtype for weight in sent.values()] == [torch.bfloat16, torch.float64, torch.bfloat16]
+    assert [m.dtype for m in source.metadata] == [torch.bfloat16, torch.float64, torch.bfloat16]
+    for name in ("embed_tokens", "router", "lm_head"):
+        master = gather_full_param(getattr(model, name).weight)
+        assert torch.equal(sent[f"{name}.weight"], master.to(sent[f"{name}.weight"].dtype))
+    # The masters are not on the bf16 grid: the cast is not a no-op here.
+    assert not torch.equal(sent["embed_tokens.weight"].float(), gather_full_param(model.embed_tokens.weight))
 
 
 def test_tied_lm_head_travels_as_embed_tokens():
@@ -107,9 +119,6 @@ def test_lora_adapter_travels_merged_into_its_base_weight():
     assert list(sent) == ["q_proj.weight"]
     delta = 2.0 * sd["q_proj.lora_B.weight"] @ sd["q_proj.lora_A.weight"]
     torch.testing.assert_close(sent["q_proj.weight"], sd["q_proj.weight"] + delta)
-    # The merge comes before any rounding: a base weight held in fp32 travels merged, in fp32.
-    rounded = dict(ActorWeights(model, ep_size=1, engine_dtype=torch.bfloat16).iter_full())
-    assert torch.equal(rounded["q_proj.weight"], sent["q_proj.weight"])
 
 
 def test_state_dict_adapter_names_the_tensors_and_takes_no_options():

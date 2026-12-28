@@ -28,6 +28,7 @@ import torch
 from nemo_automodel.components.models.qwen3_8_flash_next.engram import (
     Qwen3_8_FlashNextOwnerShardedEmbedding as NGramTable,  # the n-gram table of every AutoModel model that has one
 )
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 from vllm.distributed.weight_transfer import ParamMeta, WeightSource
 
@@ -96,16 +97,15 @@ class ActorWeights(WeightSource):
     ``--actor.freeze_ngram_embedding``, a tensor of its own that does not fit on one rank: the engines
     keep the checkpoint's.
 
-    Without ``engine_dtype`` every tensor travels in the dtype the trainer holds it in. With it, the
-    dtype the engines run in (--vllm.dtype), an fp32 master travels rounded to it: an engine rounds
-    the master on load anyway, and half the bytes cross the gather and the transfer. The weights the
-    model keeps in fp32 (``_keep_in_fp32_modules`` and ``_keep_in_fp32_modules_strict``: a gated-delta
-    or Mamba ``A_log``, a router's correction bias) stay fp32, as an engine may read them in fp32 too.
-    Whether the engines end up with the same bytes is measured once per run
-    (PolicyTrainer.verify_weight_sync).
+    A weight travels as the training forward reads it: in the ``param_dtype`` of the innermost FSDP
+    unit around it. FSDP casts a unit's own weights to that dtype on each rank's shard and then gathers
+    them, and so does the sync. Expert-parallel experts are the EP mesh's, not FSDP's, and their own
+    forward casts them to the activations of the unit they sit in. So the engines hold the values the
+    trainer computed with, and a bf16 weight is half the bytes of its fp32 master to gather and to
+    send. A weight in a unit that computes in fp32 (a gated-delta ``A_log``) travels in fp32.
 
-    ``shift`` is added to every weight sent, before any rounding. That measurement and the weight
-    check sync with it set, to see what the rounding changes and which engine tensors a sync writes.
+    ``shift`` is added to every weight sent. The weight check syncs with it set, to see which engine
+    tensors a sync writes.
 
     ``mtp`` sends the model's MTP head instead of the policy. vLLM holds a trained head
     (--actor.mtp_loss_coef) as a draft model of its own and updates it in a session of its own; the
@@ -118,12 +118,10 @@ class ActorWeights(WeightSource):
         ep_size: int = 1,
         freeze_ngram_embedding: bool = False,
         mtp: bool = False,
-        engine_dtype: torch.dtype | None = None,
     ):
         self.model = model
         self.ep_size = ep_size
         self.mtp = mtp
-        self.engine_dtype = engine_dtype
         self.shift = 0.0
         # The only weights not sent. The weight check expects exactly these to stay unwritten.
         self.unsent_tables = (
@@ -150,13 +148,16 @@ class ActorWeights(WeightSource):
         lora = _lora_merge_map(self.model, state)
         adapter = getattr(self.model, "state_dict_adapter", None)
         config = getattr(self.model, "config", None)
-        # Name fragments of the weights the model keeps in fp32, matched as AutoModel matches them.
-        fp32 = [
-            *(getattr(self.model, "_keep_in_fp32_modules", None) or ()),
-            *(getattr(self.model, "_keep_in_fp32_modules_strict", None) or ()),
-        ]
+        # The param_dtype of the innermost FSDP unit around each weight: modules() lists an outer unit
+        # before the units inside it, which then overwrite its entries for their own weights.
+        forward_dtype = {
+            id(param): module._get_fsdp_state()._mp_policy.param_dtype
+            for module in self.model.modules()
+            if isinstance(module, FSDPModule)
+            for param in module.parameters()
+        }
         for name, tensor in state.items():
-            if not torch.is_tensor(tensor) or not tensor.dtype.is_floating_point or name.endswith(_NOT_WEIGHTS):
+            if not torch.is_tensor(tensor) or name.endswith(_NOT_WEIGHTS):
                 continue
             if id(params[name]) in unsent or (id(params[name]) in head) != self.mtp:
                 continue
@@ -168,17 +169,10 @@ class ActorWeights(WeightSource):
                     "rank 0's experts would reach vLLM. Build the MoE with BackendConfig "
                     "experts='torch_mm' (the default)."
                 )
-            if self.shift:
-                tensor = tensor + self.shift
-            # Rounded on each rank's shard, so that the gather moves the narrow bytes as well. A LoRA
-            # base weight is left as held: it takes its adapter first.
-            if (
-                self.engine_dtype is not None
-                and tensor.dtype == torch.float32
-                and name not in lora
-                and not any(fragment in name for fragment in fp32)
-            ):
-                tensor = tensor.to(self.engine_dtype)
+            # A LoRA base weight stays as held: it takes its adapter first.
+            dtype = forward_dtype.get(id(params[name]))
+            if dtype is not None and tensor.is_floating_point() and name not in lora:
+                tensor = tensor.to(dtype)
             weight = gather_full_param(tensor)
             if name in lora:
                 a_name, b_name, scale = lora[name]
@@ -195,5 +189,5 @@ class ActorWeights(WeightSource):
                 named = adapter.to_hf({name: weight}).items()
             for hf_name, hf_weight in named:
                 # A tied lm_head reaches vLLM through embed_tokens.
-                if not _skip_tied_lm_head(config, hf_name):
-                    yield hf_name, hf_weight
+                if hf_weight.is_floating_point() and not _skip_tied_lm_head(config, hf_name):
+                    yield hf_name, (hf_weight + self.shift if self.shift else hf_weight)
