@@ -418,6 +418,7 @@ def _normalize(expr: Optional[str]) -> Optional[str]:
     expr = expr.replace("{", "")
     expr = expr.replace("}", "")
     expr = expr.lower()
+    expr = re.sub(r"(?<=[\d)])(?:ft|in)$", "", expr)
     if _str_is_int(expr):
         expr = str(_str_to_int(expr))
     return expr
