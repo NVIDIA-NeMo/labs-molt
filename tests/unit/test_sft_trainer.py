@@ -422,6 +422,35 @@ def test_fit_logs_the_window_token_mean_not_a_microbatch_fraction():
     assert per_microbatch == [(-lp).mean().item() for lp in log_probs]
 
 
+def test_fit_logs_mean_aux_loss_for_each_accumulation_window():
+    strategy = _TrainStrategy()
+    strategy.args.model.aux_loss_coef = 0.001
+    strategy.accumulated_gradient = 2
+    trainer = _make_trainer(strategy=strategy)
+    trainer.epochs = 1
+    short = _single_batch()
+    short[2][0, 1] = 0  # One supervised token instead of two, but the same weight for the MoE term.
+    trainer.train_dataloader = torch.utils.data.DataLoader([short, _single_batch()] * 2, batch_size=None)
+    aux_losses = iter([1.0, 3.0, 8.0, 2.0])
+    trainer.model.register_forward_hook(
+        lambda model, inputs, output: output.update(aux_loss=next(aux_losses), _molt_aux_loss_in_backward=True)
+    )
+    logged = []
+    trainer._wandb = SimpleNamespace(log=logged.append, finish=lambda: None)
+
+    trainer.fit(
+        SimpleNamespace(
+            train=SimpleNamespace(batch_size=2),
+            eval=SimpleNamespace(steps=-1),
+            ckpt=SimpleNamespace(save_steps=-1),
+            logger=SimpleNamespace(logging_steps=1),
+        ),
+        num_update_steps_per_epoch=2,
+    )
+
+    assert [step["train/aux_loss"] for step in logged] == [2.0, 5.0]
+
+
 def test_wandb_run_config_is_nested_dicts_without_the_key(monkeypatch):
     # wandb shows a nested dict key by key, and a namespace as one opaque string.
     run = {}

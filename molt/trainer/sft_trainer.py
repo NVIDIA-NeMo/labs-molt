@@ -241,7 +241,6 @@ class SFTTrainer:
             desc="Train epoch",
             disable=not self.strategy.is_rank_0(),
         )
-        loss_sum = 0
         for epoch in range(start_epoch, self.epochs):
             if isinstance(self.train_dataloader.sampler, DistributedSampler):
                 self.train_dataloader.sampler.set_epoch(
@@ -267,6 +266,7 @@ class SFTTrainer:
                 prepared, batch_num_tokens = self._prepare_accum_window(accum_window, device)
                 accum_window = []
 
+                loss_sum = aux_loss_sum = 0.0
                 for mb_idx, prepared_batch in enumerate(prepared):
                     # Last microbatch of the window = the optimizer-step boundary, so it
                     # carries the deferred grad reduce-scatter (when MOLT_DEFER_GRAD_SYNC=1).
@@ -280,13 +280,17 @@ class SFTTrainer:
                     # same quantity AutoModel's train_ft reports as "loss". Reduce it once here.
                     loss_sum += window_frac
                     logs_dict = self.strategy.all_reduce(logs_dict)
+                    if self.use_aux_loss:
+                        aux_loss_sum += logs_dict["aux_loss"]
                     step_bar.set_postfix(logs_dict)
                     step_bar.update()
 
                     # logs/checkpoints/evaluation
                     if step % self.strategy.accumulated_gradient == 0:
                         logs_dict["sft_loss"] = self.strategy.all_reduce(loss_sum)
-                        loss_sum = 0
+                        if self.use_aux_loss:
+                            # The MoE term weights microbatches equally, regardless of reply length.
+                            logs_dict["aux_loss"] = aux_loss_sum / accum_steps
                         global_step = step // self.strategy.accumulated_gradient
                         client_states = {"consumed_samples": global_step * args.train.batch_size}
                         self.save_logs_and_checkpoints(args, global_step, step_bar, logs_dict, client_states)
