@@ -65,13 +65,14 @@ def _collect_prompt_batch(dataloader_iter, num_prompts: int):
     collecting the returned prompts. Callers should still process any partial
     batch that was collected before exhaustion.
     """
-    prompts, labels, images, tools = [], [], [], []
+    datasources, prompts, labels, images, tools = [], [], [], [], []
     exhausted = False
 
     while len(prompts) < num_prompts:
         try:
-            _, batch_prompts, batch_labels, batch_images, batch_tools = next(dataloader_iter)
+            batch_datasources, batch_prompts, batch_labels, batch_images, batch_tools = next(dataloader_iter)
             remaining = num_prompts - len(prompts)
+            datasources.extend(batch_datasources[:remaining])
             prompts.extend(batch_prompts[:remaining])
             labels.extend(batch_labels[:remaining])
             images.extend(batch_images[:remaining])
@@ -80,7 +81,7 @@ def _collect_prompt_batch(dataloader_iter, num_prompts: int):
             exhausted = True
             break
 
-    return prompts, labels, images, tools, exhausted
+    return datasources, prompts, labels, images, tools, exhausted
 
 
 # max_retries=0: a retriable task keeps its arguments for lineage reconstruction, and these arguments hold the
@@ -252,13 +253,15 @@ class SamplesGenerator:
             if not partial_rollout:  # never more outstanding than this batch still needs: the pool ends empty
                 free_slots = min(free_slots, groups_per_batch - finished_group_count() - len(self._inflight_groups))
             if free_slots > 0 and self._dataloader_iter is not None:
-                prompts, labels, images, tools, dataloader_exhausted = _collect_prompt_batch(
+                datasources, prompts, labels, images, tools, dataloader_exhausted = _collect_prompt_batch(
                     self._dataloader_iter, free_slots
                 )
                 prompts_dispatched += len(prompts)
                 if prompts:
                     self._inflight_groups.extend(
-                        self._dispatch_to_agent_runners(prompts, labels, images=images, tools=tools, **generate_kwargs)
+                        self._dispatch_to_agent_runners(
+                            prompts, labels, datasources=datasources, images=images, tools=tools, **generate_kwargs
+                        )
                     )
                 if dataloader_exhausted:
                     self._dataloader_iter = None
@@ -446,12 +449,14 @@ class SamplesGenerator:
         accepted_experiences: List[Experience] = []
         drop_counts: Dict[str, int] = defaultdict(int)
 
-        prompts, labels, images, tools, exhausted = _collect_prompt_batch(dataloader_iter, num_prompts)
+        datasources, prompts, labels, images, tools, exhausted = _collect_prompt_batch(dataloader_iter, num_prompts)
         if not prompts:
             return [], prompts_consumed, True
 
         target_num_prompts = len(prompts)
-        pending_refs = self._dispatch_to_agent_runners(prompts, labels, images=images, tools=tools, **generate_kwargs)
+        pending_refs = self._dispatch_to_agent_runners(
+            prompts, labels, datasources=datasources, images=images, tools=tools, **generate_kwargs
+        )
         prompts_consumed += target_num_prompts
 
         pbar = tqdm(range(target_num_prompts), desc="Generate samples")
@@ -475,13 +480,18 @@ class SamplesGenerator:
                     # already-generated valid experiences (and an accurate
                     # prompts_consumed count) instead of discarding work at the
                     # dataloader boundary.
-                    new_prompts, new_labels, new_images, new_tools, exhausted = _collect_prompt_batch(
+                    new_datasources, new_prompts, new_labels, new_images, new_tools, exhausted = _collect_prompt_batch(
                         dataloader_iter, 1
                     )
                     prompts_consumed += len(new_prompts)
                     if new_prompts:
                         new_refs = self._dispatch_to_agent_runners(
-                            new_prompts, new_labels, images=new_images, tools=new_tools, **generate_kwargs
+                            new_prompts,
+                            new_labels,
+                            datasources=new_datasources,
+                            images=new_images,
+                            tools=new_tools,
+                            **generate_kwargs,
                         )
                         pending_refs.extend(new_refs)
 
@@ -490,7 +500,14 @@ class SamplesGenerator:
         return accepted_experiences, prompts_consumed, exhausted
 
     def _dispatch_to_agent_runners(
-        self, prompts: List[str], labels: List[str], *, images: List = None, tools: List = None, **generate_kwargs
+        self,
+        prompts: List[str],
+        labels: List[str],
+        *,
+        datasources: List[str],
+        images: List = None,
+        tools: List = None,
+        **generate_kwargs,
     ) -> List:
         """Round-robin each ROLLOUT onto the runner actors and re-join a prompt's rollouts into
         one ref per group, which the training loop and the eval path consume. Per-rollout (not
@@ -516,7 +533,7 @@ class SamplesGenerator:
             tools = [None] * len(prompts)
 
         refs = []
-        for prompt, label, img, tool in zip(prompts, labels, images, tools):
+        for datasource, prompt, label, img, tool in zip(datasources, prompts, labels, images, tools):
             group_id = uuid4().hex
             parts = []
             for _ in range(n_samples):
@@ -532,6 +549,7 @@ class SamplesGenerator:
                         1,
                         tools=tool,
                         group_id=group_id,
+                        datasource=datasource,
                     )
                 )
             refs.append(_gather_group.remote(*parts))

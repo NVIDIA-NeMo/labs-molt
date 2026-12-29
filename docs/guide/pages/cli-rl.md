@@ -69,6 +69,7 @@
 | `--ckpt.max_mem` | `inf` | Disk budget in GB for retained checkpoints; inf = no limit. |
 | `--ckpt.load_enable` | `False` | Resume from the latest checkpoint in --ckpt.path if present. |
 | `--ckpt.best_metric_key` | `""` | Eval metric key for best checkpoint saving (e.g., eval_default_pass1). Empty string auto-detects first pass1 metric. Set to 'none' to disable best checkpoint saving. |
+| `--ckpt.reset_best_metric` | `False` | Start a new best-score comparison on resume. Keep the selected eval metric key. |
 | `--ckpt.warm_resume_rollouts` | `False` | At each train step, save the rollout groups that finished but were not trained yet, so a resumed async run trains them immediately instead of idling \~one generation while the pipeline refills. Opt-in/experimental; best-effort — a failed save or missing file falls back to a normal resume. |
 
 ## `--logger.*`

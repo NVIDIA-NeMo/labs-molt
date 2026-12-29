@@ -308,6 +308,11 @@ if __name__ == "__main__":
         "Empty string auto-detects first pass1 metric. Set to 'none' to disable best checkpoint saving.",
     )
     parser.add_argument(
+        "--ckpt.reset_best_metric",
+        action="store_true",
+        help="Start a new best-score comparison on resume. Keep the selected eval metric key.",
+    )
+    parser.add_argument(
         "--ckpt.warm_resume_rollouts",
         action="store_true",
         help="At each train step, save the rollout groups that finished but were not trained yet, "
