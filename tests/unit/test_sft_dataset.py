@@ -30,6 +30,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from molt.datasets.sft_dataset import SFTDataset, discover_reply_markers
 from molt.utils import vlm_utils
@@ -294,6 +295,19 @@ def test_media_token_ids_come_from_the_shared_resolver():
     # The premise: this processor reports its video token as the unk id.
     assert processor.video_token_id == processor.unk_token_id
     assert ds.media_token_ids == media_token_ids(processor) == {_MediaTok.IMAGE_ID}
+
+
+def test_collate_pads_variable_resolution_images():
+    _, ds = _vlm_dataset()
+    text = (torch.tensor([[1, 2]]), torch.ones(1, 2, dtype=torch.long), torch.tensor([[1.0, 0.0]]))
+    wide = {"pixel_values": torch.ones(1, 3, 1, 2), "image_sizes": torch.tensor([[1, 2]])}
+    tall = {"pixel_values": torch.full((1, 3, 2, 1), 2.0), "image_sizes": torch.tensor([[2, 1]])}
+
+    _, _, _, mm = ds.collate_fn([(*text, wide), (*text, None), (*text, tall)])
+
+    assert mm["pixel_values"].shape == (2, 3, 2, 2)
+    assert mm["pixel_values"][:, 0].tolist() == [[[1, 1], [0, 0]], [[2, 0], [2, 0]]]
+    assert mm["image_sizes"].tolist() == [[1, 2], [2, 1]]
 
 
 def test_truncation_honors_max_len_when_the_video_token_is_unk(monkeypatch):

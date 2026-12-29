@@ -18,14 +18,19 @@
 
 import json
 import os
-from typing import Callable, Dict, List, Optional
+from typing import Callable, List, Optional
 
 import torch
 from torch.utils.data import Dataset
 
 from molt.utils.logging_utils import init_logger
 from molt.utils.utils import zero_pad_sequences
-from molt.utils.vlm_utils import media_token_ids, should_expand_image_placeholder, split_image_placeholder
+from molt.utils.vlm_utils import (
+    media_token_ids,
+    merge_mm_train_inputs,
+    should_expand_image_placeholder,
+    split_image_placeholder,
+)
 
 logger = init_logger(__name__)
 
@@ -309,23 +314,10 @@ class SFTDataset(Dataset):
     # ------------------------------------------------------------------
     def collate_fn(self, items):
         input_ids, attention_mask, loss_mask, mm_inputs = zip(*items)
+        mm_tensors = [{k: v for k, v in sample.items() if torch.is_tensor(v)} for sample in mm_inputs if sample]
         return (
             zero_pad_sequences(list(input_ids), "right", self.pad_token_id),
             zero_pad_sequences(list(attention_mask), "right"),
             zero_pad_sequences(list(loss_mask), "right"),
-            self._stack_mm_inputs(mm_inputs),
+            merge_mm_train_inputs(mm_tensors, device=None),
         )
-
-    @staticmethod
-    def _stack_mm_inputs(mm_inputs) -> Dict[str, torch.Tensor]:
-        """Concatenate per-sample VLM tensors (pixel_values, image_grid_thw, ...)
-        along dim 0. Returns {} for a text-only batch."""
-        dicts = [m for m in mm_inputs if m]
-        if not dicts:
-            return {}
-        out: Dict[str, torch.Tensor] = {}
-        for key in set().union(*(m.keys() for m in dicts)):
-            tensors = [m[key] for m in dicts if torch.is_tensor(m.get(key))]
-            if tensors:
-                out[key] = torch.cat(tensors, dim=0)
-        return out
