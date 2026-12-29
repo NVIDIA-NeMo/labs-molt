@@ -365,12 +365,14 @@ class FsdpStrategy:
         self._max_norm_by_optimizer[id(optimizer)] = cfg.get("max_norm", self.max_norm)
 
         scheduler_steps = cfg["scheduler_steps"]
+        # Only the *_with_min_lr schedules take min_lr_rate; linear, cosine, ... raise a TypeError on it.
+        has_min_lr = cfg.get("lr_scheduler", "constant").endswith("_with_min_lr")
         scheduler = get_scheduler(
             cfg.get("lr_scheduler", "constant"),
             optimizer,
             num_warmup_steps=math.ceil(scheduler_steps * cfg.get("lr_warmup_ratio", 0.03)),
             num_training_steps=scheduler_steps,
-            scheduler_specific_kwargs={"min_lr_rate": cfg.get("min_lr_ratio", 0.1)},
+            scheduler_specific_kwargs={"min_lr_rate": cfg.get("min_lr_ratio", 0.1)} if has_min_lr else None,
         )
         return model, optimizer, scheduler
 
