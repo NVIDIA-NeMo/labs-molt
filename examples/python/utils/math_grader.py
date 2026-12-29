@@ -245,9 +245,10 @@ def _strip_string(string: str) -> str:
         return string
     if string[0] == ".":
         string = "0" + string
-    # drop a short leading assignment, e.g. "k = ".
-    if len(string.split("=")) == 2 and len(string.split("=")[0]) <= 2:
-        string = string.split("=")[1]
+    # drop a short leading assignment, e.g. "k = ", but keep comparisons like "x<=3".
+    parts = string.split("=")
+    if len(parts) == 2 and len(parts[0]) <= 2 and not parts[0].rstrip().endswith(("<", ">", "!", "/")):
+        string = parts[1]
     string = _fix_sqrt(string)
     string = string.replace(" ", "")
     string = _fix_fracs(string)
