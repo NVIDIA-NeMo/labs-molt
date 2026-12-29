@@ -5,10 +5,12 @@ import importlib.util
 import sys
 from pathlib import Path
 
+import pytest
 from datasets import Dataset, load_from_disk
 
 
-def test_prepare_dapo_deduplicates_eval_prompts(monkeypatch, tmp_path):
+@pytest.mark.parametrize("prefix", [[], [{"role": "system", "content": "Be brief."}]], ids=["user", "shared-system"])
+def test_prepare_dapo_deduplicates_prompts(monkeypatch, tmp_path, prefix):
     script = Path(__file__).parents[2] / "examples" / "python" / "utils" / "prepare_dapo.py"
     spec = importlib.util.spec_from_file_location("prepare_dapo", script)
     module = importlib.util.module_from_spec(spec)
@@ -17,10 +19,10 @@ def test_prepare_dapo_deduplicates_eval_prompts(monkeypatch, tmp_path):
     rows = [
         {
             "data_source": "math",
-            "prompt": [{"role": "user", "content": prompt}],
+            "prompt": [*prefix, {"role": "user", "content": prompt}],
             "reward_model": {"ground_truth": answer, "style": "rule"},
         }
-        for prompt, answer in [("one", "1"), ("two", "2"), ("one", "1")]
+        for prompt, answer in [("one", "1"), ("two", "2"), ("one", "ignored")]
     ]
     monkeypatch.setattr(module, "load_dataset", lambda *args, **kwargs: Dataset.from_list(rows))
     monkeypatch.setattr(
@@ -31,6 +33,7 @@ def test_prepare_dapo_deduplicates_eval_prompts(monkeypatch, tmp_path):
 
     module.main()
 
-    eval_ds = load_from_disk(tmp_path / "eval")
-    assert len(eval_ds) == 2
-    assert [row["prompt"][0]["content"] for row in eval_ds] == ["one", "two"]
+    for split in ("train", "eval"):
+        ds = load_from_disk(tmp_path / split)
+        assert list(ds["prompt"]) == [rows[0]["prompt"], rows[1]["prompt"]]
+        assert [row["reward_model"]["ground_truth"] for row in ds] == ["1", "2"]

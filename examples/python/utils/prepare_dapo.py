@@ -30,6 +30,7 @@ Any dataset with that schema converts the same way, e.g. the FP16 sanity test
 """
 
 import argparse
+import json
 from pathlib import Path
 
 from datasets import load_dataset
@@ -73,15 +74,11 @@ def main():
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     train_ds = load_dataset(args.train_source, args.config, split="train")
-    # Dedup on the prompt's user content — many DAPO rows are duplicates across
-    # configs/sources. Keep the first occurrence.
+    # Distinct problems can share a system message. Keep the first occurrence of each full chat.
     seen: set = set()
     keep_indices = []
     for idx, row in enumerate(train_ds):
-        try:
-            key = row["prompt"][0]["content"]
-        except (KeyError, IndexError, TypeError):
-            key = str(row.get("prompt"))
+        key = json.dumps(row["prompt"], sort_keys=True)
         if key in seen:
             continue
         seen.add(key)
@@ -95,10 +92,7 @@ def main():
     seen.clear()
     keep_indices = []
     for idx, row in enumerate(eval_ds):
-        try:
-            key = row["prompt"][0]["content"]
-        except (KeyError, IndexError, TypeError):
-            key = str(row.get("prompt"))
+        key = json.dumps(row["prompt"], sort_keys=True)
         if key not in seen:
             seen.add(key)
             keep_indices.append(idx)
