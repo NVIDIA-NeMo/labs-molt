@@ -52,7 +52,7 @@ the same `cicd` label check as this repository. AutoModel-Slim is deprecated for
   author      = {Jian Hu and Molt Contributors},
   institution = {NVIDIA},
   year        = {2026},
-  url         = {https://www.researchgate.net/publication/409325071_Molt_A_Scalable_PyTorch-Native_Training_Framework_for_Agentic_Reinforcement_Learning}
+  url         = {https://www.alphaxiv.org/abs/2607.21653}
 }
 ```
 
