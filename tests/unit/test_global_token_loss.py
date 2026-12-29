@@ -117,6 +117,26 @@ def test_policy_loss_reports_per_token_mean_independent_of_denominator():
     torch.testing.assert_close(agg, torch.tensor(-3.0 / 100.0))
 
 
+@pytest.mark.parametrize(
+    "mode, aggregation, expected",
+    [
+        ("gspo", "token-mean", -1.0),
+        ("gspo", "seq-mean-token-mean", -1.0),
+        ("cispo", "seq-mean-token-mean", 2.0),
+    ],
+)
+def test_masked_log_probs_do_not_affect_policy_loss_or_gradients(mode, aggregation, expected):
+    # Only the middle token is an action. At ratio 1, both losses have gradient -1 there.
+    logp = torch.tensor([[torch.nan, -2.0, -torch.inf]], requires_grad=True)
+    mask = torch.tensor([[False, True, False]])
+    loss_fn = PolicyLoss(loss_mode=mode, loss_agg_mode=aggregation, clip_eps_high=1.2)
+    loss, *_ = loss_fn(logp, logp.detach(), torch.ones_like(logp), action_mask=mask)
+
+    torch.testing.assert_close(loss, torch.tensor(expected))
+    loss.backward()
+    torch.testing.assert_close(logp.grad, torch.tensor([[0.0, -1.0, 0.0]]))
+
+
 def _prompt_mean_window(losses, masks, prompt_ids, dp_size=1):
     # Mirror policy_train for prompt-mean-token-mean: per-prompt token counts and the
     # prompt count come from the whole window, each microbatch is aggregated with them.

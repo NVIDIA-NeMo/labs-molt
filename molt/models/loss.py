@@ -386,6 +386,8 @@ class PolicyLoss(nn.Module):
             mask = action_mask.bool()
             policy_log_ratio = torch.where(mask, policy_log_ratio, torch.zeros_like(policy_log_ratio))
             advantages = torch.where(mask, advantages, torch.zeros_like(advantages))
+            # GSPO and CISPO also use log_probs directly. A zero advantage cannot mask a NaN.
+            log_probs = torch.where(mask, log_probs, 0.0)
 
         ratio = policy_log_ratio.clamp(min=-LOG_RATIO_LIMIT, max=LOG_RATIO_LIMIT).exp()
         loss, clip_ratio = self.policy_loss_fn(
