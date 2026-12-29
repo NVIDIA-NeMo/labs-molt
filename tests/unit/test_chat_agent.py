@@ -21,9 +21,53 @@ import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+import torch
+
+
+@pytest.mark.parametrize(
+    "label, answer, expected",
+    [
+        (0, r"\boxed{0}", 1.0),
+        (0.0, r"\boxed{0}", 1.0),
+        ("0", r"\boxed{0}", 1.0),
+        ({"ground_truth": 0}, r"\boxed{0}", 1.0),
+        (0, r"\boxed{1}", 0.0),
+        (0.0, r"\boxed{1}", 0.0),
+        ("0", r"\boxed{1}", 0.0),
+        (None, r"\boxed{0}", 0.0),
+        ("", r"\boxed{0}", 0.0),
+        ({}, r"\boxed{%}", 0.0),
+        ({}, r"\boxed{cm}", 0.0),
+        ({}, r"\boxed{{}}", 0.0),
+        ([], r"\boxed{[]}", 0.0),
+        (False, r"\boxed{False}", 0.0),
+    ],
+)
+def test_math_agents_distinguish_zero_from_a_missing_label(monkeypatch, label, answer, expected):
+    from molt.agents import chat_agent
+    from molt.agents.base import load_agent_runner
+
+    agents = Path(__file__).resolve().parents[2] / "examples/python/agents"
+    params = SimpleNamespace(max_tokens=32, temperature=1.0, logprobs=None)
+    tokenizer = Mock(return_value={"input_ids": torch.tensor([[1]])})
+    generation = SimpleNamespace(token_ids=[2], text=answer, finish_reason="stop")
+    engine = SimpleNamespace(generate=AsyncMock(return_value=(SimpleNamespace(outputs=[generation]), 0)))
+    step = load_agent_runner(str(agents / "math.py"))
+    trajectory = asyncio.run(step.execute("1 - 1?", label, params, 128, tokenizer, engine))
+
+    client = AsyncMock()
+    client.chat.completions.create.return_value.choices = [SimpleNamespace(message=SimpleNamespace(content=answer))]
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(AsyncOpenAI=lambda **kwargs: client))
+    monkeypatch.setattr(chat_agent, "stitch_session", lambda state, session_id, result: [result])
+    chat = load_agent_runner(str(agents / "chat_minimal.py"))
+    chat._state = chat_agent.ChatServerState(None, None, "policy", 128)
+    chat._server_root = "http://localhost"
+    (result,) = asyncio.run(chat.execute("1 - 1?", label, params, 128, None, None))
+
+    assert (trajectory.reward, result.reward.item()) == (expected, expected)
 
 
 def test_math_agent_grading_keeps_event_loop_responsive(monkeypatch):

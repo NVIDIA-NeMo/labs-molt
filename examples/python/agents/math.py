@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+from numbers import Number
 from pathlib import Path
 
 import torch
@@ -40,7 +41,10 @@ _GRADER_SPEC.loader.exec_module(_GRADER)
 
 class MathEnv(Env):
     async def step(self, state) -> Result:
-        prompt, action, label = state.get("observation_text", ""), state["action_text"], state.get("label") or ""
+        prompt, action = state.get("observation_text", ""), state["action_text"]
+        label = state.get("label")
+        if not isinstance(label, Number) or isinstance(label, bool):
+            label = label or ""
         result = await asyncio.to_thread(_GRADER.score_response, prompt + action, prompt, label)
         reward = torch.tensor(float(result.get("reward", 0.0)), dtype=torch.float32)
         return Result(
