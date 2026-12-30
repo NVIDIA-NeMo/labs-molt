@@ -29,7 +29,7 @@ from PIL import Image
 from molt.agents.chat_agent import _wire_messages
 from molt.datasets.prompts_dataset import PromptDataset, preprocess_data
 from molt.trainer.fsdp import FsdpStrategy
-from molt.trainer.rl_trainer import compute_eval_metrics, prepare_datasets
+from molt.trainer.rl_trainer import BaseRLTrainer, compute_eval_metrics, prepare_datasets
 
 ROW = {
     "prompt": [
@@ -195,3 +195,37 @@ def test_eval_metrics_counts_each_episode_once_across_turn_segments():
     assert metrics["eval_geo3k_pass1"] == 0.5  # episode mean, not turn-weighted
     assert metrics["eval_geo3k_pass2"] == 1.0
     assert metrics["eval_num_samples"] == 2.0
+    assert metrics["eval_dropped_rate"] == 0.0
+
+
+def test_eval_that_lost_most_rollouts_does_not_become_the_best_checkpoint():
+    eval_dataloader = [(["math"] * 2, [f"q{i}", f"q{i + 1}"], ["1"] * 2, [None] * 2, [None] * 2) for i in (0, 2)]
+
+    def evaluate(rewards):
+        """Rewards of the rollouts that came back, two per prompt; None is a dropped one."""
+        samples = [
+            SimpleNamespace(
+                prompts=[f"q{i // 2}"],
+                group_ids=[f"g{i // 2}"],
+                rollout_ids=[f"r{i}"],
+                rewards=[reward],
+                response_length=[7],
+                truncated=[False],
+            )
+            for i, reward in enumerate(rewards)
+            if reward is not None
+        ]
+        return compute_eval_metrics(eval_dataloader, samples, n_samples_per_prompt=2)
+
+    broken = evaluate([1.0, 1.0, None, None, None, None, None, None])
+    healthy = evaluate([1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0])
+    assert (broken["eval_math_pass1"], broken["eval_dropped_rate"]) == (1.0, 0.75)
+    assert (healthy["eval_math_pass1"], healthy["eval_dropped_rate"]) == (0.625, 0.0)
+
+    trainer = BaseRLTrainer.__new__(BaseRLTrainer)
+    trainer.best_eval_metric_key, trainer.best_eval_metric_value = "", float("-inf")
+    saved = []
+    trainer._save_checkpoint = lambda tag, states, value, key: saved.append((tag, value))
+    trainer.save_best_checkpoint(broken, 10)
+    trainer.save_best_checkpoint(healthy, 20)
+    assert saved == [("best_global_step10", 0.25), ("best_global_step20", 0.625)]
