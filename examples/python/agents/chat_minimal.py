@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+from numbers import Number
 from pathlib import Path
 
 import torch
@@ -52,7 +53,10 @@ class MathAgent(ChatAgent):
             temperature=ctx.sampling_params.temperature,
         )
         text = resp.choices[0].message.content or ""
-        graded = await asyncio.to_thread(_GRADER.score_response, text, "", ctx.label or "")
+        label = ctx.label
+        if not isinstance(label, Number) or isinstance(label, bool):
+            label = label or ""
+        graded = await asyncio.to_thread(_GRADER.score_response, text, "", label)
         reward = torch.tensor(float(graded.get("reward", 0.0)), dtype=torch.float32)
         return Result(reward=reward, info={"math_exact": reward})
 
