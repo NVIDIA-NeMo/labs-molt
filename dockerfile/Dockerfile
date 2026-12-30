@@ -196,8 +196,8 @@ RUN apt-get update && apt-get install -y --allow-change-held-packages rdma-core 
 # vision-only RL and the encoder is frozen — but the weights must load. Torch-pinned so the
 # [audio] extra (librosa/soundfile; torchaudio already in base) can't swap the torch trio.
 # Baking it here removes the per-run, per-node rl_omni3 MOLT_INSTALL_AUDIO install.
-ARG VLLM_COMMIT=f29d4b85cbd206a23d36fe7f145f739351011f82
-ARG VLLM_VERSION=0.36.0rc1.dev406+gf29d4b85c
+ARG VLLM_COMMIT=2019f279fe82ce652848c4813beaf65cbf769c1c
+ARG VLLM_VERSION=0.36.0rc1.dev1155+g2019f279f
 RUN python -m pip install -c /opt/torch-pin.txt --extra-index-url "https://wheels.vllm.ai/${VLLM_COMMIT}" "vllm[audio]==${VLLM_VERSION}"
 
 # --- VLM modeling-code runtime deps + molt requirements + fla -----------
@@ -208,9 +208,8 @@ RUN python -m pip install -c /opt/torch-pin.txt --extra-index-url "https://wheel
 # swapping torch/the source-built stack. (--no-deps here would skip multiprocess -> SFT crash.)
 # AutoModel is baked in, so the image is self-contained (Docker Hub); the runtime PYTHONPATH
 # sibling-checkout override (above) takes precedence over this baked copy.
-# fla 0.5.2 is AutoModel's pin (>=0.5.2,<0.6; its context-parallel launches target 0.5.x). torch 2.14 ships Triton 3.8,
-# which accepts fla's autotune keys as they are; under Triton 3.9 AutoModel patches one of them
-# (docker/common/fla-autotune-keys.patch) -- carry that patch here when the torch pin brings Triton 3.9.
+# fla 0.6.2 is AutoModel's pin (>=0.6.2,<0.7): its context-parallel launches use the 0.6.2 kernel wrappers, and
+# 0.6 fixes the 32-bit offsets of long sequences.
 # transformers is deliberately NOT pinned anywhere in this repo: AutoModel's exact pin wins here
 # (vLLM only sets a floor), so its validated transformers version travels with the AutoModel bump.
 ARG INSTALL_TEST_DEPS=0
@@ -223,16 +222,16 @@ RUN if [ "$INSTALL_TEST_DEPS" = "1" ]; then python -m pip install coverage pytes
         > /tmp/req.txt && cd / && \
     python -m pip install -c /opt/torch-pin.txt -r /tmp/req.txt && \
     python -m pip install "ray[default]==2.59.0" && \
-    python -m pip install --no-cache-dir --no-deps "flash-linear-attention==0.5.2" "fla-core==0.5.2" && \
-    python -c "import importlib.util as u; assert u.find_spec('fla.ops.cp') and u.find_spec('fla.modules.convolution') and u.find_spec('fla.ops.gated_delta_rule'), 'fla CP ops missing'" && \
+    python -m pip install --no-cache-dir --no-deps "flash-linear-attention==0.6.2" "fla-core==0.6.2" && \
+    python -c "import importlib.util as u; assert u.find_spec('fla.ops.cp') and u.find_spec('fla.modules.causal_conv1d') and u.find_spec('fla.ops.gated_delta_rule'), 'fla CP ops missing'" && \
     rm -rf /tmp/molt /tmp/req.txt
 
 # DSA sparse attention (backend.attn="tilelang"): AutoModel's `cuda` extra. The pin is
 # load-bearing — 0.1.9 compiles the kernels but its backward NaNs once an index block mixes
-# real keys with the -1 sentinel, which causal top-k always produces. vLLM 0.28+ hard-pins
-# tilelang==0.1.12; this step deliberately downgrades it back (pip warns) — 0.1.12 is
-# unvalidated for the DSA backward, so keep this step AFTER the vLLM install.
-RUN python -m pip install --no-cache-dir "tilelang==0.1.12" "tile-kernels==1.0.0" "apache-tvm-ffi<=0.1.11"
+# real keys with the -1 sentinel, which causal top-k always produces. 0.1.16 is vLLM's pin (its
+# mHC kernels are written for it) and inside AutoModel's range (>=0.1.11); tile-kernels and the
+# tvm-ffi cap are AutoModel's, so keep this step AFTER the vLLM install.
+RUN python -m pip install --no-cache-dir "tilelang==0.1.16" "tile-kernels==1.0.0" "apache-tvm-ffi<=0.1.11"
 # Keep the kernel JIT cache under the bind-mounted /root/.cache; the default ~/.tilelang
 # is container-local, so every job would recompile the DSA kernels from scratch.
 ENV TILELANG_CACHE_DIR=/root/.cache/tilelang
