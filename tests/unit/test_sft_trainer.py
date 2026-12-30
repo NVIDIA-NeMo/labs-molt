@@ -221,6 +221,23 @@ def test_sft_cp_microbatch_delegates_to_actor_and_closes_context():
     assert strategy.optimizer_steps == 1
 
 
+@pytest.mark.parametrize("stage", ["forward", "loss"])
+def test_sft_closes_cp_context_on_microbatch_error(stage):
+    trainer = _make_trainer(strategy=_TrainStrategy(cp_size=2))
+    prepared, batch_num_tokens = trainer._prepare_accum_window([_single_batch()], torch.device("cpu"))
+
+    def fail(*args):
+        raise RuntimeError("microbatch failed")
+
+    module = trainer.model if stage == "forward" else trainer.loss_fn
+    module.register_forward_hook(fail)
+    with pytest.raises(RuntimeError, match="microbatch failed"):
+        trainer._run_microbatch(prepared[0], batch_num_tokens, accum_steps=1)
+
+    assert trainer.model.cp_context_closed
+    assert trainer.strategy.backward_calls == trainer.strategy.optimizer_steps == 0
+
+
 def test_sft_cp_loss_value_scale_uses_dp_size_not_dp_cp():
     # The loss-VALUE scale passed to the loss fn must be dp_size (CP ranks share
     # the sample and each computes the full gathered loss), NOT dp_cp_size — so

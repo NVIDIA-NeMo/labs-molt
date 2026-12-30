@@ -157,31 +157,26 @@ class SFTTrainer:
         self, prepared_batch, batch_num_tokens, accum_steps, backward: bool = True, is_last_microbatch: bool = True
     ):
         inputs, attention_mask, shifted_loss_mask, mm_inputs = prepared_batch
-        # CP is an Actor-internal detail (same contract as the RL policy actor):
-        # pass the full sequence and let Actor.forward shard it, run the forward,
-        # and gather per-token log-probs back to the dense axis. The CP train
-        # context installs backward hooks, so it must stay alive until
-        # loss.backward() completes — the Actor parks it on this ExitStack and we
-        # close it right after backward below.
-        cp_context_stack = ExitStack() if self.cp_enabled else None
-        output = self.model(
-            inputs,
-            attention_mask=attention_mask,
-            cp_context_stack=cp_context_stack,
-            **mm_inputs,
-        )
-        per_token_log_probs = output["log_probs"]
+        # Actor.forward enters the CP context before calling the model. Keep its
+        # hooks active through backward and unwind even if forward or loss fails.
+        with ExitStack() as stack:
+            output = self.model(
+                inputs,
+                attention_mask=attention_mask,
+                cp_context_stack=stack if self.cp_enabled else None,
+                **mm_inputs,
+            )
+            per_token_log_probs = output["log_probs"]
 
-        aux_loss, aux_loss_log = split_moe_aux_loss(output, self.use_aux_loss)
-        sft_loss = self.loss_fn(
-            per_token_log_probs,
-            shifted_loss_mask,
-            dp_size=self.strategy.dp_size,
-            batch_num_tokens=batch_num_tokens,
-        )
-        aux_term = aux_loss * self.args.model.aux_loss_coef / accum_steps
-        loss = sft_loss + aux_term
-        try:
+            aux_loss, aux_loss_log = split_moe_aux_loss(output, self.use_aux_loss)
+            sft_loss = self.loss_fn(
+                per_token_log_probs,
+                shifted_loss_mask,
+                dp_size=self.strategy.dp_size,
+                batch_num_tokens=batch_num_tokens,
+            )
+            aux_term = aux_loss * self.args.model.aux_loss_coef / accum_steps
+            loss = sft_loss + aux_term
             if backward:
                 self.strategy.backward(
                     loss,
@@ -192,11 +187,7 @@ class SFTTrainer:
                     # optimizer-step boundary) when enabled; else sync every microbatch.
                     sync_gradients=(is_last_microbatch if self._defer_grad_sync else True),
                 )
-        finally:
-            # The CP train context must cover the whole forward+backward; close it
-            # only now (eval has no backward but still entered the context).
-            if cp_context_stack is not None:
-                cp_context_stack.close()
+
         if backward:
             # A no-op until the window's last microbatch: the strategy counts the calls.
             self.strategy.optimizer_step(self.optimizer, self.model, self.scheduler)
