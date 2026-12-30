@@ -110,7 +110,8 @@ class WandbLogger:
             new_table = self.handle.Table(columns=self.samples_table.columns, data=self.samples_table.data)
             new_table.add_data(global_step, *generated_samples)
             self.samples_table = new_table
-            self.handle.log({"train/generated_samples": new_table})
+            # A separate log call here would sync the table to the previous train/global_step.
+            logs_dict["generated_samples"] = new_table
 
         metrics = {k: v for k, v in logs_dict.items() if v is not None}
         logs = {"train/%s" % k: v for k, v in {**metrics, "global_step": global_step}.items()}
