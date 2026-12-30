@@ -189,6 +189,26 @@ def test_score_response_preserves_mixed_numbers(answer, target, reward, reverse)
     assert result["reward"] == reward
 
 
+@pytest.mark.parametrize(
+    "answer,target,reward",
+    [
+        (r"25\,\text{cm}^2", "25", 1.0),
+        (r"25\,\text{cm}^{2}", "25", 1.0),
+        (r"25\,\mathrm{~cm}^2", "25", 1.0),
+        (r"25\,\mathrm{cm^{2}}", "25", 1.0),
+        (r"16\pi\,\text{inches}^2", r"16\pi", 1.0),
+        (r"3.5\,\text{cm}^2", "12.25", 0.0),  # the exponent belongs to the unit, not to 3.5
+        (r"26\,\text{cm}^2", "25", 0.0),
+        (r"5^2\,\text{cm}^2", "25", 0.0),  # an integer still needs an exact match
+        (r"3.5^{2}", "12.25", 1.0),  # an exponent on the number is kept
+    ],
+)
+def test_score_response_drops_the_exponent_of_a_unit(answer, target, reward):
+    pytest.importorskip("sympy")
+    pytest.importorskip("pylatexenc")
+    assert mg.score_response(rf"\boxed{{{answer}}}", "", {"ground_truth": target})["reward"] == reward
+
+
 def test_math_env_grading_keeps_event_loop_responsive(monkeypatch):
     agent_path = Path(__file__).resolve().parents[2] / "examples" / "python" / "agents" / "math.py"
     spec = importlib.util.spec_from_file_location("math_agent", agent_path)
