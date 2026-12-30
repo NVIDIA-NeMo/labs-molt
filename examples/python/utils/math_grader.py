@@ -399,7 +399,9 @@ def _normalize(expr: Optional[str]) -> Optional[str]:
         "inch",
         "yard",
     ]:
-        expr = re.sub(rf"{unit}(es)?(s)? *(\^[0-9]+)?", "", expr)
+        expr = re.sub(rf"{unit}(es)?(s)? *(\^([0-9]+|\{{[0-9]+\}}))?", "", expr)
+    # "\text{cm}^2" is now "\text{}^2": left there, the unit's exponent would apply to the number.
+    expr = re.sub(r"\\[a-z]+\{[\\,\s~]*\} *\^([0-9]+|\{[0-9]+\})", "", expr)
     expr = re.sub(r"\^ *\\circ", "", expr)
     expr = expr.replace("°", "")  # unicode degree symbol
     if len(expr) > 0 and expr[0] == "{" and expr[-1] == "}":
