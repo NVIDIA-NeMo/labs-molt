@@ -7,6 +7,21 @@ from unittest.mock import Mock
 from molt.utils.logging_utils import WandbLogger
 
 
+def test_wandb_logs_generated_samples_with_their_training_step():
+    logger = WandbLogger.__new__(WandbLogger)
+    logger.handle = Mock()
+    logger.samples_table = SimpleNamespace(columns=["global_step", "text", "reward"], data=[])
+    metrics = {"generated_samples": ["reply", 0.0], "loss": 0.5}
+
+    logger.log_train(7, metrics)
+
+    logger.samples_table.add_data.assert_called_once_with(7, "reply", 0.0)
+    logger.handle.log.assert_called_once_with(
+        {"train/global_step": 7, "train/generated_samples": logger.samples_table, "train/loss": 0.5}
+    )
+    assert metrics["generated_samples"] == ["reply", 0.0]  # TensorBoard reads the same metrics.
+
+
 def test_wandb_eval_metrics_use_global_step(monkeypatch):
     wandb = SimpleNamespace(
         api=SimpleNamespace(api_key="already-set"),
