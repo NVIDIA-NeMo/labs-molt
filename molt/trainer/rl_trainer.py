@@ -171,7 +171,9 @@ def compute_eval_metrics(eval_dataloader, samples_list, n_samples_per_prompt):
         return {}
 
     prompt_to_datasource = {}
+    num_prompts = 0
     for datasources, prompts, _labels, _images, _tools in eval_dataloader:
+        num_prompts += len(prompts)
         for prompt, datasource in zip(prompts, datasources):
             if isinstance(prompt, list):
                 # Chat rows pass through as messages; key on the last user turn's text —
@@ -237,6 +239,8 @@ def compute_eval_metrics(eval_dataloader, samples_list, n_samples_per_prompt):
     if total_truncated:
         logs["eval_truncated_rate"] = sum(total_truncated) / len(total_truncated)
     logs["eval_num_samples"] = float(len(seen_episodes))
+    # The pass rates above cover only the rollouts that came back; this says how many did not.
+    logs["eval_dropped_rate"] = 1.0 - len(seen_episodes) / (num_prompts * n_samples_per_prompt)
 
     return logs
 
@@ -484,7 +488,9 @@ class BaseRLTrainer:
         if metric_key is None:
             return
 
-        current_value = eval_metrics[metric_key]
+        # A dropped rollout did not pass. Without this, an eval that lost most of its rollouts to a
+        # broken engine can set a best value on the few it kept, and no later eval beats it.
+        current_value = eval_metrics[metric_key] * (1.0 - eval_metrics["eval_dropped_rate"])
         self._latest_eval_metric_value = current_value
         prev_best = self.best_eval_metric_value
 

@@ -25,6 +25,10 @@ Eval sampling falls back to the rollout settings. Override any of them:
 `--ckpt.best_metric_key` names the eval metric that selects the best checkpoint. Left empty, the
 first pass@1 metric is used. Set it to `none` to disable.
 
+Pass rates cover the rollouts that came back. `eval_dropped_rate` is the share that did not, for
+example because an engine failed. The best checkpoint is chosen on the metric with every dropped
+rollout counted as 0, so an eval that lost most of its rollouts cannot win on the few it kept.
+
 The best checkpoint holds the trainer's weights at the time the eval result arrives. Training goes
 on while an eval runs, so they are usually ahead of the evaluated weights: by one update by
 default, by up to `--train.async_queue_size` updates with a larger queue. The two are sure to be
