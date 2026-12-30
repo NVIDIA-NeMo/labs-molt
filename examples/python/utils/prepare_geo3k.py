@@ -236,6 +236,16 @@ def main():
     train_out = train_ds.map(_format_row, fn_kwargs=fmt_kwargs, num_proc=args.num_proc, remove_columns=columns_to_drop)
     eval_out = eval_ds.map(_format_row, fn_kwargs=fmt_kwargs, num_proc=args.num_proc, remove_columns=columns_to_drop)
 
+    # Geo3K has exact train/test overlaps, but prompts like "Find x." also recur
+    # with different diagrams. Hold out only the matching prompt and image pairs.
+    eval_images = {}
+    for row in eval_out:
+        eval_images.setdefault(row["prompt"][0]["content"], []).append(row["images"])
+    train_out = train_out.filter(
+        lambda prompt, images: images not in eval_images.get(prompt[0]["content"], ()),
+        input_columns=["prompt", "images"],
+    )
+
     train_out.save_to_disk(args.out_dir / "train")
     eval_out.save_to_disk(args.out_dir / "eval")
     print(f"wrote {len(train_out)} train + {len(eval_out)} eval rows to {args.out_dir}")
