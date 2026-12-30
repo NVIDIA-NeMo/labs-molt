@@ -152,6 +152,28 @@ def test_numeric_fallback_keeps_comma_lists_split(response, expected):
     assert mg.score_response(response, "", {"ground_truth": expected})["prediction"] == expected
 
 
+@pytest.mark.parametrize(
+    "answer,target,reward,needs_latex",
+    [
+        ("64 ft", "64", 1.0, False),
+        (r"64\,\mathrm{ft}", "64", 1.0, True),
+        ("8.5 in", "8.5", 1.0, False),
+        ("64 feet", "64", 1.0, False),
+        ("65 ft", "64", 0.0, False),
+        ("64ft", "64", 1.0, False),
+        ("64 ft + 1", "64", 0.0, False),
+        ("3 m", "3", 0.0, False),
+        (r"2\sqrt{3} ft", r"2\sqrt{3}", 1.0, False),
+        ("3 in", r"3\mathrm{in}", 1.0, True),
+    ],
+)
+def test_score_response_grades_unit_suffixes(answer, target, reward, needs_latex):
+    if needs_latex:
+        pytest.importorskip("pylatexenc")
+    result = mg.score_response(rf"\boxed{{{answer}}}", "", {"ground_truth": target})
+    assert result["reward"] == reward
+
+
 @pytest.mark.parametrize("prompt", ["", "What is 1 * 7?"])
 @pytest.mark.parametrize(
     "response,target,reward",
