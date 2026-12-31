@@ -25,7 +25,7 @@ per-microbatch ``agg_loss`` over the window therefore yields slime's
 import pytest
 import torch
 
-from molt.models import PolicyLoss
+from molt.models import PolicyLoss, SFTLoss
 from molt.models.loss import agg_loss, masked_sum
 
 
@@ -192,3 +192,60 @@ def test_prompt_mean_token_mean_scales_by_dp_size_and_needs_prompt_counts():
     torch.testing.assert_close(doubled, single * 2)
     with pytest.raises(ValueError, match="prompt_token_counts"):
         agg_loss(loss, mask, "prompt-mean-token-mean", global_batch_size=1)
+
+
+@pytest.mark.parametrize(
+    "mode, expected, expected_grad",
+    [
+        ("seq-mean-token-sum", 3.0, [[1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]),
+        ("seq-mean-token-sum-norm", 0.75, [[0.25, 0.25, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]),
+        (
+            "seq-mean-token-mean",
+            1.5,
+            [[1.0 / (2.0 + 1e-8), 1.0 / (2.0 + 1e-8), 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]],
+        ),
+    ],
+)
+def test_seq_mean_modes_ignore_masked_nans_and_infs(mode, expected, expected_grad):
+    # Sequence 0 has valid tokens [1.0, 2.0] and masked-out NaN/-inf padding;
+    # sequence 1 has no active tokens and all-NaN padding.
+    loss_mat = torch.tensor(
+        [[1.0, 2.0, torch.nan, -torch.inf], [torch.nan, torch.inf, -torch.inf, torch.nan]], requires_grad=True
+    )
+    loss_mask = torch.tensor([[1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]])
+
+    got = agg_loss(loss_mat, loss_mask, mode)
+    torch.testing.assert_close(got, torch.tensor(expected))
+    got.backward()
+    torch.testing.assert_close(loss_mat.grad, torch.tensor(expected_grad))
+
+
+def test_prompt_mean_token_mean_zero_global_batch_size_returns_zero_with_grad():
+    loss_mat = torch.tensor([[torch.nan, -torch.inf]], requires_grad=True)
+    loss_mask = torch.tensor([[0.0, 0.0]])
+    got = agg_loss(
+        loss_mat,
+        loss_mask,
+        "prompt-mean-token-mean",
+        global_batch_size=0,
+        prompt_token_counts=torch.tensor([0.0]),
+    )
+    torch.testing.assert_close(got, torch.tensor(0.0))
+    got.backward()
+    torch.testing.assert_close(loss_mat.grad, torch.zeros_like(loss_mat))
+
+
+@pytest.mark.parametrize("mode", ["seq-mean-token-sum", "seq-mean-token-sum-norm", "seq-mean-token-mean"])
+def test_sft_loss_seq_mean_modes_ignore_masked_negative_inf_log_probs(mode):
+    # Masked padding tokens ruled out by the model (-inf logit -> -inf log-prob) must not poison
+    # forward SFT loss or logit gradients under sequence-level aggregation.
+    logits = torch.tensor([[[0.0, 0.0, -torch.inf], [0.0, 0.0, -torch.inf]]], requires_grad=True)
+    log_p = torch.log_softmax(logits, dim=-1)
+    per_token_logps = log_p.gather(-1, torch.tensor([[[0], [2]]])).squeeze(-1)
+    loss_mask = torch.tensor([[1.0, 0.0]])
+
+    loss = SFTLoss(token_level_loss=True, loss_agg_mode=mode)(per_token_logps, loss_mask)
+    assert torch.isfinite(loss).all()
+    loss.backward()
+    assert torch.isfinite(logits.grad).all()
+    torch.testing.assert_close(logits.grad[0, 1], torch.zeros(3))

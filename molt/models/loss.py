@@ -67,7 +67,7 @@ def agg_loss(
         return loss_sum / denom * dp_size
 
     if loss_agg_mode in {"seq-mean-token-sum", "seq-mean-token-sum-norm"}:
-        seq_losses = torch.sum(loss_mat * loss_mask, dim=-1)
+        seq_losses = masked_sum(loss_mat, loss_mask, dim=-1)
         seq_mask = (torch.sum(loss_mask, dim=-1) > 0).float()
         if global_batch_size is None:
             if dp_size > 1:
@@ -84,7 +84,7 @@ def agg_loss(
 
     if loss_agg_mode == "seq-mean-token-mean":
         seq_token_counts = torch.sum(loss_mask, dim=-1)
-        seq_losses = torch.sum(loss_mat * loss_mask, dim=-1) / (seq_token_counts + 1e-8)
+        seq_losses = masked_sum(loss_mat, loss_mask, dim=-1) / (seq_token_counts + 1e-8)
         seq_mask = (seq_token_counts > 0).float()
         if global_batch_size is None:
             if dp_size > 1:
@@ -100,7 +100,11 @@ def agg_loss(
         if prompt_token_counts is None or global_batch_size is None:
             raise ValueError("prompt-mean-token-mean needs prompt_token_counts and global_batch_size (prompt count)")
         seq_losses = masked_sum(loss_mat, loss_mask, dim=-1) / prompt_token_counts.clamp(min=1)
-        return seq_losses.sum() / global_batch_size * dp_size
+        loss_sum = seq_losses.sum()
+        denom = torch.as_tensor(global_batch_size, device=loss_sum.device, dtype=loss_sum.dtype)
+        if denom.item() == 0:
+            return loss_sum * 0.0
+        return loss_sum / denom * dp_size
 
     raise ValueError(f"Invalid loss_agg_mode: {loss_agg_mode}")
 
