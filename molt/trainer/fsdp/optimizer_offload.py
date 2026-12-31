@@ -76,26 +76,34 @@ class CpuOptimizerOffloader:
     def step(self, optimizer: optim.Optimizer, params: list) -> None:
         """Run the optimizer step on CPU. ``params`` are the trainable params with a grad
         (already clipped on the GPU). The GPU-shard restore runs in a ``finally`` so a
-        raised ``step()`` can't leave a param CPU-resident for the next forward."""
+        raised ``step()`` can't leave a param or grad CPU-resident for the next forward."""
         gpu_shards = []
-        for p in params:
-            key = id(p)
-            if key not in self._cpu_master:
-                # Lazily allocate the persistent CPU buffers, re-deriving the master from
-                # the current GPU shard — so on resume (model weights loaded before the
-                # first step) the master reflects the restored weights.
-                self._cpu_master[key] = local_shard(p).detach().to("cpu", torch.float32)
-                self._cpu_grad[key] = torch.empty_like(self._cpu_master[key])
-            self._cpu_grad[key].copy_(local_shard(p.grad))  # D2H grad (blocking)
-            gpu_shards.append((p, local_shard(p)))
-            set_local_shard(p, self._cpu_master[key])  # param -> CPU fp32 master
-            set_local_shard(p.grad, self._cpu_grad[key])  # grad  -> CPU buffer
         try:
-            optimizer.step()  # CPU AdamW: updates the masters + CPU Adam moments
-        finally:
-            for p, gpu_shard in gpu_shards:
+            for p in params:
+                key = id(p)
+                if key not in self._cpu_master:
+                    # Lazily allocate the persistent CPU buffers, re-deriving the master from
+                    # the current GPU shard — so on resume (model weights loaded before the
+                    # first step) the master reflects the restored weights.
+                    self._cpu_master[key] = local_shard(p).detach().to("cpu", torch.float32)
+                    self._cpu_grad[key] = torch.empty_like(self._cpu_master[key])
+                grad_gpu_shard = local_shard(p.grad)
+                self._cpu_grad[key].copy_(grad_gpu_shard)  # D2H grad (blocking)
+                gpu_shards.append((p, local_shard(p), p.grad, grad_gpu_shard))
+                set_local_shard(p, self._cpu_master[key])  # param -> CPU fp32 master
+                set_local_shard(p.grad, self._cpu_grad[key])  # grad  -> CPU buffer
+            try:
+                optimizer.step()  # CPU AdamW: updates the masters + CPU Adam moments
+            except BaseException:
+                for p, gpu_shard, _, _ in gpu_shards:
+                    self._cpu_master[id(p)].copy_(gpu_shard)
+                raise
+            for p, gpu_shard, _, _ in gpu_shards:
                 gpu_shard.copy_(self._cpu_master[id(p)])  # H2D updated weights (cast if bf16)
+        finally:
+            for p, gpu_shard, grad, grad_gpu_shard in gpu_shards:
                 set_local_shard(p, gpu_shard)  # restore the GPU shard for the next forward
+                set_local_shard(grad, grad_gpu_shard)
 
     @torch.no_grad()
     def moments_to_cpu(self, optimizer: optim.Optimizer) -> None:
