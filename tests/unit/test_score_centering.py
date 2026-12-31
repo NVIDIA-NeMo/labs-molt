@@ -204,3 +204,68 @@ def test_policy_loss_rejects_score_centering_outside_its_assumptions():
         PolicyLoss(score_centering=True)(
             torch.zeros(1, 2), torch.zeros(1, 2), torch.ones(1, 2), action_mask=torch.ones(1, 2, dtype=torch.bool)
         )
+
+
+@pytest.mark.parametrize("mode", ["none", "trunc", "clip", "mask"])
+def test_zero_probability_candidate_in_both_policies_stays_finite(mode):
+    # A token impossible under both policy and sampler (-inf log-prob) must contribute 0,
+    # not NaN from (-inf) - (-inf) or 0.0 * (-inf).
+    log_p = torch.tensor([[[-0.5, -0.5, -torch.inf]]], requires_grad=True)
+    log_q = torch.tensor([[[-0.5, -0.5, -torch.inf]]])
+    correction = score_centering_correction(log_p, log_q, mode=mode, low=0.5, high=2.0)
+    torch.testing.assert_close(correction, torch.zeros_like(correction), atol=1e-6, rtol=0)
+    correction.sum().backward()
+    torch.testing.assert_close(log_p.grad, torch.zeros_like(log_p))
+
+
+def test_masked_out_zero_probability_candidate_keeps_correction_and_grad_finite():
+    # Candidate 2 has zero policy mass (-inf logit) and is filtered out by mode="mask",
+    # so its weight is 0 and it must contribute 0 rather than 0.0 * (-inf) = NaN.
+    logits = torch.tensor([[[0.0, 0.0, -torch.inf]]], requires_grad=True)
+    log_p = torch.log_softmax(logits, dim=-1)
+    log_q = torch.tensor([[[-0.5, -0.5, -1.0]]])
+    correction = score_centering_correction(log_p, log_q, mode="mask", low=0.5, high=2.0)
+    assert torch.isfinite(correction).all()
+    correction.sum().backward()
+    assert torch.isfinite(logits.grad).all()
+    torch.testing.assert_close(logits.grad[..., 2], torch.zeros_like(logits.grad[..., 2]))
+
+
+def test_policy_loss_score_centering_stays_finite_with_masked_negative_inf_logit():
+    logits = torch.tensor([[[0.0, 0.0, -torch.inf], [0.0, 0.0, -torch.inf]]], requires_grad=True)
+    log_p = torch.log_softmax(logits, dim=-1)
+    log_p_y = log_p[..., 0]
+    mask = torch.tensor([[True, True]])
+    adv = torch.tensor([[1.0, -1.0]])
+    rollout_top_lp = torch.tensor([[[-0.5, -0.5, -1.0], [-0.5, -0.5, -1.0]]])
+    loss, *_ = PolicyLoss(
+        score_centering=True,
+        is_correction_level="token",
+        is_correction_mode="mask",
+        is_correction_threshold=[0.5, 2.0],
+    )(
+        log_p_y,
+        log_p_y.detach(),
+        adv,
+        action_mask=mask,
+        rollout_log_probs=log_p_y.detach(),
+        top_log_probs=log_p,
+        rollout_top_log_probs=rollout_top_lp,
+    )
+    assert torch.isfinite(loss).all()
+    loss.backward()
+    assert torch.isfinite(logits.grad).all()
+    torch.testing.assert_close(logits.grad[..., 2], torch.zeros_like(logits.grad[..., 2]))
+
+
+@pytest.mark.parametrize("mode", ["trunc", "clip", "mask"])
+def test_zero_sampler_probability_with_unbounded_threshold_stays_finite(mode):
+    # A sampler tail slot truncated to -inf (e.g. top-k/top-p < score_centering_top_k) with an
+    # open upper bound (high=inf, REINFORCE Zero) must not produce 0.0 * (+inf) = NaN in weights.
+    logits = torch.tensor([[[0.0, 0.0, -2.0]]], requires_grad=True)
+    log_p = torch.log_softmax(logits, dim=-1)
+    log_q = torch.tensor([[[-0.5, -0.5, -torch.inf]]])
+    correction = score_centering_correction(log_p, log_q, mode=mode, low=0.0, high=torch.inf)
+    assert torch.isfinite(correction).all()
+    correction.sum().backward()
+    assert torch.isfinite(logits.grad).all()
