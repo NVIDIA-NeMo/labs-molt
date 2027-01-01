@@ -101,6 +101,30 @@ def test_final_answer_takes_the_last_box_whichever_command_it_uses(monkeypatch, 
     assert mod._final_answer("<answer>5</answer>") == "5"
 
 
+def test_step_grades_the_answer_after_reasoning_that_mentions_the_tag(monkeypatch):
+    """Turn 1 mentions <answer> in its reasoning and calls the tool, turn 2 answers."""
+    env = geo3k.GeoEnv()
+    monkeypatch.setattr(
+        geo3k, "_extract_tool_call", lambda text: {"name": "python_executor"} if "<tool_call>" in text else None
+    )
+    monkeypatch.setattr(geo3k, "_TOOLS", {"python_executor": SimpleNamespace(execute=lambda arguments: "3.46")})
+    label = {"ground_truth": r"2 \sqrt { 3 }"}
+
+    first = "I have to give the result in <answer> tags. Compute it first.</think><tool_call>x</tool_call>"
+    assert asyncio.run(env.step({"action_text": first, "label": label})).terminated is False
+    second = r"</think><answer>2\sqrt{3}</answer>"
+    result = asyncio.run(env.step({"action_text": second, "label": label}))
+
+    assert result.terminated is True
+    assert result.reward.item() == 1.0
+
+
+def test_chat_agent_grades_the_answer_after_reasoning_that_mentions_the_tag(monkeypatch):
+    chat_geo3k = _load_chat_geo3k(monkeypatch)
+    text = "I have to give the result in <answer> tags.</think>\n" + r"<answer>2\sqrt{3}</answer>"
+    assert chat_geo3k._grade_answer(text, {"ground_truth": r"2 \sqrt { 3 }"}) == (1.0, r"2\sqrt{3}")
+
+
 def test_step_parser_initialization_keeps_event_loop_responsive(monkeypatch):
     started = threading.Event()
     release = threading.Event()

@@ -40,7 +40,6 @@ import importlib.util
 import json
 import logging
 import os
-import re
 import threading
 from pathlib import Path
 from typing import Any
@@ -65,7 +64,6 @@ _PYTHON_EXECUTOR = _load_module("python_executor", _PROJECT_DIR / "tools" / "pyt
 _TOOLS = {_PYTHON_EXECUTOR.schema["function"]["name"]: _PYTHON_EXECUTOR}
 
 _MAX_TURNS = int(os.environ.get("MAX_AGENT_TURNS", "5"))
-_ANSWER_RE = re.compile(r"<answer>\s*(.*?)\s*</answer>", re.DOTALL | re.IGNORECASE)
 # Default candidates cover the vLLM rename: <=0.23 ships Qwen3XMLToolParser,
 # >=0.24 replaces it with the Rust-backed Qwen3EngineToolParser (same interface).
 _PARSER_CLS_PATHS = [
@@ -110,7 +108,7 @@ def _extract_tool_call(text: str) -> dict[str, Any] | None:
 
 def _final_answer(text: str) -> str:
     """Return the model's final answer, including boxed expressions with nested braces."""
-    answers = _ANSWER_RE.findall(text)
+    answers = _GRADER.TAGGED_ANSWER_RE.findall(text)
     if answers:
         return answers[-1].strip()
     boxed = _GRADER._last_braced_answer(text)
