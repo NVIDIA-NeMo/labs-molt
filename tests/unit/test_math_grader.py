@@ -423,6 +423,41 @@ def test_score_response_reads_the_answer_after_the_reasoning(prompt, response, e
     assert result["missing_answer"] == (0.0 if expected_prediction else 1.0)
 
 
+@pytest.mark.parametrize("expr", ["1/2", "-3/4", "1./2", "1/2."])
+def test_is_frac_accepts_plain_fractions(expr):
+    assert mg._is_frac(expr) is True
+
+
+@pytest.mark.parametrize(
+    "expr", ["1/2x", "2/4x", "1/2y", "2/4i", "1/2!", "1/2*", "1a/2", "1.5/2", "1/2.5", ".5/2", "1/.5"]
+)
+def test_is_frac_rejects_symbolic_and_decimal_expressions(expr):
+    assert mg._is_frac(expr) is False
+
+
+@pytest.mark.parametrize(
+    "gt,pred",
+    [
+        (r"\frac{1}{2}x", r"\frac{2}{4}x"),
+        (r"\frac{2}{4}x", r"\frac{1}{2}x"),
+        (r"\frac{1}{2}y", r"\frac{2}{4}y"),
+        (r"\frac{1}{2}i", r"\frac{2}{4}i"),
+        (r"\frac{1}{2}n", r"\frac{2}{4}n"),
+    ],
+)
+def test_grade_answer_equates_unreduced_symbolic_fractions(gt, pred):
+    pytest.importorskip("sympy")
+    pytest.importorskip("pylatexenc")
+    assert mg.grade_answer(pred, gt) is True
+
+
+def test_grade_answer_keeps_plain_unreduced_fractions_strict():
+    assert mg.grade_answer("1/2", "2/4") is False
+    assert mg.grade_answer("2/4", "1/2") is False
+    assert mg.grade_answer("1./2", "2./4") is False
+    assert mg.grade_answer("1/2", "1/2") is True
+
+
 if __name__ == "__main__":
     test_answer_equivalence()
     test_answer_equivalence_sympy()

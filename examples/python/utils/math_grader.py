@@ -332,7 +332,7 @@ def _is_int(x: float) -> bool:
 
 
 def _is_frac(expr: str) -> bool:
-    return bool(re.search(r"^-?[0-9]+.?/0*[1-9][0-9]*.?$", expr))
+    return bool(re.search(r"^-?[0-9]+\.?/0*[1-9][0-9]*\.?$", expr))
 
 
 def _str_is_int(x: str) -> bool:
