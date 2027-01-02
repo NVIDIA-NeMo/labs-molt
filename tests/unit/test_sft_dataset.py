@@ -214,6 +214,33 @@ def test_train_on_last_turn_only_keeps_final_reply():
     assert "last" in supervised and "first" not in supervised
 
 
+class _NewlineMergingTok(_FakeTok):
+    """Encodes two newlines as one token, like the BPE vocabularies of Qwen and Gemma."""
+
+    SPECIALS = ("\n\n",) + _FakeTok.SPECIALS
+
+
+@pytest.mark.parametrize("name, template, open_str, close_str, sup", CASES, ids=[c[0] for c in CASES])
+def test_reply_that_starts_with_a_newline_is_supervised(name, template, open_str, close_str, sup):
+    tok = _NewlineMergingTok(template)
+    ds = object.__new__(SFTDataset)
+    ds.reply_open, ds.reply_close, ds.supervise_close = discover_reply_markers(tok)
+    ds.train_on_last_turn_only = False
+
+    conv = [
+        {"role": "user", "content": "2+2?"},
+        {"role": "assistant", "content": "\nfour"},
+        {"role": "user", "content": "3+3?"},
+        {"role": "assistant", "content": "\nsix"},
+    ]
+    ids = tok(tok.apply_chat_template(conv, tokenize=False, add_generation_prompt=False))["input_ids"]
+    shifted = ds._loss_mask(ids)
+    supervised = tok.decode([ids[t + 1] for t in range(len(ids) - 1) if shifted[t] == 1.0])
+    assert "four" in supervised and "six" in supervised
+    assert (close_str in supervised) is sup
+    assert "2+2?" not in supervised and "3+3?" not in supervised
+
+
 # The truncation guard in _tokenize must never cut into an image's placeholder run,
 # so the media-id set must exclude unk and pad ids that can also occur in ordinary text.
 
