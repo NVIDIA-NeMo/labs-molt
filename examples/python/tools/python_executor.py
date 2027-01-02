@@ -123,7 +123,11 @@ def run_python(
                             state = streams[stream]
                             text = state["decoder"].decode(chunk, final=not chunk)
                             state["total"] += len(text)
-                            state["text"] += text[: max(0, output_chars - len(state["text"]))]
+                            if stream is proc.stderr:  # a traceback names the error at its end
+                                text = state["text"] + text
+                                state["text"] = text[max(0, len(text) - output_chars) :]
+                            else:
+                                state["text"] += text[: max(0, output_chars - len(state["text"]))]
                             if not chunk:
                                 selector.unregister(stream)
                                 stream.close()
@@ -151,11 +155,15 @@ def run_python(
                 return f"Error: execution timed out after {timeout_seconds:.1f}s."
     except Exception as exc:  # pragma: no cover - defensive
         return f"Error: failed to launch interpreter ({type(exc).__name__}: {exc})."
-    for state in streams.values():
+    for stream, state in streams.items():
         text = state["text"]
         if state["total"] > output_chars:
-            head = text[: max(0, output_chars - 64)]
-            text = f"{head}\n... [{state['total'] - len(head)} more chars truncated]"
+            kept = max(0, output_chars - 64)
+            cut = state["total"] - kept
+            if stream is proc.stderr:
+                text = f"... [{cut} earlier chars truncated]\n{text[len(text) - kept :]}"
+            else:
+                text = f"{text[:kept]}\n... [{cut} more chars truncated]"
         state["text"] = text
     stdout = streams[proc.stdout]["text"]
     stderr = streams[proc.stderr]["text"]
