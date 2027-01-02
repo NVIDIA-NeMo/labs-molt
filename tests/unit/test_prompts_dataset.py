@@ -20,6 +20,7 @@ Locks the invariants of the f193c302 data path — the bug classes these guard
 invisible to reward/vllm_kl at run time.
 """
 
+from queue import SimpleQueue
 from types import SimpleNamespace
 
 import pytest
@@ -29,7 +30,7 @@ from PIL import Image
 from molt.agents.chat_agent import _wire_messages
 from molt.datasets.prompts_dataset import PromptDataset, preprocess_data
 from molt.trainer.fsdp import FsdpStrategy
-from molt.trainer.rl_trainer import BaseRLTrainer, compute_eval_metrics, prepare_datasets
+from molt.trainer.rl_trainer import BaseRLTrainer, GenerateSamplesActor, compute_eval_metrics, prepare_datasets
 
 ROW = {
     "prompt": [
@@ -126,6 +127,80 @@ def test_eval_only_builds_the_eval_loader_without_a_training_set(tmp_path):
     prompts_dataloader, eval_dataloader, max_steps = prepare_datasets(FsdpStrategy(args=args), _Tok())
     assert prompts_dataloader is None and max_steps == 0
     assert [prompts for _, prompts, *_ in eval_dataloader] == [["1+1?"]]
+
+
+class _LoaderReader:
+    """A SamplesGenerator that only reads the episode's prompts, and the loader state after the third."""
+
+    prompts_drained = True
+
+    def __init__(self, loader):
+        self.loader, self.episodes, self.states = loader, [], []
+
+    def generate_samples(self):
+        self.episodes.append([])
+        for i, (_, prompts, *_) in enumerate(self.loader):
+            self.episodes[-1] += prompts
+            if i == 2:
+                self.states.append(self.loader.state_dict())
+        return [], {}, 0, True
+
+
+def _prompt_orders(path, seed, episode=0, loader_state=None):
+    """GenerateSamplesActor.fit from ``episode`` to the third one: the prompts each episode dispatched."""
+    args = SimpleNamespace(
+        fsdp=SimpleNamespace(),
+        use_ms=False,
+        train=SimpleNamespace(
+            agent_path=None,
+            seed=seed,
+            num_episodes=3,
+            max_epochs=1,
+            batch_size=1,
+            force_on_policy=False,
+            rollout_replay_dir=None,
+            rollout_dump_dir=None,
+        ),
+        rollout=SimpleNamespace(n_samples_per_prompt=1),
+        data=SimpleNamespace(
+            prompt_dataset=str(path),
+            prompt_probs=None,
+            prompt_split="train",
+            max_samples=100,
+            input_key="prompt",
+            label_key="answer",
+            tools_key=None,
+            image_key="images",
+            apply_chat_template=False,
+            dataloader_num_workers=0,
+        ),
+        eval=SimpleNamespace(eval_only=False, dataset=None, steps=float("inf")),
+    )
+    cls = getattr(GenerateSamplesActor, "__ray_actor_class__", GenerateSamplesActor)
+    actor = cls.__new__(cls)
+    actor.args, actor.generate_kwargs, actor._partial_rollout = args, {}, True
+    actor.prompts_dataloader, actor.eval_dataloader, _ = prepare_datasets(FsdpStrategy(seed=seed, args=args), _Tok())
+    actor.prompts_dataloader.load_state_dict(loader_state or {})
+    actor.samples_generator = _LoaderReader(actor.prompts_dataloader)
+    actor.rollout_slots, actor.rollout_queue = SimpleQueue(), SimpleQueue()
+    actor.rollout_slots.put(0)  # fit gives it back after every call that returns no sample
+    actor.fit(episode, total_consumed_prompts=0)
+    return actor.samples_generator
+
+
+def test_train_seed_fixes_the_prompt_order_of_every_episode(tmp_path):
+    prompts = [f"q{i}" for i in range(20)]
+    Dataset.from_list([{"prompt": p, "answer": ""} for p in prompts]).save_to_disk(tmp_path)
+    run = _prompt_orders(tmp_path, seed=42)
+    first, second, third = run.episodes
+    assert sorted(first) == sorted(second) == sorted(third) == sorted(prompts)
+    assert first != second != third != first
+    assert _prompt_orders(tmp_path, seed=42).episodes == run.episodes
+    assert _prompt_orders(tmp_path, seed=7).episodes[0] != first
+    # A resume at the second episode, and one after its third prompt, go on as the run would have.
+    assert _prompt_orders(tmp_path, seed=42, episode=1).episodes == [second, third]
+    resumed = _prompt_orders(tmp_path, seed=42, episode=1, loader_state=run.states[1])
+    assert resumed.episodes == [second[3:], third]
 
 
 # ------------------------------ _wire_messages -------------------------------
