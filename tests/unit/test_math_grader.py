@@ -231,6 +231,31 @@ def test_score_response_drops_the_exponent_of_a_unit(answer, target, reward):
     assert mg.score_response(rf"\boxed{{{answer}}}", "", {"ground_truth": target})["reward"] == reward
 
 
+@pytest.mark.parametrize(
+    "answer,target,reward,needs_latex",
+    [
+        (r"108.5\,\text{square inches}", "108.5", 1.0, True),
+        ("108.5 square units", "108.5", 1.0, False),
+        ("12 units", "12", 1.0, False),
+        ("64 sq. units", "64", 1.0, False),
+        ("64 sq ft", "64", 1.0, False),
+        ("64 cubic centimeters", "64", 1.0, False),
+        ("64 ft^2", "64", 1.0, False),
+        (r"3.5\,\text{in}^2", "3.5", 1.0, True),
+        (r"3.5\,\text{in}^2", "12.25", 0.0, True),  # the exponent belongs to the unit, not to 3.5
+        ("64", r"64\text{ square units}", 1.0, False),
+        ("65 square units", "64", 0.0, False),
+        ("64 square units + 1", "64", 0.0, False),
+        ("square pyramid", "pyramid", 0.0, False),  # a word on its own is not a unit
+        ("unit circle", "circle", 0.0, False),
+    ],
+)
+def test_score_response_grades_area_and_volume_units(answer, target, reward, needs_latex):
+    if needs_latex:
+        pytest.importorskip("pylatexenc")
+    assert mg.score_response(rf"\boxed{{{answer}}}", "", {"ground_truth": target})["reward"] == reward
+
+
 def test_math_env_grading_keeps_event_loop_responsive(monkeypatch):
     agent_path = Path(__file__).resolve().parents[2] / "examples" / "python" / "agents" / "math.py"
     spec = importlib.util.spec_from_file_location("math_agent", agent_path)
