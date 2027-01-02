@@ -402,8 +402,10 @@ def _normalize(expr: Optional[str]) -> Optional[str]:
         "feet",
         "inch",
         "yard",
+        "units",
     ]:
-        expr = re.sub(rf"{unit}(es)?(s)? *(\^([0-9]+|\{{[0-9]+\}}))?", "", expr)
+        # "square", "sq." and "cubic" belong to the unit: left there, "25 square cm" would read "25square".
+        expr = re.sub(rf"((square|sq\.?|cubic) +)?{unit}(es)?(s)? *(\^([0-9]+|\{{[0-9]+\}}))?", "", expr)
     # "\text{cm}^2" is now "\text{}^2": left there, the unit's exponent would apply to the number.
     expr = re.sub(r"\\[a-z]+\{[\\,\s~]*\} *\^([0-9]+|\{[0-9]+\})", "", expr)
     expr = re.sub(r"\^ *\\circ", "", expr)
@@ -424,7 +426,7 @@ def _normalize(expr: Optional[str]) -> Optional[str]:
     expr = expr.replace("{", "")
     expr = expr.replace("}", "")
     expr = expr.lower()
-    expr = re.sub(r"(?<=[\d)])(?:ft|in)$", "", expr)
+    expr = re.sub(r"(?<=[\d)])(?:square|sq\.?|cubic)?(?:ft|in)(?:\^[23])?$", "", expr)
     if _str_is_int(expr):
         expr = str(_str_to_int(expr))
     return expr
