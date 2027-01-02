@@ -29,6 +29,8 @@ Instead of reweighting by ``p/q``, subtract the sampler's expected score over it
 
 import torch
 
+from .utils import LOG_RATIO_LIMIT
+
 
 def importance_weights(ratio: torch.Tensor, mode: str = "none", low=None, high=None) -> torch.Tensor:
     """``f(ratio)`` named like ``--algo.advantage.is_correction_mode``: none -> 1, trunc -> min(r, high),
@@ -61,6 +63,12 @@ def score_centering_correction(
         p, q = policy_head_log_probs.float().exp(), sampler_head_log_probs.float().exp()
         rho = (1 - q.sum(-1)).clamp_min(eps) / (1 - p.sum(-1)).clamp_min(eps)
         alpha = rho * importance_weights(rho.reciprocal(), mode, low, high)
-        head_ratio = (policy_head_log_probs.float() - sampler_head_log_probs.float()).exp()
+        head_log_ratio = torch.nan_to_num(
+            policy_head_log_probs.float() - sampler_head_log_probs.float(),
+            nan=0.0,
+            posinf=LOG_RATIO_LIMIT,
+        ).clamp(max=LOG_RATIO_LIMIT)
+        head_ratio = head_log_ratio.exp()
         weights = q * importance_weights(head_ratio, mode, low, high) - alpha.unsqueeze(-1) * p
-    return (weights * policy_head_log_probs.float()).sum(-1)
+    log_p = torch.where(weights == 0, 0.0, policy_head_log_probs.float())
+    return (weights * log_p).sum(-1)
