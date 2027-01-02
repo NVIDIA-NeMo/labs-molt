@@ -63,7 +63,17 @@ def test_run_python_drains_large_stdout_and_stderr_independently():
     out = run_python(code, output_chars=128)
 
     assert f"stdout:\n{'o' * 64}\n... [999936 more chars truncated]" in out
-    assert f"stderr:\n{'e' * 64}\n... [999936 more chars truncated]" in out
+    assert f"stderr:\n... [999936 earlier chars truncated]\n{'e' * 64}" in out
+
+
+def test_run_python_keeps_the_error_at_the_end_of_a_long_traceback():
+    # Each frame of the chain adds a line to the traceback, as a failing sympy call does.
+    frames = "".join(f"def f{i}(): f{i + 1}()\n" for i in range(20))
+    out = run_python(f"{frames}def f20(): raise ValueError('no real root')\nf0()", output_chars=256)
+
+    assert out.startswith("Exit code 1.")
+    assert "earlier chars truncated]" in out
+    assert out.endswith("ValueError: no real root")
 
 
 def test_run_python_decodes_unicode_split_across_reads(monkeypatch):
