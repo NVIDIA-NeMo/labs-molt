@@ -37,7 +37,6 @@ from molt.trainer.rollout.experience_maker import RemoteExperienceMaker, rollout
 from molt.trainer.rollout.samples_generator import SamplesGenerator
 from molt.trainer.vllm.vllm_engine import batch_vllm_engine_call
 from molt.trainer.workers.actor_group import RayActorGroup
-from molt.utils.distributed_sampler import DistributedSampler
 from molt.utils.logging_utils import TensorboardLogger, WandbLogger, init_logger
 from molt.utils.utils import get_tokenizer
 
@@ -649,10 +648,10 @@ class GenerateSamplesActor:
         fresh_start = total_consumed_prompts == 0
         eval_synced = fresh_start
         for ep in range(episode, self.args.train.num_episodes):
-            # A DistributedSampler replays the same order every epoch unless it is told the epoch. The
-            # prompt loader of this actor has none (it shuffles by itself): this serves a loader that does.
-            if isinstance(self.prompts_dataloader.sampler, DistributedSampler):
-                self.prompts_dataloader.sampler.set_epoch(ep)
+            # This actor is in no process group, so its prompt loader has no DistributedSampler and nothing
+            # seeds its shuffle: seed it here, with the sampler's rule. A resume inside an episode restores
+            # the order of its checkpoint instead.
+            self.prompts_dataloader.sampler.generator.manual_seed(self.args.train.seed + ep)
             dataset_length = len(self.prompts_dataloader)
             pbar = tqdm(
                 range(dataset_length),
