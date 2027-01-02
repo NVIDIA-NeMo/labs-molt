@@ -138,6 +138,7 @@ def train(args):
         dtype=args.vllm.dtype,
         block_size=args.vllm.block_size,
         mtp_num_speculative_tokens=args.vllm.mtp_num_speculative_tokens,
+        dflash_model=args.vllm.dflash_model,
         enable_return_routed_experts=args.train.routing_replay,
         pipeline_parallel_size=args.vllm.pipeline_parallel_size,
         data_parallel_size=args.vllm.data_parallel_size,
@@ -378,6 +379,17 @@ if __name__ == "__main__":
         help="With --actor.mtp_loss_coef: detach the hidden states and the embeddings that enter the MTP head, so "
         "that its loss trains the MTP block alone (Megatron's mtp_detach_heads). --no-actor.mtp_detach_heads lets "
         "the loss also train the policy through them. The output head is read without gradient either way.",
+    )
+    parser.add_argument(
+        "--actor.dflash_lr",
+        type=float,
+        default=0.0,
+        help="Train the DFlash 2 drafter of --vllm.dflash_model during RL, on the rollouts' own tokens, so that "
+        "it keeps up with the policy: the constant learning rate of an AdamW of its own (0 = off, the drafter "
+        "keeps its checkpoint weights; 1e-5 is usual for a trained drafter). The loss and the optimizer settings "
+        "are those of AutoModel's DFlash 2 recipe; the drafter reads the policy's hidden states, embeddings and "
+        "output head without gradient, so it reaches no policy weight. Every weight sync also sends the drafter "
+        "to the engines. Logs dflash_loss and dflash_accept_len.",
     )
 
     # LoRA (0 = off, full fine-tune)
@@ -779,6 +791,14 @@ if __name__ == "__main__":
         help="MTP speculative-decoding tokens for rollout (0=off). >0 enables multi-token "
         "prediction in vLLM; the draft is auto-detected from the checkpoint's MTP head "
         "(Qwen3.6-MoE). Lossless (target verifies every token). 1 is a good default.",
+    )
+    parser.add_argument(
+        "--vllm.dflash_model",
+        type=str,
+        default=None,
+        help="Directory of a DFlash 2 drafter for the served model: speculative decoding in the rollouts "
+        "with a separate block-parallel draft model, which proposes a whole block per step. Lossless (the target "
+        "verifies every token). Text only; not combined with --vllm.mtp_num_speculative_tokens.",
     )
     parser.add_argument("--vllm.dtype", type=str, default="bfloat16", help="vLLM inference dtype")
     parser.add_argument(
@@ -1303,23 +1323,29 @@ if __name__ == "__main__":
         print("[routing_replay] enabling --vllm.enable_prefix_caching: vLLM's routed-experts capture requires it.")
         args.vllm.enable_prefix_caching = True
 
-    if args.train.routing_replay and args.vllm.mtp_num_speculative_tokens > 0:
+    if args.vllm.mtp_num_speculative_tokens > 0 and args.vllm.dflash_model:
+        raise ValueError("--vllm.mtp_num_speculative_tokens and --vllm.dflash_model name two drafts: pick one.")
+    if args.actor.dflash_lr > 0 and not args.vllm.dflash_model:
+        raise ValueError("--actor.dflash_lr trains the drafter of --vllm.dflash_model: name its directory.")
+    speculating = args.vllm.mtp_num_speculative_tokens > 0 or bool(args.vllm.dflash_model)
+
+    if args.train.routing_replay and speculating:
         # The engine's routed-experts capture misaligns under speculative decoding, and replaying
         # misaligned rows routes the training forward wrong: R3 then raises vllm_kl instead of
         # lowering it. Refuse the combination until the engine capture is spec-decode aware.
         raise ValueError(
-            "--vllm.mtp_num_speculative_tokens is incompatible with --train.routing_replay: "
-            "the rollout engine's routed-experts capture misaligns under speculative "
-            "decoding. Disable MTP or run without routing replay."
+            "Speculative decoding (--vllm.mtp_num_speculative_tokens, --vllm.dflash_model) is incompatible "
+            "with --train.routing_replay: the rollout engine's routed-experts capture misaligns under "
+            "speculative decoding. Disable the draft or run without routing replay."
         )
 
-    if args.vllm.enable_prefix_caching and args.vllm.mtp_num_speculative_tokens > 0:
+    if args.vllm.enable_prefix_caching and speculating:
         # Each feature alone leaves the rollout log-probs clean; together they inflate vllm_kl
         # (spec-decode KV rollback vs cached-block reuse). Engine-side issue; refuse the combination.
         raise ValueError(
-            "--vllm.mtp_num_speculative_tokens is incompatible with --vllm.enable_prefix_caching: "
-            "speculative decoding corrupts rollout logprobs when prefix-cached blocks are "
-            "reused. Enable at most one of the two."
+            "Speculative decoding (--vllm.mtp_num_speculative_tokens, --vllm.dflash_model) is incompatible "
+            "with --vllm.enable_prefix_caching: speculative decoding corrupts rollout logprobs when "
+            "prefix-cached blocks are reused. Enable at most one of the two."
         )
 
     if args.train.routing_replay:
