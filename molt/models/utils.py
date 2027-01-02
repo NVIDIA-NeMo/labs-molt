@@ -103,6 +103,19 @@ def compute_approx_kl(
     return kl.clamp(min=-10, max=10)
 
 
+# Rows per chunk of the scorer: kept small because a chunk's fp32 logits share the GPU with the optimizer
+# and the activations.
+_CHUNK_ROWS = 256
+
+
+def _chunk_log_probs(chunk_logits: torch.Tensor, chunk_labels: torch.Tensor, temperature: float) -> torch.Tensor:
+    """The scorer kernel on one chunk of rows: fp32 ``gather - logsumexp``, the temperature divided in fp32."""
+    chunk = chunk_logits.float()
+    if temperature != 1.0:
+        chunk = chunk / temperature
+    return chunk.gather(dim=-1, index=chunk_labels) - torch.logsumexp(chunk, dim=-1, keepdim=True)
+
+
 def log_probs_from_logits(logits: torch.Tensor, labels: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
     """Log-probs of ``labels`` under ``logits``: one target per position (returns ``logits.shape[:-1]``)
     or several (``labels`` with a trailing ``k`` dim, e.g. the sampler's top-k ids; returns
@@ -129,24 +142,64 @@ def log_probs_from_logits(logits: torch.Tensor, labels: torch.Tensor, temperatur
         except ImportError:
             pass
 
-    # Chunked fp32 logsumexp+gather: peak memory is chunk_size * vocab * 4 bytes instead of the
-    # [B*S, V] fp32 copy that runs out of memory on long sequences with a large vocabulary; the
-    # chunk is kept small because it shares the GPU with the optimizer and the activations.
+    # Chunked fp32 logsumexp+gather: peak memory is _CHUNK_ROWS * vocab * 4 bytes instead of the
+    # [B*S, V] fp32 copy that runs out of memory on long sequences with a large vocabulary.
     # Each chunk is recomputed in backward: autograd would otherwise keep every fp32 chunk alive.
-    def chunk_log_probs(chunk_logits, chunk_labels):
-        chunk = chunk_logits.float()
-        if temperature != 1.0:
-            chunk = chunk / temperature
-        return chunk.gather(dim=-1, index=chunk_labels) - torch.logsumexp(chunk, dim=-1, keepdim=True)
-
-    chunk_size = 256
     out = []
-    for start in range(0, flat_logits.shape[0], chunk_size):
-        chunk_logits = flat_logits[start : start + chunk_size]
-        chunk_labels = flat_labels[start : start + chunk_size]
-        out.append(torch.utils.checkpoint.checkpoint(chunk_log_probs, chunk_logits, chunk_labels, use_reentrant=False))
+    for start in range(0, flat_logits.shape[0], _CHUNK_ROWS):
+        chunk_logits = flat_logits[start : start + _CHUNK_ROWS]
+        chunk_labels = flat_labels[start : start + _CHUNK_ROWS]
+        out.append(
+            torch.utils.checkpoint.checkpoint(
+                _chunk_log_probs, chunk_logits, chunk_labels, temperature, use_reentrant=False
+            )
+        )
     out = torch.cat(out)
     return out.view(*batch_dim, -1) if several else out.view(*batch_dim)
+
+
+class _HeadLogProbs(torch.autograd.Function):
+    """``_chunk_log_probs`` of the output head's logits, the head run on one chunk of rows at a time."""
+
+    @staticmethod
+    def forward(ctx, hidden, weight, labels, project, temperature):
+        ctx.save_for_backward(hidden, weight, labels)
+        ctx.project, ctx.temperature = project, temperature
+        chunks = zip(hidden.split(_CHUNK_ROWS), labels.split(_CHUNK_ROWS))
+        return torch.cat([_chunk_log_probs(project(rows, weight), ids, temperature) for rows, ids in chunks])
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_out):
+        hidden, weight, labels = ctx.saved_tensors
+        grad_hidden = torch.empty_like(hidden)
+        # The chunks' weight gradients are summed in fp32: a bf16 running sum would round once per chunk.
+        grad_weight = torch.zeros_like(weight, dtype=torch.float32)
+        with torch.enable_grad():
+            leaf_weight = weight.detach().requires_grad_()
+            for start in range(0, hidden.shape[0], _CHUNK_ROWS):
+                rows = slice(start, start + _CHUNK_ROWS)
+                chunk = hidden[rows].detach().requires_grad_()
+                log_probs = _chunk_log_probs(ctx.project(chunk, leaf_weight), labels[rows], ctx.temperature)
+                grad_hidden[rows], grad_chunk = torch.autograd.grad(log_probs, (chunk, leaf_weight), grad_out[rows])
+                grad_weight += grad_chunk
+        return grad_hidden, grad_weight.to(weight.dtype), None, None, None
+
+
+def log_probs_from_hidden_states(
+    hidden: torch.Tensor, labels: torch.Tensor, project, weight: torch.Tensor, temperature: float = 1.0
+) -> torch.Tensor:
+    """``log_probs_from_logits(project(hidden, weight), labels, temperature)`` without the logits.
+
+    ``project`` is the output head (hidden rows and the head's weight to logits rows). It runs on one chunk
+    of rows at a time, in forward and again in backward, so one chunk of the [tokens, vocab] logits and of
+    their gradient is alive at a time instead of all of both. Same scorer kernel on the same chunks, so the
+    log-probs are the ones ``log_probs_from_logits`` returns."""
+    flat_hidden = hidden.reshape(-1, hidden.shape[-1])
+    flat_labels = labels.reshape(flat_hidden.shape[0], -1)
+    out = _HeadLogProbs.apply(flat_hidden, weight, flat_labels, project, temperature)
+    several = labels.numel() != flat_hidden.shape[0]
+    return out.view(*hidden.shape[:-1], -1) if several else out.view(hidden.shape[:-1])
 
 
 def masked_mean(tensor: torch.Tensor, mask: Optional[torch.Tensor], dim: int = None) -> torch.Tensor:

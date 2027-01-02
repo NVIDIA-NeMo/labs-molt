@@ -16,6 +16,8 @@
 # Adapted from OpenRLHF (https://github.com/OpenRLHF/OpenRLHF),
 # Copyright (c) OpenRLHF contributors, licensed under the Apache License, Version 2.0.
 
+import inspect
+from functools import cached_property
 from typing import Optional
 
 import torch
@@ -25,7 +27,7 @@ from torch.distributed.tensor import DTensor
 from molt.trainer.fsdp.packing import log_probs_from_vocab_parallel_logits, unshard_dtensor
 
 from .base import BaseModel, _AttrDict
-from .utils import compute_entropy, log_probs_from_logits
+from .utils import compute_entropy, log_probs_from_hidden_states, log_probs_from_logits
 
 
 class Actor(BaseModel):
@@ -35,6 +37,32 @@ class Actor(BaseModel):
     (packing / VLM / CP prep + model call); ``forward`` turns the model logits into
     per-token log-probs, optionally entropy, and the action-span log-probs.
     """
+
+    @cached_property
+    def _head_in_chunks(self) -> bool:
+        """Whether the log-probs can run the output head themselves, on a chunk of the final hidden state at
+        a time, instead of reading the model's [tokens, vocab] logits (see ``forward``).
+
+        The conditions of AutoModel's own chunked loss: a forward that takes ``logits_to_keep`` and an
+        ``LMHead`` that is the whole path from the hidden state to the logits (no bias, no LoRA adapter, no
+        softcap outside the head). A vocab-parallel head keeps the logits path, which scores it shard by shard.
+        """
+        from nemo_automodel.components.loss.chunked_ce import ChunkedCrossEntropy
+        from nemo_automodel.components.models.common.lm_head import LMHead
+
+        head = getattr(self.model, "get_output_embeddings", lambda: None)()
+        mesh_dims = getattr(self.device_mesh, "mesh_dim_names", None) or ()
+        if (
+            not isinstance(head, LMHead)
+            or "logits_to_keep" not in inspect.signature(self.model.forward).parameters
+            or ("tp" in mesh_dims and self.device_mesh["tp"].size() > 1)
+        ):
+            return False
+        try:
+            ChunkedCrossEntropy.validate_lm_head(head, model_config=getattr(self.model, "config", None))
+        except ValueError:
+            return False
+        return True
 
     def forward(
         self,
@@ -52,7 +80,8 @@ class Actor(BaseModel):
 
         Always returns an ``_AttrDict`` (key- and attribute-accessible) with:
 
-        - ``logits``:           model logits (TP-sharded DTensor unless gathered).
+        - ``logits``:           model logits (TP-sharded DTensor unless gathered; of the last position
+                                only when the log-probs ran the output head in chunks).
         - ``log_probs``:        ``[B, S-1]`` log-probs of the realized next tokens.
         - ``action_log_probs``: ``[B, num_actions]`` masked to the generated span —
                                 only when ``action_mask`` is given (RL / reference).
@@ -62,8 +91,16 @@ class Actor(BaseModel):
                                 — only when given (score centering).
         - ``aux_loss``:         MoE load-balancing loss — only for NeMo custom MoE.
         """
+        # The entropy reads every row of the logits, so it keeps the model's own.
+        head_in_chunks = self._head_in_chunks and not return_entropy
         output, rolled_sequences, cp_forward, indices, batch, seqlen = self._forward_backbone(
-            sequences, attention_mask, position_ids, cp_context_stack, mm_inputs, routed_experts=routed_experts
+            sequences,
+            attention_mask,
+            position_ids,
+            cp_context_stack,
+            mm_inputs,
+            output_hidden_states=head_in_chunks,
+            routed_experts=routed_experts,
         )
         logits = output["logits"]
         fp32_logits = None
@@ -110,7 +147,29 @@ class Actor(BaseModel):
                 raise NotImplementedError("top-k log-probs (score centering) need fsdp.tp_size == 1")
             ids = to_label_layout(F.pad(top_ids, (0, 0, 0, 1)))
             targets = torch.cat([rolled_sequences.unsqueeze(-1), ids], dim=-1)
-        if isinstance(logits, DTensor):
+        if head_in_chunks:
+            # The output head runs on a chunk of the final hidden state's rows at a time and each chunk is
+            # recomputed in backward, so neither the [tokens, vocab] logits nor a gradient of that size is
+            # built: on a large vocabulary those are the largest tensors of the step. A head weight FSDP has
+            # resharded is gathered with its gradient reduced over the ranks that shard it, like every weight
+            # the forward itself uses.
+            from nemo_automodel.components.loss.chunked_ce import ChunkedCrossEntropy
+            from nemo_automodel.components.loss.utils import prepare_lm_weight
+            from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
+
+            head = self.model.get_output_embeddings()
+            weight = prepare_lm_weight(
+                ChunkedCrossEntropy(compile=False),
+                self.model,
+                grad_reduce_group=head.weight.device_mesh.get_group() if isinstance(head.weight, DTensor) else None,
+            )
+            # The hidden state in the layout the logits would have had: the labels', with the batch axis a
+            # context-parallel forward leaves off them. A packed model may return it without that axis.
+            rows = rolled_sequences.shape if rolled_sequences.ndim > 1 else (1, -1)
+            hidden = get_final_hidden_states(output)
+            hidden = hidden.reshape(*rows, hidden.shape[-1])
+            all_log_probs = log_probs_from_hidden_states(hidden, targets, head.project, weight, self.temperature)
+        elif isinstance(logits, DTensor):
             all_log_probs = log_probs_from_vocab_parallel_logits(logits, targets, temperature=self.temperature)
         else:
             # Outside CP reuse the entropy's fp32 copy; otherwise pass the raw bf16 logits:

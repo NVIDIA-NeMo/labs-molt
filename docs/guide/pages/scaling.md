@@ -23,6 +23,15 @@ shard with the sequence, so `--fsdp.cp_size` composes with `--data.image_key` an
 `--train.routing_replay`. Sample packing, `--fsdp.packing_samples`, is text-only and off by
 default. Under context parallelism it takes the THD path.
 
+The actor and the reference model score the sampled tokens without building the `[tokens, vocab]`
+logits. An AutoModel model returns its final hidden state, and the output head runs on 256 token
+rows at a time, each chunk recomputed in backward. At 16K tokens per micro-batch and a 248K
+vocabulary the logits and their gradient would take 7.5 GiB each in bf16. Each chunk is scored by
+the kernel that scores the model's own logits, so the log-probs are the same. The model's logits
+are still read where the head cannot run this way: with `--actor.entropy_coef`, with
+`--fsdp.tp_size` above 1, with a LoRA adapter on the output head, and on a model that is loaded
+through HF transformers or whose forward does not take `logits_to_keep`.
+
 ## Model backend and optimizer
 
 NeMo AutoModel is the primary path: native TP, EP, and CP, a custom MoE and EP parallelizer, and
