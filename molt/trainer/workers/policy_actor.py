@@ -33,7 +33,7 @@ from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
 from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
 from vllm.utils.network_utils import get_open_port
 
-from molt.models import Actor, PolicyLoss, agg_loss
+from molt.models import Actor, FIPOConfig, PolicyLoss, agg_loss
 from molt.models.utils import compute_approx_kl, masked_mean, mismatch_metrics, split_moe_aux_loss
 from molt.trainer.algorithm.experience import Experience, get_model_parallel_size
 from molt.trainer.fsdp import FsdpStrategy
@@ -94,11 +94,17 @@ class PolicyTrainer:
         self.vllm_engines = vllm_engines
         self.max_epochs = self.args.train.max_epochs
 
+        fipo_config = (
+            FIPOConfig.from_namespace(getattr(self.args.actor, "fipo", None))
+            if self.args.actor.loss_mode == "fipo"
+            else None
+        )
         self.actor_loss_fn = PolicyLoss(
             clip_eps_low=self.args.actor.eps_clip_low_high[0],
             clip_eps_high=self.args.actor.eps_clip_low_high[1],
             dual_clip=self.args.actor.dual_clip,
             loss_mode=self.args.actor.loss_mode,
+            fipo_config=fipo_config,
             is_correction_level=self.args.algo.advantage.is_correction_level,
             is_correction_mode=self.args.algo.advantage.is_correction_mode,
             is_correction_threshold=(
@@ -523,6 +529,8 @@ class PolicyTrainer:
             top_log_probs=model_output.get("action_top_log_probs"),
             rollout_top_log_probs=rollout_top_log_probs,
         )
+        if self.actor_loss_fn.last_fipo_metrics:
+            experience.info.update(self.actor_loss_fn.last_fipo_metrics)
         experience.info["policy_clip_ratio"] = clip_ratio.detach()
         experience.info["policy_kl"] = policy_kl.detach()
         if vllm_kl is not None:

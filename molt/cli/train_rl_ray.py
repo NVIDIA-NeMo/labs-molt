@@ -639,7 +639,7 @@ if __name__ == "__main__":
         type=float,
         nargs=2,
         default=(0.2, 0.2),
-        help="Policy clip LOW HIGH. ppo and gspo clamp the ratio to [1 - LOW, 1 + HIGH]; cispo ignores LOW and "
+        help="Policy clip LOW HIGH. ppo, fipo and gspo clamp the ratio to [1 - LOW, 1 + HIGH]; cispo ignores LOW and "
         "reads HIGH as the absolute ratio ceiling (e.g. 1.2).",
     )
     parser.add_argument("--actor.dual_clip", type=float, default=None, help="Dual-clip policy objective")
@@ -647,7 +647,7 @@ if __name__ == "__main__":
         "--actor.loss_mode",
         type=str,
         default="ppo",
-        choices=["ppo", "cispo", "gspo"],
+        choices=["ppo", "cispo", "gspo", "fipo"],
         help="Policy-gradient surrogate: ppo (clipped min(surr1,surr2), optionally --actor.dual_clip) or "
         "cispo (https://arxiv.org/abs/2506.13585 — clips only the upper side of the IS ratio, "
         "stop-gradient through that weight, gradient flows through log-probs only; pass "
@@ -655,7 +655,52 @@ if __name__ == "__main__":
         "--actor.dual_clip is rejected in this mode) or "
         "gspo (https://arxiv.org/abs/2507.18071 — clips ONE ratio per sequence, its geometric mean, "
         "so a single outlier token cannot clip the whole update; aggregated with molt's global "
-        "token-mean denominator, not the paper's per-sequence 1/|y|; --actor.dual_clip is rejected).",
+        "token-mean denominator, not the paper's per-sequence 1/|y|; --actor.dual_clip is rejected). "
+        "fipo (https://arxiv.org/abs/2603.19835) reweights PPO advantages by Future-KL and supports --actor.dual_clip.",
+    )
+
+    def optional_float(value):
+        return None if value.lower() == "none" else float(value)
+
+    parser.add_argument("--actor.fipo.decay_rate", type=float, default=32.0, help="Future-KL half-life in tokens.")
+    parser.add_argument(
+        "--actor.fipo.gamma", type=float, default=None, help="Discount in [0, 1] overriding the half-life."
+    )
+    parser.add_argument("--actor.fipo.alpha", type=float, default=1.0, help="Scale Future-KL before exponentiation.")
+    parser.add_argument(
+        "--actor.fipo.kl_mode",
+        type=str,
+        default="k1",
+        choices=["k1", "k2", "k3"],
+        help="Future-KL signal. k1 uses the signed current minus old log-probability.",
+    )
+    parser.add_argument(
+        "--actor.fipo.clip_low_high",
+        type=optional_float,
+        nargs=2,
+        default=(1.0, 1.2),
+        help="Absolute influence weight bounds LOW HIGH. Use none to omit either bound.",
+    )
+    parser.add_argument(
+        "--actor.fipo.safety_threshold",
+        type=optional_float,
+        default=2.0,
+        help="Above this policy ratio, clamp negative-advantage weights to [safety_min_weight, 1]. Use none to disable.",
+    )
+    parser.add_argument(
+        "--actor.fipo.safety_min_weight", type=float, default=0.8, help="Lower bound for the safety clamp."
+    )
+    parser.add_argument(
+        "--actor.fipo.dual_clip_participation_mask",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Exclude tokens above --actor.dual_clip from the Future-KL sum.",
+    )
+    parser.add_argument(
+        "--actor.fipo.max_future_kl", type=float, default=20.0, help="Bound the magnitude of Future-KL before scaling."
+    )
+    parser.add_argument(
+        "--actor.fipo.chunk_size", type=int, default=128, help="Tokens per block in the exact reverse scan."
     )
     parser.add_argument(
         "--actor.entropy_coef",
@@ -1198,6 +1243,13 @@ if __name__ == "__main__":
         args.train.partial_rollout_enable = True
 
     # --- Algorithm checks ---
+    if args.actor.loss_mode == "fipo":
+        from molt.models import FIPOConfig
+
+        FIPOConfig.from_namespace(args.actor.fipo)
+        if args.train.force_on_policy:
+            print("[Warning] --train.force_on_policy sets old_log_probs == action_log_probs, so Future-KL is zero.")
+
     # Group-relative estimators need >1 sample per prompt to form a baseline during training;
     # eval-only never trains, so skip that gate (eval uses --eval.n_samples_per_prompt).
     if not args.eval.eval_only and args.algo.advantage.estimator in ["rloo", "reinforce_baseline", "grpo", "dr_grpo"]:
