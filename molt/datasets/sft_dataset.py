@@ -294,7 +294,9 @@ class SFTDataset(Dataset):
         """1.0 on the tokens the model is trained to predict (assistant replies), else 0.0."""
         n = len(ids)
         is_reply = [False] * n  # is_reply[i]: token i belongs to an assistant reply
-        for start in _find_all(ids, self.reply_open):
+        # A reply that starts with a newline can share a token with the newline that ends the opener
+        # ("\n\n" is one token in Qwen), so the opener is matched without its last token.
+        for start in _find_all(ids, self.reply_open[:-1] or self.reply_open):
             i = start + len(self.reply_open)
             while i < n and ids[i] != self.reply_close:
                 is_reply[i] = True
