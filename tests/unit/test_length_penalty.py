@@ -144,6 +144,33 @@ def test_per_sample_estimators_keep_distinct_rewards(record_rewards, estimator):
     samples = [_sample("A", "g", 1, 100, 1908, True, 0), _sample("A", "g", 1, 100, 600, False, 1)]
     _maker(estimator, stop_properly_penalty_coef=-2).compute_advantages_and_returns(samples)
     torch.testing.assert_close(record_rewards["rewards"], torch.tensor([-2.0, 1.0]))
+    assert [s.info["stop_properly_penalty"].item() for s in samples] == [-3.0, 0.0]  # per segment, not merged
+
+
+@pytest.mark.parametrize("estimator", sorted(advantage.ADVANTAGE_ESTIMATORS))
+def test_every_estimator_logs_the_same_group_reward_std(estimator):
+    """Rollout A is split into two segments, one truncated: it counts once, with the penalized reward."""
+    samples = [
+        _sample("A", "g", -1, 100, 2048, True, 0),
+        _sample("A", "g", -1, 100, 600, False, 1),
+        _sample("B", "g", 1, 100, 600, False, 2),
+        _sample("C", "h", 1, 100, 600, False, 3),
+    ]
+    for s in samples:
+        s.values = torch.zeros(1, 4)  # gae's critic values
+    _maker(estimator, stop_properly_penalty_coef=0.5).compute_advantages_and_returns(samples)
+    std = torch.tensor([-0.5, 1.0]).std().item()
+    stds = torch.cat([s.info["group_reward_std"] for s in samples])
+    torch.testing.assert_close(stds, torch.tensor([std, std, std, 0.0]))
+
+
+@pytest.mark.parametrize("estimator", sorted(advantage.PER_SAMPLE_ADVANTAGE_ESTIMATORS))
+def test_per_sample_estimators_accept_integer_rewards(estimator):
+    samples = [_sample("A", "g", 1, 100, 600, False, 0), _sample("B", "g", 0, 100, 600, False, 1)]
+    for s in samples:
+        s.rewards, s.values = s.rewards.long(), torch.zeros(1, 4)
+    _maker(estimator).compute_advantages_and_returns(samples)
+    torch.testing.assert_close(samples[0].info["group_reward_std"], torch.tensor([0.5**0.5]))
 
 
 def test_registered_custom_estimator_gets_prompt_groups(monkeypatch):
