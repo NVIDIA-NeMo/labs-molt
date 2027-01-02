@@ -29,11 +29,18 @@ with the per-token importance ratio `pi_train / pi_rollout`. Three flags control
 
 ## Score centering
 
-Score centering is an alternative that needs no ratio.
+Score centering can correct sampler drift with IS correction off.
 
 ```bash
---algo.advantage.score_centering_top_k 32 --algo.advantage.is_correction_level off
+--algo.advantage.score_centering_top_k 32 \
+--algo.advantage.is_correction_level off \
+--train.force_on_policy \
+--train.max_epochs 1
 ```
+
+Training requires one optimizer step per rollout batch to keep the policy fixed while computing
+the centered score. Use the flags above with `--rollout.top_p 1.0`, a positive
+`--rollout.temperature`, and `--fsdp.tp_size 1`.
 
 **The problem.** The engine and the trainer are two implementations of one model, so they
 disagree slightly on every token's probability. Plain REINFORCE then nudges the trainer toward
@@ -64,7 +71,7 @@ about 95% of the mass.
 
 | You want | Flags |
 |---|---|
-| Score centering alone | `--algo.advantage.score_centering_top_k 32 --algo.advantage.is_correction_level off` |
+| Score centering alone | Use the score centering flags above. |
 | Score centering with TIS | add `--algo.advantage.is_correction_level token --algo.advantage.is_correction_mode trunc` |
 | Score centering with IcePop | add `--algo.advantage.is_correction_level token --algo.advantage.is_correction_mode mask` |
 | Score centering with reverse KL to the rollout policy | add `--algo.kl.use_loss --algo.kl.estimator k2 --algo.kl.init_coef 0.001` |
