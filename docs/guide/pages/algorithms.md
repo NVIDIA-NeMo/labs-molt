@@ -39,6 +39,48 @@ KL is off by default. Turn it on with a coefficient:
 The `rollout` reference with the `k2` estimator and unclipped importance sampling is
 [REINFORCE-K](is-correction.md#reinforce-k).
 
+## Policy losses
+
+`--actor.loss_mode` selects the policy loss independently of the advantage estimator.
+The default `ppo` clips token ratios, `cispo` caps detached importance weights, and `gspo`
+clips the geometric mean ratio of each sequence.
+
+### FIPO
+
+`--actor.loss_mode fipo` reweights each token's advantage before PPO clipping. Add these
+flags to an RL run to use the default half-life and influence bounds.
+
+```bash
+--actor.loss_mode fipo --actor.fipo.decay_rate 32 --actor.fipo.clip_low_high 1.0 1.2
+```
+
+In [FIPO, equations 4–7](https://arxiv.org/abs/2603.19835), each token sees the signed
+log-ratio of the current and old policies from that token through the end of its sequence.
+With `d[t] = log π[t] - log π_old[t]` and `γ = 2^(-1 / decay_rate)`, Molt computes
+
+```text
+F[T] = 0
+F[t] = M[t] * d[t] + γ * F[t+1]
+w[t] = clip(exp(alpha * F[t]), low, high)
+A_new[t] = A[t] * stop_gradient(w[t])
+```
+
+Masked slots count toward distance but contribute zero. By default `M` also excludes
+ratios above `--actor.dual_clip` when set. Those tokens still receive a weight.
+`--actor.fipo.gamma` overrides the half-life (`0` for the current token, `1` for the full
+undiscounted suffix). `--actor.fipo.kl_mode` defaults to signed `k1` and also accepts
+`k2` and `k3`. Molt bounds the magnitude of `F` by `--actor.fipo.max_future_kl` before
+applying `--actor.fipo.alpha` (default `1`). Either influence bound accepts `none`.
+
+For negative advantages with ratios above `--actor.fipo.safety_threshold` (default `2`),
+Molt then clamps the weight to [`--actor.fipo.safety_min_weight`, 1], by default [0.8, 1].
+Set the threshold to `none` to disable this step. With `--train.force_on_policy`, the
+old and current log-probs coincide, so Future-KL is zero and the default weights are one.
+
+The trainer logs action-token means for `fipo_future_kl` and `fipo_influence_weight`,
+the fraction clipped before the safety step (`fipo_clipfrac`), and the fraction that
+triggered it (`fipo_safety_triggered_ratio`).
+
 ## Loss aggregation
 
 `--actor.loss_agg_mode` decides what weighs the same in the policy loss.

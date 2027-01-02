@@ -16,11 +16,12 @@
 # Adapted from OpenRLHF (https://github.com/OpenRLHF/OpenRLHF),
 # Copyright (c) OpenRLHF contributors, licensed under the Apache License, Version 2.0.
 
-from typing import Callable, Dict, Optional, Tuple
+from typing import Callable, Dict, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
 
+from .fipo import FIPOConfig, compute_fipo_influence
 from .score_centering import score_centering_correction
 from .utils import LOG_RATIO_LIMIT, masked_mean
 
@@ -230,6 +231,35 @@ def ppo_policy_loss(ratio, advantages, log_probs, action_mask, *, clip_eps_low, 
     return loss, clip_ratio
 
 
+@register_policy_loss("fipo")
+def fipo_policy_loss(
+    ratio,
+    advantages,
+    log_probs,
+    action_mask,
+    *,
+    policy_log_ratio,
+    fipo_config,
+    dual_clip,
+    packed_seq_lens=None,
+    fipo_metrics_out=None,
+    **ppo_kwargs,
+):
+    """Apply detached Future-KL weights before PPO clipping, including dual clipping."""
+    weight, metrics = compute_fipo_influence(
+        policy_log_ratio,
+        ratio,
+        advantages,
+        fipo_config,
+        action_mask=action_mask,
+        dual_clip=dual_clip,
+        packed_seq_lens=packed_seq_lens,
+    )
+    if fipo_metrics_out is not None:
+        fipo_metrics_out.update(metrics)
+    return ppo_policy_loss(ratio, advantages * weight, log_probs, action_mask, dual_clip=dual_clip, **ppo_kwargs)
+
+
 @register_policy_loss("gspo")
 def gspo_policy_loss(ratio, advantages, log_probs, action_mask, *, clip_eps_low, clip_eps_high, policy_log_ratio, **_):
     """GSPO (https://arxiv.org/abs/2507.18071): clip one IS ratio per SEQUENCE, not per token.
@@ -284,6 +314,7 @@ class PolicyLoss(nn.Module):
         loss_mode: str = "ppo",
         is_correction_gating: str = "ratio",
         score_centering: bool = False,
+        fipo_config: Optional[FIPOConfig] = None,
     ) -> None:
         super().__init__()
         self.clip_eps_low = clip_eps_low
@@ -307,6 +338,15 @@ class PolicyLoss(nn.Module):
         self.loss_agg_mode = loss_agg_mode
         self.loss_mode = loss_mode
         self.policy_loss_fn = get_policy_loss(loss_mode)  # raises on an unregistered name
+        self.last_fipo_metrics: Optional[Dict[str, torch.Tensor]] = None
+        if self.loss_mode == "fipo":
+            if fipo_config is not None and not isinstance(fipo_config, FIPOConfig):
+                raise ValueError("fipo_config must be a FIPOConfig")
+            fipo_config = fipo_config or FIPOConfig()
+        elif fipo_config is not None:
+            raise ValueError("fipo_config is only valid when loss_mode='fipo'")
+        self.fipo_config = fipo_config
+
         # Dual-clip policy objective: https://arxiv.org/pdf/1912.09729
         if dual_clip is not None:
             assert dual_clip > 1.0, f"dual_clip must be > 1.0, got {dual_clip}"
@@ -316,7 +356,7 @@ class PolicyLoss(nn.Module):
             assert clip_eps_high >= 1.0, f"clip_eps_high must be >= 1.0 if loss_mode='cispo', got {clip_eps_high}"
         # dual_clip is an extra bound on PPO's min(surr1, surr2); the other surrogates do not
         # compute that min, so reject it rather than silently ignore it.
-        if dual_clip is not None and self.loss_mode != "ppo":
+        if dual_clip is not None and self.loss_mode not in {"ppo", "fipo"}:
             raise ValueError(
                 f"dual_clip is a PPO-only extra bound; it has no effect under loss_mode={self.loss_mode!r}"
             )
@@ -372,9 +412,16 @@ class PolicyLoss(nn.Module):
         prompt_token_counts: Optional[torch.Tensor] = None,
         top_log_probs: Optional[torch.Tensor] = None,
         rollout_top_log_probs: Optional[torch.Tensor] = None,
+        packed_seq_lens: Optional[Sequence[int] | torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         """``top_log_probs`` / ``rollout_top_log_probs`` are ``[B, T-1, k]``: the trained policy's and
         the sampler's log-probs of the sampler's top-k ids per step (score centering only)."""
+        if packed_seq_lens is not None:
+            if self.loss_mode == "gspo" or self.is_correction_level in {"seq", "geo"}:
+                raise ValueError("packed_seq_lens cannot be used with gspo or seq/geo IS correction")
+            if not self.token_level_loss or self.loss_agg_mode != "token-mean":
+                raise ValueError("packed_seq_lens requires token-mean loss aggregation")
+
         policy_log_ratio = torch.nan_to_num(
             log_probs.float() - old_log_probs.float(),
             nan=0.0,
@@ -390,6 +437,15 @@ class PolicyLoss(nn.Module):
             log_probs = torch.where(mask, log_probs, 0.0)
 
         ratio = policy_log_ratio.clamp(min=-LOG_RATIO_LIMIT, max=LOG_RATIO_LIMIT).exp()
+        fipo_metrics = None
+        surrogate_kwargs = {}
+        if self.loss_mode == "fipo":
+            if action_mask is None:
+                action_mask = torch.ones_like(ratio, dtype=torch.bool)
+            fipo_metrics = {}
+            surrogate_kwargs = dict(
+                fipo_config=self.fipo_config, packed_seq_lens=packed_seq_lens, fipo_metrics_out=fipo_metrics
+            )
         loss, clip_ratio = self.policy_loss_fn(
             ratio,
             advantages,
@@ -399,7 +455,9 @@ class PolicyLoss(nn.Module):
             clip_eps_high=self.clip_eps_high,
             dual_clip=self.dual_clip,
             policy_log_ratio=policy_log_ratio,
+            **surrogate_kwargs,
         )
+        self.last_fipo_metrics = fipo_metrics
 
         vllm_kl = None
         is_filter_ratio = None

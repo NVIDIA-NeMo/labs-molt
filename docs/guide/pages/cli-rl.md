@@ -47,9 +47,19 @@
 | `--actor.lora_dim` | `0` | LoRA rank; 0 disables LoRA. |
 | `--actor.lora_alpha` | `32` | LoRA alpha; scale = alpha / dim. |
 | `--actor.lora_target_modules` |  | Wildcard patterns matched against FULL module names (AutoModel ModuleMatcher), e.g. '\*.q_proj' '\*.v_proj' — bare leaf names like 'q_proj' match nothing. Default: all linear layers (match_all_linear). On MoE models, name targets explicitly to keep the router gate out of the patch set. |
-| `--actor.eps_clip_low_high` | `(0.2, 0.2)` | Policy clip LOW HIGH. ppo and gspo clamp the ratio to [1 - LOW, 1 + HIGH]; cispo ignores LOW and reads HIGH as the absolute ratio ceiling (e.g. 1.2). |
+| `--actor.eps_clip_low_high` | `(0.2, 0.2)` | Policy clip LOW HIGH. ppo, fipo and gspo clamp the ratio to [1 - LOW, 1 + HIGH]; cispo ignores LOW and reads HIGH as the absolute ratio ceiling (e.g. 1.2). |
 | `--actor.dual_clip` |  | Dual-clip policy objective |
-| `--actor.loss_mode` | `"ppo"` | Policy-gradient surrogate: ppo (clipped min(surr1,surr2), optionally --actor.dual_clip) or cispo (https://arxiv.org/abs/2506.13585 — clips only the upper side of the IS ratio, stop-gradient through that weight, gradient flows through log-probs only; pass --actor.eps_clip_low_high's high value as the absolute ratio ceiling, e.g. 1.2, not a +offset; --actor.dual_clip is rejected in this mode) or gspo (https://arxiv.org/abs/2507.18071 — clips ONE ratio per sequence, its geometric mean, so a single outlier token cannot clip the whole update; aggregated with molt's global token-mean denominator, not the paper's per-sequence 1/\|y\|; --actor.dual_clip is rejected). |
+| `--actor.loss_mode` | `"ppo"` | Policy-gradient surrogate: ppo (clipped min(surr1,surr2), optionally --actor.dual_clip) or cispo (https://arxiv.org/abs/2506.13585 — clips only the upper side of the IS ratio, stop-gradient through that weight, gradient flows through log-probs only; pass --actor.eps_clip_low_high's high value as the absolute ratio ceiling, e.g. 1.2, not a +offset; --actor.dual_clip is rejected in this mode) or gspo (https://arxiv.org/abs/2507.18071 — clips ONE ratio per sequence, its geometric mean, so a single outlier token cannot clip the whole update; aggregated with molt's global token-mean denominator, not the paper's per-sequence 1/\|y\|; --actor.dual_clip is rejected). fipo (https://arxiv.org/abs/2603.19835) reweights PPO advantages by Future-KL and supports --actor.dual_clip. |
+| `--actor.fipo.decay_rate` | `32.0` | Future-KL half-life in tokens. |
+| `--actor.fipo.gamma` |  | Discount in [0, 1] overriding the half-life. |
+| `--actor.fipo.alpha` | `1.0` | Scale Future-KL before exponentiation. |
+| `--actor.fipo.kl_mode` | `"k1"` | Future-KL signal. k1 uses the signed current minus old log-probability. Choices: `k1`, `k2`, `k3`. |
+| `--actor.fipo.clip_low_high` | `(1.0, 1.2)` | Absolute influence weight bounds LOW HIGH. Use none to omit either bound. |
+| `--actor.fipo.safety_threshold` | `2.0` | Above this policy ratio, clamp negative-advantage weights to [safety_min_weight, 1]. Use none to disable. |
+| `--actor.fipo.safety_min_weight` | `0.8` | Lower bound for the safety clamp. |
+| `--actor.fipo.dual_clip_participation_mask` / `--no-actor.fipo.dual_clip_participation_mask` | `True` | Exclude tokens above --actor.dual_clip from the Future-KL sum. |
+| `--actor.fipo.max_future_kl` | `20.0` | Bound the magnitude of Future-KL before scaling. |
+| `--actor.fipo.chunk_size` | `128` | Tokens per block in the exact reverse scan. |
 | `--actor.entropy_coef` |  | Entropy coefficient. Any nonzero value enables entropy computation and logs entropy_loss; positive values encourage higher entropy. 0 or unset skips entropy computation. |
 | `--actor.loss_agg_mode` | `"token-mean"` | Policy-loss aggregation: token-mean (global token mean), seq-mean-token-mean (every sequence weighs the same) or prompt-mean-token-mean (token mean inside each prompt's rollouts, then every prompt weighs the same). |
 | `--actor.num_nodes` | `1` | number of nodes for actor |

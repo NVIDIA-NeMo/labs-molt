@@ -17,6 +17,7 @@
 
 from .actor import Actor
 from .critic import Critic
+from .fipo import FIPOConfig, compute_discounted_future_kl, compute_fipo_influence
 from .loss import (
     PolicyLoss,
     SFTLoss,
@@ -27,6 +28,9 @@ from .loss import (
 __all__ = [
     "Actor",
     "Critic",
+    "FIPOConfig",
+    "compute_discounted_future_kl",
+    "compute_fipo_influence",
     "SFTLoss",
     "PolicyLoss",
     "ValueLoss",
