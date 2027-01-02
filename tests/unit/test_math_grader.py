@@ -350,6 +350,9 @@ def test_eval_filter_keeps_small_powers_and_factorials(answer, target):
         (r"<answer>\boxed{\frac{1}{2}}</answer>", "0.5", r"\frac{1}{2}", 1.0),
         (r"<think>First guess \boxed{7}</think><answer>36</answer>", "36", "36", 1.0),
         ("<answer>7</answer> then <answer>36</answer> and truncated <answer>9", "36", "36", 1.0),
+        # A tag that is only mentioned does not pair with the real answer's closing tag
+        ("The result goes in <answer> tags: <answer>36</answer>", "36", "36", 1.0),
+        (r"In <answer> tags, not \boxed{7}: <answer>36</answer>", "36", "36", 1.0),
         ("There were 5 unanswered questions; final answer: 36", "36", "36", 1.0),
         ("The answer is x > 3", "x > 3", "x > 3", 1.0),  # an inequality is kept whole
         (r"\boxed{x<=3}", "3", "x<=3", 0.0),

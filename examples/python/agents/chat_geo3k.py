@@ -31,7 +31,6 @@ import asyncio
 import importlib.util
 import json
 import os
-import re
 import threading
 from pathlib import Path
 
@@ -58,7 +57,6 @@ _TOOLS = {_PYTHON_EXECUTOR.schema["function"]["name"]: _PYTHON_EXECUTOR}
 _TOOL_SCHEMAS = [tool.schema for tool in _TOOLS.values()]
 
 _MAX_TURNS = int(os.environ.get("MAX_AGENT_TURNS", "5"))
-_ANSWER_RE = re.compile(r"<answer>\s*(.*?)\s*</answer>", re.DOTALL | re.IGNORECASE)
 # Default candidates cover the vLLM rename: <=0.23 ships Qwen3XMLToolParser,
 # >=0.24 replaces it with the Rust-backed Qwen3EngineToolParser (same interface).
 _PARSER_CLS_PATHS = [
@@ -112,7 +110,7 @@ def _final_answer(text: str) -> str:
     never disagree about whether an answer exists. Balanced ``\boxed``/``\fbox`` parsing
     handles nested braces (``\boxed{\frac{1}{2}}``), which a flat regex truncates.
     """
-    answers = _ANSWER_RE.findall(text)
+    answers = _GRADER.TAGGED_ANSWER_RE.findall(text)
     if answers:
         return answers[-1].strip()
     boxed = _GRADER._last_braced_answer(text)

@@ -82,9 +82,13 @@ def _last_braced_answer(text: str) -> str | None:
     return found[0] if found is not None else None
 
 
+# An <answer> opened again before it closes was only mentioned, or repeated by mistake: pairing it with
+# the </answer> of the real one would take all the text in between as the answer.
+TAGGED_ANSWER_RE = re.compile(r"<answer>\s*((?:(?!<answer>).)*?)\s*</answer>", re.IGNORECASE | re.DOTALL)
+
+
 def _last_tagged_answer_span(text: str) -> tuple[str, int] | None:
-    matches = list(re.finditer(r"<answer>\s*(.*?)\s*</answer>", text, flags=re.IGNORECASE | re.DOTALL))
-    for match in reversed(matches):
+    for match in reversed(list(TAGGED_ANSWER_RE.finditer(text))):
         candidate = match.group(1).strip()
         if candidate:
             nested_boxed = _last_braced_answer(candidate)
